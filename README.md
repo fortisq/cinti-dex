@@ -32,7 +32,7 @@ D:\
 The folder names it scans are in `ASSET_FOLDERS` in `server/config.py`; add your own there. If the library is somewhere else, set `DEX_USB_ROOT` to the folder that contains it.
 
 ```powershell
-git clone <this repository> D:\DEX
+git clone https://github.com/fortisq/cinti-dex D:\DEX
 cd D:\DEX
 pip install -r requirements.txt
 .\start.bat
@@ -78,5 +78,7 @@ To put a system on the shelf: `python server/systems_shelf.py add packages/ways`
 - `ai-toolkit/`: REST API, command line and MCP server
 
 ## Rights
+
+DEX is under the MIT licence, see `LICENSE`.
 
 You are responsible for the licences of the assets you use and for the games you publish. Parts by others keep their licence beside them: the dialogue system for Godot (`server/godot_templates/dialogue/`) and the selection and save systems for Unity (`server/unity_templates/`), all MIT.
