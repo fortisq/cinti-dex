@@ -1,0 +1,196 @@
+{
+ "schema": "dex-hud/1",
+ "kind": "rts",
+ "theme": "military-combat",
+ "colors": {
+  "panel": "#161a13",
+  "line": "#637656",
+  "text": "#dbe6eb",
+  "muted": "#909899",
+  "accent": "#5b93ee",
+  "good": "#61d179",
+  "warn": "#f2a33a",
+  "bad": "#f16056"
+ },
+ "icons": [
+  "tank",
+  "trophy",
+  "skull"
+ ],
+ "play": [
+  {
+   "id": "goal",
+   "type": "objectives",
+   "anchor": "top",
+   "title": "Take the tower",
+   "sample": {
+    "rows": [
+     {
+      "name": "2 enemies near",
+      "icon": "tank",
+      "tone": "bad"
+     }
+    ]
+   }
+  },
+  {
+   "id": "tanks",
+   "type": "vital",
+   "anchor": "top-left",
+   "title": "Tanks",
+   "icon": "tank",
+   "sample": {
+    "value": 0.8,
+    "text": "3"
+   }
+  },
+  {
+   "id": "map",
+   "type": "minimap",
+   "anchor": "bottom-left",
+   "sample": {
+    "dots": [
+     [
+      0.4,
+      0.7,
+      "good"
+     ],
+     [
+      0.5,
+      0.7,
+      "good"
+     ],
+     [
+      0.6,
+      0.7,
+      "good"
+     ],
+     [
+      0.4,
+      0.3,
+      "bad"
+     ],
+     [
+      0.6,
+      0.3,
+      "bad"
+     ]
+    ]
+   }
+  },
+  {
+   "id": "news",
+   "type": "message",
+   "anchor": "top",
+   "hidden": true,
+   "sample": {
+    "lines": [
+     {
+      "text": "Tank lost",
+      "tone": "bad"
+     }
+    ]
+   }
+  }
+ ],
+ "marks": [],
+ "controls": [
+  [
+   "Right click",
+   "Drive there"
+  ],
+  [
+   "X",
+   "Stop"
+  ],
+  [
+   "WASD",
+   "Look around"
+  ],
+  [
+   "Mouse wheel",
+   "Zoom"
+  ]
+ ],
+ "screens": {
+  "main_menu": {
+   "title": "Take the tower",
+   "layout": "left",
+   "items": [
+    {
+     "id": "start",
+     "type": "button",
+     "text": "Play",
+     "icon": "play",
+     "primary": true
+    },
+    {
+     "id": "quit",
+     "type": "button",
+     "text": "Quit",
+     "icon": "exit"
+    }
+   ]
+  },
+  "pause": {
+   "title": "Paused",
+   "layout": "center",
+   "items": [
+    {
+     "id": "resume",
+     "type": "button",
+     "text": "Resume",
+     "icon": "play",
+     "primary": true,
+     "back": true
+    }
+   ]
+  },
+  "victory": {
+   "title": "Tower taken",
+   "tone": "good",
+   "icon": "trophy",
+   "layout": "result",
+   "items": [
+    {
+     "id": "tanks_saved",
+     "type": "stat",
+     "text": "Tanks saved",
+     "value": "2",
+     "icon": "tank"
+    },
+    {
+     "id": "victory_to_menu",
+     "type": "button",
+     "text": "Main menu",
+     "icon": "home",
+     "primary": true,
+     "back": true
+    }
+   ]
+  },
+  "defeat": {
+   "title": "All tanks lost",
+   "tone": "bad",
+   "icon": "skull",
+   "layout": "result",
+   "items": [
+    {
+     "id": "enemies_left",
+     "type": "stat",
+     "text": "Enemies left",
+     "value": "1",
+     "icon": "tank"
+    },
+    {
+     "id": "defeat_to_menu",
+     "type": "button",
+     "text": "Main menu",
+     "icon": "home",
+     "primary": true,
+     "back": true
+    }
+   ]
+  }
+ }
+}

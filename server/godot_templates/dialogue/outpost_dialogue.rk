@@ -1,0 +1,19 @@
+character ranger "Ranger"
+character quartermaster "Quartermaster"
+
+quartermaster "You made it back. The outpost still stands."
+ranger "Barely. The headsman was waiting at the treeline."
+quartermaster "Then we hold the courtyard. Did the supply crates survive?"
+menu supply_report:
+	"We recovered every crate." > complete
+	"We lost one in the trees." > partial
+
+complete:
+	quartermaster "Then we eat tonight. Take the token to the quest board."
+	ranger "The watch will hold until dawn."
+	exit
+
+partial:
+	quartermaster "One crate buys us a day. Make it count."
+	ranger "I'll go back at first light."
+	exit

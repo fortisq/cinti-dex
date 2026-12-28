@@ -1,0 +1,167 @@
+{
+  "schema": "cinti-dex.cinematic/1",
+  "id": "CIN-outpost-flyover",
+  "project_id": "godot-dialogue-demo",
+  "type": "flyover",
+  "title": "Outpost 7 - Courtyard Flyover",
+  "brief": "A calm twelve-second establishing flyover of the outpost courtyard, using the same normalised assets and atlas mapping as the game.",
+  "format": {
+    "aspect": "16:9",
+    "resolution": [1920, 1080],
+    "fps": 30,
+    "duration_target": 12
+  },
+  "style": {
+    "look": "stylized_overcast",
+    "title_card": null
+  },
+  "scene": {
+    "source": "project",
+    "manifest": "Godot/assets/outpost/import-manifest.json",
+    "composition": "Godot/assets/outpost/composition.json",
+    "use_composition": true,
+    "materials": {
+      "mode": "atlas"
+    },
+    "anchor_overrides": [
+      {
+        "role": "enemy",
+        "position": [3.2, 0, 5.2],
+        "rotation": [0, 180, 0]
+      }
+    ],
+    "lights": [
+      {
+        "type": "sun",
+        "energy": 4.0,
+        "rotation": [-55, -35, 0],
+        "color": [1.0, 0.95, 0.85],
+        "shadow": true
+      },
+      {
+        "type": "area",
+        "energy": 250,
+        "location": [4, 4, 2],
+        "size": 4.0,
+        "color": [0.8, 0.9, 1.0]
+      }
+    ],
+    "environment": {
+      "world_color": [0.48, 0.68, 0.92],
+      "strength": 1.0,
+      "fog": 0.0
+    }
+  },
+  "beats": [
+    {
+      "id": "B1",
+      "narration": "",
+      "shots": [
+        {
+          "id": "S1",
+          "kind": "blender",
+          "name": "Establishing crane down",
+          "duration": 4.0,
+          "camera": {
+            "preset": "crane_down",
+            "keyframes": [
+              {
+                "frame": 0,
+                "position": [0, 14, -28],
+                "target": [0, 2, 0],
+                "lens": 35,
+                "easing": "ease_in_out"
+              },
+              {
+                "frame": 120,
+                "position": [0, 7, -16],
+                "target": [0, 1.5, 2],
+                "lens": 40,
+                "easing": "ease_in_out"
+              }
+            ]
+          }
+        },
+        {
+          "id": "S2",
+          "kind": "blender",
+          "name": "Low pass across the courtyard",
+          "duration": 4.5,
+          "camera": {
+            "preset": "low_pass",
+            "keyframes": [
+              {
+                "frame": 0,
+                "position": [-6.0, 4.5, -11.0],
+                "target": [0, 1.2, 2],
+                "lens": 35,
+                "easing": "linear"
+              },
+              {
+                "frame": 135,
+                "position": [6.0, 2.8, -2.0],
+                "target": [0, 1.2, 4],
+                "lens": 35,
+                "easing": "ease_out"
+              }
+            ]
+          }
+        },
+        {
+          "id": "S3",
+          "kind": "blender",
+          "name": "Pull out from the quest board",
+          "duration": 3.5,
+          "camera": {
+            "preset": "pull_out",
+            "keyframes": [
+              {
+                "frame": 0,
+                "position": [1.5, 2.8, 2.8],
+                "target": [0, 1.8, 6.4],
+                "lens": 45,
+                "easing": "ease_in_out"
+              },
+              {
+                "frame": 105,
+                "position": [8.5, 3.2, -6.0],
+                "target": [0, 1.8, 3.0],
+                "lens": 35,
+                "easing": "ease_in_out"
+              }
+            ]
+          }
+        }
+      ]
+    }
+  ],
+  "audio": {
+    "voice": {
+      "enabled": false
+    },
+    "music": {
+      "enabled": false
+    },
+    "sfx": []
+  },
+  "captions": {
+    "enabled": false
+  },
+  "overlays": [],
+  "render": {
+    "engine": "blender",
+    "renderer": "EEVEE",
+    "fallback_renderer": "CYCLES",
+    "samples": 64,
+    "view_transform": "Standard",
+    "resolution_percentage": 100,
+    "frames": "frames/%04d.png",
+    "encode": {
+      "codec": "h264",
+      "crf": 18,
+      "pix_fmt": "yuv420p",
+      "fps": 30
+    }
+  },
+  "approvals": []
+}

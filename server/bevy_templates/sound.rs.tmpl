@@ -1,0 +1,2598 @@
+//! What the game hears: sounds at a place with a random version, engines, steps, hits, weather,
+//! surroundings and music. Most of it plays by itself from what actors do; game code adds the rest
+//! with `play_at`, `play_sound`, `play_music`, `play_ambience` and `DexLoop`.
+//!
+//! A sound can have three files: near, middle and far. The host fades from one to the next by
+//! distance, lets big sounds from far away arrive late, keeps what is left and right in a
+//! recording, and lets the surroundings step back while something big happens. Everything is
+//! added up in one place of its own (`Console`), with a limiter at the end.
+//!
+//! Nothing is played while DEX films or tests: a film gets the list of what would have been heard
+//! (sounds.json) and is mixed from it by film_sound.py with the same sums.
+
+use bevy::audio::{AddAudioSource, ChannelCount, Decodable, SampleRate, Source};
+use bevy::prelude::*;
+use bevy::ui_widgets::Activate;
+use std::cmp::Reverse;
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::f32::consts::{FRAC_PI_2, FRAC_PI_4, SQRT_2, TAU};
+use std::io::Cursor;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{sync_channel, Receiver, SyncSender};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::{fs, path::PathBuf, thread, time::Duration};
+
+use crate::actors::{DexAssets, DexModelIndex, DexNumber, DexSwing};
+use crate::flow::{DexFlow, DexRoundCleared};
+use crate::hud::Hud;
+use crate::look::DexAir;
+use crate::moves::{DexHit, Fallen};
+use crate::parts::Travel;
+use crate::places::MAPS;
+use crate::scene::{DexSound, MODELS, SOUNDS};
+
+/// So many shots, hits and steps at once; then the quietest one makes room. Lines are counted apart.
+const MOST_VOICES: usize = 64;
+const MOST_ENGINES: usize = 6;
+/// So many `DexLoop`s, fires and other things that stand at once, the loudest ones.
+const MOST_LOOPS: usize = 8;
+/// Seconds in which nothing takes a new sound away again.
+const SAFE: f32 = 0.3;
+/// The effects of the last seconds together shall not be louder than this (LUFS): then all of them are
+/// turned down slowly, and the next explosion still stands out.
+const FULL: f32 = -18.2;
+const FULL_SECONDS: f32 = 2.5;
+/// Of that a cannon or an explosion gets this share (in dB); everything else gets all of it, and this
+/// much where the cannons are what is loud.
+const BIG_TURN: f32 = 0.5;
+const SMALL_TURN: f32 = 4.0;
+/// How far a small effect steps back beside a big one: one that begins now, and one that sounds already.
+const DUCK_NEW: f32 = 0.75;
+const DUCK_OLD: f32 = 0.75;
+/// How far the end of a big one steps back for the next one.
+const DUCK_TAIL: f32 = 0.9;
+/// So many big ones beside this one are still full, within so many seconds; how far the next ones stand behind them.
+const BIG_LEADS: f32 = 1.0;
+const CROWD_SECONDS: f32 = 1.2;
+const BIG_CROWD: f32 = 6.0;
+/// The same event told twice, by the game and by the host: only the first one is heard.
+const TWICE_SECONDS: f32 = 0.3;
+const TWICE_METRES: f32 = 6.0;
+/// One hit is one sound, whoever tells of it.
+const HIT_SECONDS: f32 = 0.15;
+const TOO_QUIET: f32 = 0.012;
+/// About 60 dB under full: such an end is over.
+const SPENT: f32 = 0.001;
+const MUSIC_FADE: f32 = 1.5;
+/// Seconds until a falling body lies on the ground.
+const LANDS: f32 = 0.55;
+/// An older game has no far files, only an "explosion-far"; it is used when less than this is left.
+const FAR: f32 = 0.3;
+const MASTER: f32 = 0.9;
+/// Metres a second, and the longest a sound may lag behind its picture.
+const SPEED_OF_SOUND: f32 = 343.0;
+const LATEST: f32 = 1.5;
+/// Nearer than this nobody notices that sound takes time.
+const AT_ONCE: f32 = 40.0;
+/// The middle and the far files are this much louder in the game than in the file (3 and 6 dB):
+/// sound_files.py writes them that much quieter.
+const FILE_GAIN: [f32; 3] = [1.0, 1.4125, 1.9953];
+const DISTANCES: [&str; 3] = ["near", "middle", "far"];
+
+// ---------------------------------------------------------------------------
+// For game code
+// ---------------------------------------------------------------------------
+
+/// How loud each kind is, 0 to 1, for the settings menu.
+#[derive(Resource, Clone, Copy)]
+pub struct DexVolume {
+    pub all: f32,
+    pub effects: f32,
+    pub music: f32,
+    pub ambience: f32,
+    pub voices: f32,
+    pub menu: f32,
+}
+
+impl Default for DexVolume {
+    fn default() -> Self {
+        DexVolume { all: 1.0, effects: 1.0, music: 1.0, ambience: 1.0, voices: 1.0, menu: 1.0 }
+    }
+}
+
+/// Where one hears from. Nothing to do for most games: the ears are near what the camera looks at.
+#[derive(Resource, Clone, Copy)]
+pub struct DexEars {
+    /// The game knows better, for example the place of its hero; None = the host decides.
+    pub at: Option<Vec3>,
+    /// Big sounds from far away arrive late, as in the open. False = everything at once.
+    pub late: bool,
+}
+
+impl Default for DexEars {
+    fn default() -> Self {
+        DexEars { at: None, late: true }
+    }
+}
+
+/// A sound that goes on as long as this entity lives and follows it: `DexLoop("fire")`.
+#[derive(Component, Clone, Copy)]
+pub struct DexLoop(pub &'static str);
+
+/// The host makes no sounds for this actor by itself.
+#[derive(Component, Default, Clone, Copy)]
+pub struct DexQuiet;
+
+/// What was heard so far. A tester reads it under GET /sounds.
+#[derive(Resource, Default, Clone)]
+pub struct DexHeard {
+    pub counts: BTreeMap<String, u32>,
+    pub most_at_once: u32,
+    pub music: String,
+    pub ambience: String,
+    /// The newest last: seconds, name, left, right, place.
+    pub last: Vec<(f32, String, f32, f32, Option<Vec3>)>,
+}
+
+/// Plays a sound at a place in the world. False when nothing fits this name.
+pub fn play_at(commands: &mut Commands, name: &str, place: Vec3) -> bool {
+    ask(commands, name, Some(place))
+}
+
+/// Plays a sound in both ears: buttons, a win, something the player picks up.
+pub fn play_sound(commands: &mut Commands, name: &str) -> bool {
+    ask(commands, name, None)
+}
+
+/// One piece of music at a time; a new one fades in while the old one fades out.
+pub fn play_music(commands: &mut Commands, name: &str) -> bool {
+    choose_track(commands, name, "music")
+}
+
+/// The surroundings, one at a time, the same way. "ambience-frozen-river" is the one of that map.
+pub fn play_ambience(commands: &mut Commands, name: &str) -> bool {
+    choose_track(commands, name, "ambience")
+}
+
+/// Fades the music out; it stays out until `play_music`.
+pub fn stop_music(commands: &mut Commands) {
+    commands.queue(|world: &mut World| world.resource_mut::<Desk>().music.wanted = Some(None));
+}
+
+// ---------------------------------------------------------------------------
+// For the other parts of the host
+// ---------------------------------------------------------------------------
+
+/// Something burst: (what, sounds that fit it, best first).
+const EVENTS: &[(&str, &[&str])] = &[
+    ("explosion", &["explosion", "explosion-big", "collapse"]), ("fire", &["fire-magic", "fire"]),
+    ("muzzle", &["rifle", "pistol", "burst", "cannon", "old-cannon"]),
+    ("splash", &["splash", "step-water"]), ("magic", &["magic", "wind-magic", "heal"]), ("heal", &["heal", "magic"]),
+    ("pickup", &["pickup", "coin"]), ("leaves", &["leaves"]), ("debris", &["debris", "stone-hit", "collapse"]),
+    ("wood", &["wood-break"]), ("sparks", &["ricochet", "armour-hit"]), ("poof", &["whoosh"]),
+    ("blood", &["blade-hit", "body-hit"]), ("thunder", &["thunder"]),
+    ("lightning", &["thunder"]), ("holy", &["heal", "magic"]), ("poison", &["magic"]), ("shadow", &["wind-magic", "magic"]),
+];
+
+/// The sound of a burst. Kinds without a sound (dust, smoke, snow) stay silent.
+pub fn event(commands: &mut Commands, what: &str, place: Vec3, size: f32) {
+    let Some((_, names)) = EVENTS.iter().find(|(name, _)| *name == what) else { return; };
+    let names: &[&str] = match what {
+        "explosion" if size >= 6.0 => &["explosion-big", "explosion"],
+        "muzzle" if size >= 2.5 => &["cannon", "old-cannon"],
+        "debris" if size >= 7.0 => &["collapse", "debris"],
+        _ => names,
+    };
+    let Some(group) = names.iter().find_map(|name| exactly(name)) else { return; };
+    let strength = (0.75 + size / 16.0).clamp(0.75, 1.25);
+    let place = Some(place).filter(|_| what != "thunder"); // that is everywhere
+    commands.queue(move |world: &mut World| {
+        world.resource_mut::<Desk>().wishes.push(Wish { group, place, strength, origin: Origin::Event });
+    });
+}
+
+/// How the weather sounds from now on: "rain", "snow", "dust", "leaves" and 0 to 1.
+pub fn weather(commands: &mut Commands, kind: &str, strength: f32) {
+    let kind = kind.to_string();
+    commands.queue(move |world: &mut World| {
+        world.resource_mut::<Desk>().weather = (kind, strength.clamp(0.0, 1.0));
+    });
+}
+
+/// The game goes to this map: its surroundings and the sound of its ground.
+pub fn enter_map(commands: &mut Commands, name: &str) {
+    let place = slug_of_map(name);
+    commands.queue(move |world: &mut World| {
+        let mut desk = world.resource_mut::<Desk>();
+        // The birds of one map are not heard on the next one: a crypt nobody recorded anything for is silent.
+        let known = MAPS.iter().any(|map| slug_of_map(map.name) == place);
+        desk.ambience.wanted = Some(bed_of(groups(), &place).or_else(|| if known { None } else { surroundings(true) }));
+        desk.map = place;
+        desk.entered = true;
+    });
+}
+
+// ---------------------------------------------------------------------------
+// Classes: how far a sound carries and what it is worth
+// ---------------------------------------------------------------------------
+
+struct Class {
+    name: &'static str,
+    /// Up to this many metres it is heard as from close by; from `far` on only its far version is.
+    near: f32,
+    far: f32,
+    /// How fast it gets quieter beyond `near`: 1 = half at twice the distance.
+    drop: f32,
+    /// Who makes room for whom when too much sounds at once.
+    rank: u8,
+    /// How far surroundings, music and small noises step back for it, 0 to 1.
+    push: f32,
+    /// So many of one sound at most start within so many seconds.
+    most: usize,
+    within: f32,
+    /// How much higher or lower it may be from one time to the next.
+    vary: f32,
+    /// How loud its files are (LUFS), as sound_files.py writes them.
+    loud: f32,
+}
+
+#[allow(clippy::too_many_arguments)]
+const fn class(name: &'static str, near: f32, far: f32, drop: f32, rank: u8, push: f32, most: usize, within: f32,
+               vary: f32, loud: f32) -> Class {
+    Class { name, near, far, drop, rank, push, most, within, vary, loud }
+}
+
+const CLASSES: &[Class] = &[
+    class("effect", 20.0, 140.0, 1.0, 5, 0.1, 2, 0.08, 0.05, -20.0), // the first one is for everything unknown
+    class("cannon", 45.0, 320.0, 0.85, 9, 0.85, 2, 0.08, 0.03, -11.0),
+    class("explosion", 45.0, 350.0, 0.85, 10, 1.0, 3, 0.10, 0.04, -10.0),
+    class("launch", 35.0, 250.0, 0.9, 8, 0.45, 2, 0.10, 0.04, -14.0),
+    class("heavy-gun", 35.0, 260.0, 0.9, 7, 0.4, 2, 0.05, 0.02, -13.0),
+    class("burst", 30.0, 220.0, 0.95, 6, 0.3, 2, 0.08, 0.02, -14.0),
+    class("gun", 30.0, 220.0, 0.95, 6, 0.25, 3, 0.06, 0.03, -15.0),
+    class("impact", 30.0, 220.0, 0.95, 7, 0.4, 2, 0.10, 0.05, -14.0),
+    class("debris", 20.0, 120.0, 1.0, 4, 0.1, 2, 0.15, 0.06, -20.0),
+    class("hit", 12.0, 60.0, 1.15, 5, 0.1, 2, 0.08, 0.06, -20.0),
+    class("swing", 10.0, 50.0, 1.2, 3, 0.0, 2, 0.08, 0.06, -23.0),
+    class("body", 8.0, 40.0, 1.2, 3, 0.0, 2, 0.15, 0.06, -26.0),
+    class("step", 6.0, 30.0, 1.3, 1, 0.0, 3, 0.30, 0.06, -30.0),
+    class("voice", 15.0, 80.0, 1.1, 6, 0.0, 2, 0.50, 0.03, -20.0),
+    class("animal", 15.0, 120.0, 1.0, 4, 0.0, 2, 0.50, 0.04, -20.0),
+    class("magic", 25.0, 150.0, 1.0, 6, 0.25, 2, 0.08, 0.04, -18.0),
+    class("fire", 10.0, 80.0, 1.1, 4, 0.0, 2, 0.08, 0.02, -26.0),
+    class("engine", 18.0, 160.0, 1.0, 5, 0.0, 2, 0.08, 0.02, -23.0),
+    class("machine", 12.0, 80.0, 1.1, 4, 0.0, 2, 0.08, 0.04, -24.0),
+    class("weather", 1000.0, 9000.0, 0.0, 9, 0.0, 1, 0.08, 0.0, -30.0),
+    class("bed", 1000.0, 9000.0, 0.0, 9, 0.0, 1, 0.08, 0.0, -34.0),
+    class("music", 1000.0, 9000.0, 0.0, 10, 0.0, 1, 0.08, 0.0, -26.0),
+    class("menu", 1000.0, 9000.0, 0.0, 10, 0.0, 1, 0.08, 0.0, -26.0),
+];
+
+/// What the beginning of a name says, for sounds that bring no class of their own.
+const BY_NAME: &[(&str, &str)] = &[
+    ("explosion", "explosion"), ("thunder", "explosion"), ("cannon", "cannon"), ("old-cannon", "cannon"),
+    ("tank-shot", "cannon"), ("missile", "launch"), ("burst", "burst"), ("rifle", "gun"), ("sniper", "gun"),
+    ("shotgun", "gun"), ("pistol", "gun"), ("laser", "gun"), ("armour", "impact"), ("collapse", "impact"),
+    ("ricochet", "hit"), ("debris", "debris"), ("wood-break", "debris"), ("glass", "debris"), ("magic", "magic"),
+    ("machine", "machine"), ("wind", "weather"), ("rain", "weather"),
+];
+
+fn class_named(name: &str) -> Option<&'static Class> {
+    CLASSES.iter().find(|class| class.name == name)
+}
+
+fn class_of(sound: &DexSound) -> &'static Class {
+    let by_kind = || match sound.kind {
+        "music" | "menu" => sound.kind,
+        "ambience" => "bed",
+        "loop" if listed(sound.when, "engine") => "engine",
+        "loop" if listed(sound.when, "weather") => "weather",
+        "loop" => "fire",
+        _ if listed(sound.when, "call") => "animal",
+        "voice" => "voice",
+        _ if listed(sound.when, "step") => "step",
+        _ if listed(sound.when, "hit") => "hit",
+        _ if listed(sound.when, "fall") => "body",
+        _ => "effect",
+    };
+    // Water that runs somewhere is heard there, not everywhere like the rain.
+    let at_a_place = listed(sound.when, "engine") && matches!(sound.class, "weather" | "bed");
+    class_named(if at_a_place { "fire" } else { sound.class })
+        .or_else(|| class_named(BY_NAME.iter().find(|(start, _)| sound.name.starts_with(start))?.1)
+            .filter(|class| (sound.kind == "effect" || sound.kind == "loop") && class.name != "music"))
+        .or_else(|| class_named(by_kind()))
+        .unwrap_or(&CLASSES[0])
+}
+
+// ---------------------------------------------------------------------------
+// Names
+// ---------------------------------------------------------------------------
+
+/// All versions of one sound: "cannon" is cannon-1, cannon-2 and cannon-3.
+struct Group {
+    name: &'static str,
+    /// Numbers of its versions in `SOUNDS`.
+    versions: Vec<usize>,
+    kind: &'static str,
+    when: &'static str,
+    who: &'static str,
+    map: &'static str,
+    also: &'static str,
+    level: f32,
+    class: &'static Class,
+}
+
+fn without_number(name: &str) -> &str {
+    match name.rsplit_once('-') {
+        Some((stem, number)) if !stem.is_empty() && !number.is_empty()
+            && number.bytes().all(|byte| byte.is_ascii_digit()) => stem,
+        _ => name,
+    }
+}
+
+fn groups() -> &'static [Group] {
+    static GROUPS: OnceLock<Vec<Group>> = OnceLock::new();
+    GROUPS.get_or_init(|| {
+        let mut groups: Vec<Group> = Vec::new();
+        for (index, sound) in SOUNDS.iter().enumerate() {
+            let DexSound { kind, when, who, map, also, level, .. } = *sound;
+            let name = without_number(sound.name);
+            match groups.iter_mut().find(|group| group.name == name) {
+                Some(group) => group.versions.push(index),
+                None => groups.push(Group {
+                    name, versions: vec![index], kind, when, who, map, also, level, class: class_of(sound),
+                }),
+            }
+        }
+        groups
+    })
+}
+
+/// Has the game a sound of this kind, "music", "ambience" or "voice"? "" asks for any.
+pub(crate) fn has_kind(kind: &str) -> bool {
+    groups().iter().any(|group| kind.is_empty() || group.kind == kind)
+}
+
+fn exactly(name: &str) -> Option<usize> {
+    groups().iter().position(|group| group.name == name)
+}
+
+/// The surroundings of this map: its own ones, else those that belong everywhere, never those of another map.
+fn bed_of(groups: &[Group], place: &str) -> Option<usize> {
+    let beds = || groups.iter().enumerate().filter(|(_, group)| group.kind == "ambience");
+    beds().find(|(_, group)| listed(group.map, place)).or_else(|| beds().find(|(_, group)| group.map.is_empty()))
+        .map(|(index, _)| index)
+}
+
+/// What is heard while the game has named no map of its list, as on a title screen; `open`: under the sky.
+fn surroundings(open: bool) -> Option<usize> {
+    exactly("ambience")
+        .or_else(|| groups().iter().position(|group| group.kind == "ambience"))
+        .or_else(|| groups().iter().position(|group| open && (group.class.name == "bed" || group.name == "wind")))
+}
+
+/// Surroundings can belong to several maps; without a word from the game it is the first one.
+fn first_map(group: usize) -> String {
+    groups()[group].map.split(' ').next().unwrap_or_default().to_string()
+}
+
+fn slug(name: &str) -> String {
+    let plain: String = name.chars()
+        .map(|letter| if letter.is_ascii_alphanumeric() { letter.to_ascii_lowercase() } else { '-' })
+        .collect();
+    plain.split('-').filter(|word| !word.is_empty()).collect::<Vec<_>>().join("-")
+}
+
+/// "River Port" is "river-port"; a name without a Latin letter is "map-2", as sound_finder.py calls it.
+fn slug_of_map(name: &str) -> String {
+    let plain = slug(name);
+    match MAPS.iter().position(|map| map.name == name).filter(|_| plain.is_empty()) {
+        Some(number) => format!("map-{}", number + 1),
+        None => plain,
+    }
+}
+
+/// The sound of this name, else the one that all its words fit: "tank-shot" finds "cannon".
+fn find(name: &str) -> Option<usize> {
+    static KNOWN: OnceLock<Mutex<HashMap<String, Option<usize>>>> = OnceLock::new();
+    let mut known = KNOWN.get_or_init(Default::default).lock().ok()?;
+    if let Some(found) = known.get(name) {
+        return *found;
+    }
+    let found = look_up(groups(), name);
+    if found.is_none() {
+        info!("DEX_SOUND nothing fits the name {name:?}");
+    }
+    known.insert(name.to_string(), found);
+    found
+}
+
+/// Words that say nothing about what is heard. sound_finder.py has the same list and the same rule.
+const FILLER: &str = "sound sounds effect ui hud the and of my own enemy enemies friendly player rival big small huge large heavy \
+                      light loud quiet soft fast slow near far distant close short long left right new old main first second";
+
+/// A wrong sound is worse than none: a "missile-lock" is not the launch of a missile. So every word
+/// that says something must fit. Who makes it may be in the name too, but "tank" alone says nothing.
+fn look_up(groups: &[Group], name: &str) -> Option<usize> {
+    let wanted = slug(name);
+    let stem = without_number(&wanted);
+    if let Some(index) = groups.iter().position(|group| group.name == wanted || group.name == stem) {
+        return Some(index);
+    }
+    let words: Vec<&str> = stem.split('-').filter(|word| !word.is_empty()).collect();
+    let telling: Vec<&str> = words.iter().copied()
+        .filter(|word| !listed(FILLER, word) && !word.bytes().all(|byte| byte.is_ascii_digit()))
+        .collect();
+    let track = matches!(words.first(), Some(&"music" | &"ambience"));
+    let mut best = (0, None);
+    for (index, group) in groups.iter().enumerate() {
+        // Music never stands in for an effect, nor the other way round.
+        let called = |word: &str| group.name.split('-').any(|own| own == word);
+        let meant = |word: &str| listed(group.also, word);
+        let by = |word: &str| group.who.split([' ', '-']).any(|own| own == word);
+        if matches!(group.kind, "music" | "ambience") != track || !telling.iter().any(|word| called(word) || meant(word))
+            || !telling.iter().all(|word| called(word) || meant(word) || by(word)) {
+            continue;
+        }
+        let points: usize = words.iter()
+            .map(|word| 2 * usize::from(called(word)) + usize::from(meant(word)))
+            .sum();
+        if points > best.0 {
+            best = (points, Some(index));
+        }
+    }
+    best.1
+}
+
+// ---------------------------------------------------------------------------
+// The desk: everything that sounds right now
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, PartialEq)]
+enum Origin {
+    Game,
+    /// An actor did it.
+    Deed,
+    Event,
+}
+
+struct Wish {
+    group: usize,
+    place: Option<Vec3>,
+    strength: f32,
+    origin: Origin,
+}
+
+fn ask(commands: &mut Commands, name: &str, place: Option<Vec3>) -> bool {
+    let Some(group) = find(name) else { return false; };
+    commands.queue(move |world: &mut World| {
+        world.resource_mut::<Desk>().wishes.push(Wish { group, place, strength: 1.0, origin: Origin::Game });
+    });
+    true
+}
+
+fn choose_track(commands: &mut Commands, name: &str, kind: &'static str) -> bool {
+    // Music of an older project has no kind yet, so any sound of exactly this name will do.
+    let index = exactly(name).or_else(|| find(name).filter(|index| groups()[*index].kind == kind));
+    let Some(index) = index else { return false; };
+    commands.queue(move |world: &mut World| {
+        let mut desk = world.resource_mut::<Desk>();
+        if kind == "music" {
+            desk.music.wanted = Some(Some(index));
+            return;
+        }
+        desk.ambience.wanted = Some(Some(index));
+        if !groups()[index].map.is_empty() {
+            desk.map = first_map(index);
+        }
+    });
+    true
+}
+
+/// Music or surroundings: what the game wants and what plays now.
+#[derive(Default)]
+struct Track {
+    /// None = the game has said nothing yet; Some(None) = silence.
+    wanted: Option<Option<usize>>,
+    playing: Option<usize>,
+}
+
+struct Past {
+    at: f32,
+    group: usize,
+    place: Option<Vec3>,
+    origin: Origin,
+    loud: f32,
+}
+
+/// How much is left of a sound at this age: the recordings fall by about 60 dB over their length.
+fn left_of(age: f32, seconds: f32) -> f32 {
+    10f32.powf(-3.0 * (age / seconds.max(0.1)).clamp(0.0, 1.0))
+}
+
+/// LUFS as a factor.
+fn factor(loud: f32) -> f32 {
+    10f32.powf(loud / 20.0)
+}
+
+#[derive(Resource)]
+struct Desk {
+    /// The files of every sound: near, middle, far.
+    files: Vec<[Option<Handle<AudioSource>>; 3]>,
+    wishes: Vec<Wish>,
+    past: Vec<Past>,
+    /// The versions of each group that were heard last, the newest last.
+    versions: HashMap<usize, VecDeque<usize>>,
+    /// When this actor last made this kind of noise.
+    noise: HashMap<(Entity, &'static str), f32>,
+    /// The way each walker went since the last step.
+    way: HashMap<Entity, f32>,
+    /// The luck of what sounds on and on and has no `DexNumber`, from the place where it was heard first.
+    luck: HashMap<Entity, f32>,
+    music: Track,
+    ambience: Track,
+    weather: (String, f32),
+    map: String,
+    next_call: f32,
+    /// How much happens right now; the music steps back for it.
+    bustle: f32,
+    /// Big sounds: (when they reach the ear, how far everything else steps back).
+    pushes: Vec<(f32, f32)>,
+    /// How strong the effects were within the last seconds, and how far all of them are turned down for it.
+    strong: f32,
+    /// How much of that came from cannons and explosions.
+    strong_big: f32,
+    turned: f32,
+    /// How loud music and surroundings are because of an open page, 0..1, and since when the round waits (a moment more:
+    /// the fanfare is asked for just before the page of the result opens).
+    hush: f32,
+    stands_since: Option<f32>,
+    /// Files that are unpacked before anybody shoots.
+    early: Vec<(usize, usize)>,
+    /// The game has entered a map; before that it may be in its menu.
+    entered: bool,
+    ready_at: Option<f32>,
+    /// The way to the sound card; None = nobody listens.
+    line_out: Option<LineOut>,
+    started: u64,
+    dice: u32,
+}
+
+/// Another version than the last ones: of four never the last two. `roll` is 0 to 1.
+fn another(count: usize, last: &mut VecDeque<usize>, roll: f32) -> usize {
+    while last.len() > (count / 2).min(count.saturating_sub(1)) {
+        last.pop_front();
+    }
+    let free: Vec<usize> = (0..count).filter(|number| !last.contains(number)).collect();
+    let number = free[((roll * free.len() as f32) as usize).min(free.len() - 1)];
+    if count > 1 {
+        last.push_back(number);
+    }
+    number
+}
+
+/// How far a sound that began at `starts` is pushed aside: only by what came after it. The echo of a big one
+/// stays behind the next one and does not come up again.
+fn pushed_since(pushes: &[(f32, f32)], now: f32, starts: f32, stays: bool) -> f32 {
+    pushes.iter().filter(|(at, _)| *at > starts + 0.05)
+        .map(|(at, strength)| strength * swell(if stays { (now - at).min(0.2) } else { now - at })).fold(0.0, f32::max)
+}
+
+/// How far things step back at this age of a big sound: at once, held a moment, back within a second.
+fn swell(age: f32) -> f32 {
+    if age < 0.0 { 0.0 } else if age < 0.04 { age / 0.04 } else if age < 0.25 { 1.0 } else { ((0.25 - age) / 0.6).exp() }
+}
+
+impl Desk {
+    fn roll(&mut self) -> f32 {
+        self.dice ^= self.dice << 13;
+        self.dice ^= self.dice >> 17;
+        self.dice ^= self.dice << 5;
+        (self.dice % 10_000) as f32 / 10_000.0
+    }
+
+    fn pick(&mut self, group: usize) -> usize {
+        let roll = self.roll();
+        let versions = &groups()[group].versions;
+        versions[another(versions.len(), self.versions.entry(group).or_default(), roll)]
+    }
+
+    /// 0 = nothing big sounds, 1 = right beside an explosion.
+    fn pushed(&self, now: f32) -> f32 {
+        self.pushes.iter().map(|(at, strength)| strength * swell(now - at)).fold(0.0, f32::max)
+    }
+
+
+    /// Something that goes on and on; it fades in. Every vehicle keeps a version, a place in the
+    /// recording and a pitch of its own.
+    fn line(&mut self, now: f32, line: &Line) -> Voice {
+        self.started += 1;
+        let versions = &groups()[line.group].versions;
+        let (sound, from) = match line.role {
+            Role::Of(_) => {
+                let own = line.luck;
+                (versions[(own * versions.len() as f32) as usize % versions.len()], (own * 7.3).fract())
+            }
+            _ => (self.pick(line.group), 0.0),
+        };
+        Voice {
+            group: line.group, sound, role: line.role, place: line.place, gain: line.gain, fade: 0.0, toward: 1.0,
+            speed: line.speed, from: from * (SOUNDS[sound].seconds - 1.0).max(0.0), starts: now, ends: f32::INFINITY,
+            aim: Aim::default(), low: 1.0, number: self.started, sent: false,
+        }
+    }
+}
+
+/// 0 to 1, always the same for one number and far from that of the next one. The number is a `DexNumber`, never
+/// an `Entity`: that one is another one every time, and two films of one game would not sound the same.
+fn luck_of(number: u32) -> f32 {
+    let mixed = u64::from(number).wrapping_add(1).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+    (mixed >> 40) as f32 / (1u64 << 24) as f32
+}
+
+/// The luck of a fire that the game has put here itself.
+fn luck_at(place: Vec3) -> f32 {
+    luck_of(place.to_array().iter().fold(7, |sum: u32, part| sum.wrapping_mul(0x0100_0193) ^ (part * 100.0).round().to_bits()))
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Role {
+    Once,
+    /// The engine or the `DexLoop` of an entity.
+    Of(Entity),
+    Weather,
+    /// A battle far away, under the surroundings of the place.
+    Battle,
+    Music,
+    Ambience,
+}
+
+/// What reaches the ears of one sound: how loud left and right, how wide it lies between them,
+/// above which tone it gets dull, and how much of its near, middle and far file.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Aim {
+    left: f32,
+    right: f32,
+    width: f32,
+    air: f32,
+    parts: [f32; 3],
+}
+
+impl Default for Aim {
+    fn default() -> Self {
+        Aim { left: 0.0, right: 0.0, width: 1.0, air: CLEAR, parts: [1.0, 0.0, 0.0] }
+    }
+}
+
+/// One sound that is heard now.
+#[derive(Component)]
+pub struct Voice {
+    group: usize,
+    sound: usize,
+    role: Role,
+    place: Option<Vec3>,
+    /// Own loudness without distance.
+    gain: f32,
+    /// Lines fade towards 1 or 0; everything else is there at once.
+    fade: f32,
+    toward: f32,
+    speed: f32,
+    /// Second of the recording at which a loop begins.
+    from: f32,
+    /// When it reaches the ear and when its place is free again.
+    starts: f32,
+    ends: f32,
+    /// What the ears get now. For a sound that plays once it stays as it was at the start ...
+    aim: Aim,
+    /// ... but something bigger that comes later, and a long battle, turn it down.
+    low: f32,
+    number: u64,
+    sent: bool,
+}
+
+impl Voice {
+    /// For the census: name, loudness at the ears, whether it goes on, whether it is only a bed
+    /// (music, the place, the weather, a war far away).
+    pub fn heard(&self) -> (&'static str, f32, bool, bool) {
+        let bed = matches!(self.role, Role::Music | Role::Ambience | Role::Weather | Role::Battle);
+        (groups()[self.group].name, self.aim.left.max(self.aim.right) * self.low, self.role != Role::Once, bed)
+    }
+}
+
+/// `silent`: nobody listens (a film, a photo, a test). Everything is worked out and nothing played.
+pub fn plugin(app: &mut App, silent: bool) {
+    let server = app.world().resource::<AssetServer>().clone();
+    let file = |path: &'static str| (!path.is_empty()).then(|| server.load(path));
+    let files = SOUNDS.iter().map(|sound| [file(sound.path), file(sound.middle), file(sound.far)]).collect();
+    app.add_audio_source::<Console>();
+    let line_out = (!silent && !SOUNDS.is_empty()).then(|| {
+        let (console, line_out) = open_console();
+        let console = app.world_mut().resource_mut::<Assets<Console>>().add(console);
+        app.world_mut().spawn((AudioPlayer(console), PlaybackSettings::ONCE));
+        line_out
+    });
+    app.insert_resource(Desk {
+        files,
+        wishes: Vec::new(),
+        past: Vec::new(),
+        versions: HashMap::new(),
+        noise: HashMap::new(),
+        way: HashMap::new(),
+        luck: HashMap::new(),
+        music: Track::default(),
+        ambience: Track::default(),
+        weather: (String::new(), 0.0),
+        map: String::new(),
+        next_call: 6.0,
+        bustle: 0.0,
+        pushes: Vec::new(),
+        strong: 0.0,
+        strong_big: 0.0,
+        turned: 1.0,
+        hush: 1.0,
+        stands_since: None,
+        early: files_to_unpack(),
+        entered: false,
+        ready_at: None,
+        line_out,
+        started: 0,
+        dice: 0x9e37_79b9,
+    })
+    .init_resource::<DexVolume>()
+    .init_resource::<DexEars>()
+    .init_resource::<DexHeard>()
+    .init_resource::<EarsNow>()
+    .init_resource::<Reel>()
+    .add_observer(hear_buttons)
+    .add_observer(|_: On<DexRoundCleared>, mut voices: Query<&mut Voice>| {
+        for mut voice in voices.iter_mut().filter(|voice| voice.role == Role::Once && voice.place.is_some()) {
+            voice.toward = 0.0; // the last shots of a round do not sound into the next one
+        }
+    })
+    .add_systems(Startup, show_volumes)
+    .add_systems(Update, hear_screen)
+    .add_systems(PostUpdate, (place_ears, hear_deeds, keep_loops, change_tracks, play_wishes, mix, note_reel,
+                              tell_the_tester).chain().after(TransformSystems::Propagate));
+}
+
+// ---------------------------------------------------------------------------
+// Where the ears are
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, Debug)]
+struct Ears {
+    at: Vec3,
+    right: Vec3,
+    /// Metres from the middle of the picture to its side, there where the camera looks.
+    seen: f32,
+}
+
+#[derive(Resource)]
+struct EarsNow(Ears);
+
+impl Default for EarsNow {
+    fn default() -> Self {
+        EarsNow(Ears { at: Vec3::ZERO, right: Vec3::X, seen: 12.0 })
+    }
+}
+
+/// What one ear gets of a sound at some place.
+#[derive(Clone, Copy, Debug)]
+struct Heard {
+    gain: f32,
+    /// -1 left to 1 right.
+    side: f32,
+    /// Metres, as far as it seems in this picture.
+    distance: f32,
+}
+
+impl Ears {
+    /// Seen from above, the ears hang just over the ground in the middle of the picture: a battle is
+    /// as near as it looks. Behind a character, or in his eyes, they are a few metres ahead.
+    fn new(eye: Vec3, ahead: Vec3, right: Vec3, ground: f32, spread: f32, flat: Option<f32>) -> Self {
+        let steep = smooth((-ahead.y - 0.25) / 0.35);
+        let down = if ahead.y < -0.02 { ((eye.y - ground) / -ahead.y).clamp(2.0, 400.0) } else { 400.0 };
+        let reach = down.min(8.0) + steep * (down - down.min(8.0));
+        Ears { at: eye + ahead * reach * 0.92, right, seen: flat.unwrap_or(reach * spread).max(3.0) }
+    }
+
+    /// A picture from high above shows more, and what it shows shall not sound far away.
+    fn scale(&self) -> f32 {
+        (self.seen / 30.0).clamp(1.0, 4.0)
+    }
+
+    fn hear(&self, place: Option<Vec3>, class: &Class) -> Heard {
+        let Some(place) = place else { return Heard { gain: 1.0, side: 0.0, distance: 0.0 }; };
+        let way = place - self.at;
+        let distance = way.length() / self.scale();
+        if !distance.is_finite() {
+            return Heard { gain: 0.0, side: 0.0, distance: class.far }; // nowhere: nobody hears it
+        }
+        let gain = if distance <= class.near { 1.0 } else { (class.near / distance).powf(class.drop) };
+        let side = way.dot(self.right) / way.length().max(self.seen * 0.9) * 0.9;
+        Heard { gain, side: side.clamp(-0.85, 0.85), distance }
+    }
+}
+
+fn smooth(part: f32) -> f32 {
+    let part = part.clamp(0.0, 1.0);
+    part * part * (3.0 - 2.0 * part)
+}
+
+/// How much of the near, the middle and the far file is heard. What has no such file keeps the near one.
+fn parts_of(class: &Class, distance: f32, has: [bool; 3]) -> [f32; 3] {
+    let way = (distance.max(1.0) / class.near).ln() / (class.far / class.near).ln();
+    let middle = smooth((way - 0.25) / 0.2);
+    let far = smooth((way - 0.7) / 0.25);
+    let [near, middle, far] = match has {
+        [_, true, true] => [1.0 - middle, middle * (1.0 - far), far],
+        [_, true, false] => [1.0 - middle, middle, 0.0],
+        [_, false, true] => [1.0 - far, 0.0, far],
+        _ => [1.0, 0.0, 0.0],
+    };
+    // Between adding the waves (1) and adding their power (0.5): the files are half alike.
+    [near, middle, far].map(|part| if part < 0.02 { 0.0 } else { part.powf(0.7) })
+}
+
+/// Loudness for both ears. In the middle a recording is heard exactly as it is.
+fn balance(gain: f32, side: f32) -> (f32, f32) {
+    let turn = (side + 1.0) * FRAC_PI_4;
+    (gain * turn.cos() * SQRT_2, gain * turn.sin() * SQRT_2)
+}
+
+/// Everything about a sound at this place, for this loudness.
+fn aimed(heard: Heard, class: &Class, whole: f32, has: [bool; 3]) -> Aim {
+    let (left, right) = balance(whole, heard.side);
+    let big = class.rank >= 6;
+    let away = smooth(heard.distance / class.far);
+    // From far away a small thing is one point; an echo stays all around.
+    let width = (1.0 - away * if big { 0.2 } else { 0.7 }) * (1.0 - 0.6 * heard.side.abs());
+    // The middle and the far file are dull already; without them the air does all of it.
+    let clear = if has[1] || has[2] { 220.0 } else { 60.0 };
+    let air = if heard.distance <= class.near { CLEAR } else { CLEAR / (1.0 + (heard.distance - class.near) / clear) };
+    Aim { left, right, width, air, parts: parts_of(class, heard.distance, has) }
+}
+
+#[allow(clippy::type_complexity)]
+fn place_ears(
+    mut ears: ResMut<EarsNow>,
+    wish: Res<DexEars>,
+    air: Option<Res<crate::look::DexAir>>,
+    cameras: Query<(&Camera, &GlobalTransform, Option<&Projection>), With<Camera3d>>,
+) {
+    let front = cameras.iter().filter(|(camera, ..)| camera.is_active).max_by_key(|(camera, ..)| camera.order);
+    if let Some((_, camera, lens)) = front {
+        let (spread, flat) = match lens {
+            Some(Projection::Perspective(lens)) => ((lens.fov * 0.5).tan() * lens.aspect_ratio.clamp(0.5, 3.0), None),
+            Some(Projection::Orthographic(lens)) => (0.7, Some(lens.area.width() * 0.5)),
+            _ => (0.7, None),
+        };
+        let eye = camera.translation();
+        let ground = air.map_or(0.0, |air| crate::land::ground_height(eye, &air));
+        ears.0 = Ears::new(eye, *camera.forward(), *camera.right(), ground, spread, flat);
+    }
+    if let Some(place) = wish.at {
+        ears.0.at = place;
+    }
+}
+
+fn kind_volume(volume: &DexVolume, kind: &str) -> f32 {
+    volume.all * MASTER * match kind {
+        "music" => volume.music,
+        "ambience" => volume.ambience,
+        "voice" => volume.voices,
+        "menu" => volume.menu,
+        _ => volume.effects,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// What plays by itself
+// ---------------------------------------------------------------------------
+
+fn listed(words: &str, word: &str) -> bool {
+    words.split(' ').any(|own| own == word)
+}
+
+/// The sound this model makes at this moment; the one of the map we are on when there are several.
+fn own_sound(model: usize, when: &str, map: &str) -> Option<usize> {
+    let model = MODELS.get(model)?;
+    let moment = if when == "run" { "step" } else { when };
+    groups().iter().enumerate()
+        .filter(|(_, group)| listed(group.when, moment) && (when != "engine" || fits(group, when)))
+        .filter(|(_, group)| listed(group.who, model.role) || listed(group.who, model.look_of))
+        .min_by_key(|(_, group)| (!(group.map.is_empty() || listed(group.map, map)), !fits(group, when)))
+        .map(|(index, _)| index)
+}
+
+/// Does something of this model go on by itself: an engine, a fire, a waterfall? It is asked of everything that
+/// stands in the world, so the answer is looked up once.
+fn hums(model: usize) -> bool {
+    static KNOWN: OnceLock<Vec<bool>> = OnceLock::new();
+    let known = KNOWN.get_or_init(|| MODELS.iter().map(|model| groups().iter().any(|group| fits(group, "engine")
+        && listed(group.when, "engine") && (listed(group.who, model.role) || listed(group.who, model.look_of)))).collect());
+    known.get(model).copied().unwrap_or(false)
+}
+
+/// An engine is a loop, not a car that passes; a shot is a shot before it is loading or brass; and
+/// who runs does not sound like who walks.
+fn fits(group: &Group, when: &str) -> bool {
+    match when {
+        "engine" => group.kind == "loop",
+        "attack" => !matches!(group.class.name, "body" | "machine" | "debris" | "step"),
+        "step" => group.class.name != "body" && !group.name.starts_with("run-"),
+        "run" => group.name.starts_with("run-"),
+        _ => true,
+    }
+}
+
+/// An actor makes this kind of noise, unless it did so a moment ago.
+fn noise_of(desk: &mut Desk, now: f32, actor: Entity, model: usize, at: Vec3, when: &'static str, strength: f32) -> bool {
+    let Some(group) = own_sound(model, when, &desk.map) else { return false; };
+    let rest = match when {
+        // A car that scrapes along a wall is one crash, not fifty; every shell on a tank counts.
+        "hit" if MODELS[model].kind == "vehicle" && !matches!(groups()[group].name, "armour-hit" | "ricochet") => 0.7,
+        "step" | "run" | "hit" => 0.1,
+        "attack" if groups()[group].class.name == "burst" => TWICE_SECONDS, // several shots in one recording
+        "attack" => 0.05,
+        "hurt" => 1.2,
+        _ => 5.0,
+    };
+    if desk.noise.get(&(actor, when)).is_none_or(|before| now - before >= rest) {
+        desk.noise.insert((actor, when), now);
+        desk.wishes.push(Wish { group, place: Some(at), strength, origin: Origin::Deed });
+    }
+    true
+}
+
+/// Is this tank struck by a bullet and not by a shell? Of everything told lately: (class, seconds ago, metres from
+/// the tank). What bursts right there is a shell. Otherwise it is a bullet as soon as anybody fires a rifle; a cannon
+/// far away says nothing about this tank, and neither does its own.
+fn by_bullet<'a>(told: impl Iterator<Item = (&'a str, f32, f32)>) -> bool {
+    let (mut shots, mut burst) = (false, false);
+    for (class, age, metres) in told {
+        shots |= matches!(class, "gun" | "burst");
+        burst |= class == "explosion" && age <= TWICE_SECONDS && metres <= TWICE_METRES;
+    }
+    shots && !burst
+}
+
+/// Attacks, hits, falls and steps, from the marks and the way of the actors.
+#[allow(clippy::type_complexity)]
+fn hear_deeds(
+    time: Res<Time<Real>>,
+    game_time: Res<Time>,
+    mut desk: ResMut<Desk>,
+    swings: Query<(Entity, &DexModelIndex, &GlobalTransform), (Added<DexSwing>, Without<DexQuiet>)>,
+    hits: Query<(Entity, &DexModelIndex, &GlobalTransform), (Added<DexHit>, Without<DexQuiet>)>,
+    bodies: Query<(Entity, &DexModelIndex, &GlobalTransform, Ref<Fallen>), Without<DexQuiet>>,
+    walkers: Query<(Entity, &DexModelIndex, &GlobalTransform, &Travel), (Without<DexQuiet>, Without<Fallen>)>,
+    (air, hud): (Res<DexAir>, Res<Hud>),
+) {
+    if hud.on_title {
+        return; // the place lives behind the title, but the round stands: its steps would all be heard at the start
+    }
+    let (now, step) = (time.elapsed_secs(), game_time.delta_secs());
+    for (actor, model, place) in &swings {
+        noise_of(&mut desk, now, actor, model.0, place.translation(), "attack", 1.0);
+    }
+    for (actor, model, place) in &hits {
+        let armour = own_sound(model.0, "hit", &desk.map).is_some_and(|group| groups()[group].name.starts_with("armour-hit"));
+        let told = desk.past.iter().map(|past| (past.group, past.place, now - past.at))
+            .chain(desk.wishes.iter().map(|wish| (wish.group, wish.place, 0.0)))
+            .filter(|(group, ..)| !groups()[*group].name.starts_with("laser"))
+            .map(|(group, at, age)| {
+                (groups()[group].class.name, age, at.map_or(f32::INFINITY, |at| at.distance(place.translation())))
+            });
+        match exactly("ricochet").filter(|_| armour && by_bullet(told)) {
+            Some(group) if desk.noise.get(&(actor, "hit")).is_none_or(|before| now - before >= 0.1) => {
+                desk.noise.insert((actor, "hit"), now);
+                desk.wishes.push(Wish { group, place: Some(place.translation()), strength: 1.0, origin: Origin::Deed });
+            }
+            Some(_) => {}
+            None => _ = noise_of(&mut desk, now, actor, model.0, place.translation(), "hit", 1.0),
+        }
+        noise_of(&mut desk, now, actor, model.0, place.translation(), "hurt", 1.0);
+    }
+    for (actor, model, place, fallen) in &bodies {
+        if fallen.is_added() {
+            // Who has no death cry of his own cries as when he is hurt.
+            if !noise_of(&mut desk, now, actor, model.0, place.translation(), "death", 1.0) {
+                noise_of(&mut desk, now, actor, model.0, place.translation(), "hurt", 1.1);
+            }
+        } else if fallen.age >= LANDS && fallen.age - step < LANDS {
+            noise_of(&mut desk, now, actor, model.0, place.translation(), "fall", 1.0);
+        }
+    }
+    for (actor, index, place, travel) in &walkers {
+        let model = &MODELS[index.0];
+        // The steps on the shelf were recorded in the open: nobody hears them on the bottom of the sea.
+        if model.kind != "character" || matches!(model.moves, "fly" | "swim") || air.around == "under water" {
+            continue;
+        }
+        let (speed, high) = (travel.velocity.with_y(0.0).length(), model.height.clamp(0.3, 6.0));
+        // Legs of this length take steps this long at this speed.
+        let long = high * (0.28 + 0.09 * speed.min(6.0));
+        let way = desk.way.entry(actor).or_insert(0.0);
+        *way += speed * step;
+        if *way >= long {
+            *way = (*way - long).min(long * 0.5);
+            let when = if speed > 1.7 * high.min(2.2) { "run" } else { "step" };
+            noise_of(&mut desk, now, actor, index.0, place.translation(), when, (0.55 + speed * 0.13).clamp(0.6, 1.4));
+        }
+    }
+    if desk.noise.len() > 600 {
+        desk.noise.retain(|_, at| now - *at < 8.0);
+    }
+    if desk.way.len() > 600 {
+        desk.way.retain(|actor, _| walkers.contains(*actor));
+    }
+}
+
+/// Every button clicks, by mouse and by keyboard.
+fn hear_buttons(_: On<Activate>, mut desk: ResMut<Desk>) {
+    if let Some(group) = exactly("click") {
+        desk.wishes.push(Wish { group, place: None, strength: 1.0, origin: Origin::Event });
+    }
+}
+
+/// The menus that DEX draws click too, and their sliders set the volumes, unless settings.rs does it for this game: then
+/// one only hears how loud it is now.
+fn hear_screen(mut clicks: MessageReader<crate::hud::HudClick>, mut desk: ResMut<Desk>, mut volume: ResMut<DexVolume>,
+               flow: Res<DexFlow>, time: Res<Time<Real>>, mut heard: Local<f32>) {
+    for click in clicks.read() {
+        match click.id.as_str() {
+            id if flow.handed_over() && crate::hud_settings::slides(id) => {
+                let due = matches!(id, "all_volume" | "sound_volume") && time.elapsed_secs() - *heard > 0.16;
+                if let Some(group) = exactly("click").filter(|_| due) {
+                    *heard = time.elapsed_secs();
+                    desk.wishes.push(Wish { group, place: None, strength: 1.0, origin: Origin::Event });
+                }
+            }
+            "music_volume" => volume.music = click.number(),
+            "sound_volume" => {
+                let part = click.number();
+                (volume.effects, volume.ambience, volume.voices, volume.menu) = (part, part, part, part);
+            }
+            _ => if let Some(group) = exactly("click") {
+                desk.wishes.push(Wish { group, place: None, strength: 1.0, origin: Origin::Event });
+            },
+        }
+    }
+}
+
+/// The sliders stand where the volumes really are. In a game with the host's page of settings, settings.rs sees to that.
+fn show_volumes(mut hud: ResMut<crate::hud::Hud>, volume: Res<DexVolume>, flow: Res<DexFlow>) {
+    if hud.present() && !flow.handed_over() {
+        hud.choose("music_volume", volume.music);
+        hud.choose("sound_volume", volume.effects);
+    }
+}
+
+/// A line that should be heard now.
+struct Line {
+    role: Role,
+    group: usize,
+    place: Option<Vec3>,
+    gain: f32,
+    speed: f32,
+    /// 0 to 1: which version of the sound, where it begins and how high it is.
+    luck: f32,
+}
+
+/// Engines, `DexLoop`s, the weather, and now and then the call of an animal.
+#[allow(clippy::type_complexity, clippy::too_many_arguments)]
+fn keep_loops(
+    mut commands: Commands,
+    time: Res<Time<Real>>,
+    mut desk: ResMut<Desk>,
+    ears: Res<EarsNow>,
+    air: Res<DexAir>,
+    engines: Query<(Entity, &DexModelIndex, Option<&Travel>, &GlobalTransform, Option<&DexNumber>),
+                   (Without<DexQuiet>, Without<DexLoop>, Without<Fallen>)>,
+    loops: Query<(Entity, &DexLoop, &GlobalTransform, Option<&DexNumber>)>,
+    actors: Query<(&DexModelIndex, &GlobalTransform), (Without<DexQuiet>, Without<Fallen>)>,
+    mut voices: Query<&mut Voice>,
+) {
+    if desk.ready_at.is_none() || groups().is_empty() {
+        return;
+    }
+    let now = time.elapsed_secs();
+    let heard = |line: &Line| {
+        let group = &groups()[line.group];
+        ears.0.hear(line.place, group.class).gain * group.level * line.gain
+    };
+    let (mut lines, mut own) = (Vec::new(), Vec::new());
+    for (entity, model, travel, place, number) in engines.iter().filter(|one| hums(one.1.0)) {
+        let Some(group) = own_sound(model.0, "engine", &desk.map) else { continue; };
+        // What stands, a camp fire or a generator, does not travel.
+        let (speed, turn) = travel.map_or((0.0, 0.0), |travel| (travel.velocity.length(), travel.turn));
+        let pace = speed / (speed + 6.0);
+        // Two engines of one kind are never the same: each has its own pitch, and it wanders a little.
+        let luck = luck_of(number.map_or(0, |number| number.0));
+        let wander = 0.012 * ((now * (0.13 + 0.11 * luck) + luck) * TAU).sin();
+        let (gain, pitch) = match groups()[group].class.name {
+            "engine" => (0.55 + 0.55 * pace, 0.88 + 0.34 * pace + (turn.abs() * 0.05).min(0.08)),
+            _ => (1.0, 1.0), // a fire, wings, a waterfall
+        };
+        let speed = pitch * (0.94 + 0.12 * luck + wander);
+        // Ten torches take no engine its place.
+        let list = if travel.is_some() { &mut lines } else { &mut own };
+        list.push(Line { role: Role::Of(entity), group, place: Some(place.translation()), gain, speed, luck });
+    }
+    // Only the loudest lines run. One that runs already stays until another is clearly louder.
+    let on: HashSet<Entity> = voices.iter()
+        .filter_map(|voice| match voice.role { Role::Of(entity) if voice.toward > 0.0 => Some(entity), _ => None })
+        .collect();
+    let weight = |line: &Line| {
+        heard(line) * if matches!(line.role, Role::Of(entity) if on.contains(&entity)) { 1.7 } else { 1.0 }
+    };
+    let loudest = |lines: &mut Vec<Line>, most: usize| {
+        lines.sort_by(|a, b| weight(b).total_cmp(&weight(a)));
+        lines.truncate(most);
+        // What cannot be heard any more ends, and begins again when it is clearly heard.
+        lines.retain(|line| heard(line) >= TOO_QUIET * 0.6);
+    };
+    loudest(&mut lines, MOST_ENGINES);
+    if desk.luck.len() > 600 {
+        desk.luck.retain(|entity, _| loops.contains(*entity));
+    }
+    own.extend(loops.iter().filter_map(|(entity, own, place, number)| {
+        let (group, place) = (find(own.0)?, place.translation());
+        let luck = number.map_or_else(|| *desk.luck.entry(entity).or_insert_with(|| luck_at(place)), |number| luck_of(number.0));
+        Some(Line { role: Role::Of(entity), group, place: Some(place), gain: 1.0, speed: 0.97 + 0.06 * luck, luck })
+    }));
+    loudest(&mut own, MOST_LOOPS);
+    lines.append(&mut own);
+    let (kind, strength) = desk.weather.clone();
+    let (blows, gain) = match kind.as_str() {
+        "rain" if strength > 0.0 => ("rain", 0.35 + 0.75 * strength),
+        "snow" | "dust" | "leaves" => ("wind", (strength - 0.35) * 1.2),
+        _ => ("", 0.0),
+    };
+    if let Some(group) = exactly(blows).filter(|_| gain > 0.0) {
+        lines.push(Line { role: Role::Weather, group, place: None, gain, speed: 1.0, luck: 0.0 });
+    }
+    // No battle is heard in a crypt or on the bottom of the sea.
+    let open = air.around.is_empty();
+    if let Some(group) = exactly("battle-far").filter(|group| open && desk.ambience.playing != Some(*group)) {
+        // Before the game has entered a map it shows a title or a menu: the war is still far away.
+        let gain = if desk.entered { 1.0 } else { 0.35 };
+        lines.push(Line { role: Role::Battle, group, place: None, gain, speed: 1.0, luck: 0.0 });
+    }
+    if now > desk.next_call {
+        desk.next_call = now + 2.5 + 5.0 * desk.roll();
+        let near: Vec<(usize, Vec3)> = actors.iter()
+            .filter_map(|(model, place)| Some((own_sound(model.0, "call", &desk.map)?, place.translation())))
+            .filter(|(group, place)| ears.0.hear(Some(*place), groups()[*group].class).gain > 0.15)
+            .collect();
+        if !near.is_empty() {
+            let (group, place) = near[(desk.roll() * near.len() as f32) as usize % near.len()];
+            desk.wishes.push(Wish { group, place: Some(place), strength: 0.8, origin: Origin::Event });
+        }
+    }
+    for mut voice in &mut voices {
+        if !matches!(voice.role, Role::Of(_) | Role::Weather | Role::Battle) {
+            continue;
+        }
+        match lines.iter().position(|line| line.role == voice.role && line.group == voice.group) {
+            Some(index) => {
+                let line = lines.swap_remove(index);
+                voice.toward = 1.0;
+                voice.place = line.place;
+                voice.gain += (line.gain - voice.gain) * 0.15;
+                voice.speed += (line.speed - voice.speed) * 0.08;
+            }
+            None => voice.toward = 0.0,
+        }
+    }
+    for line in lines {
+        if heard(&line) >= TOO_QUIET {
+            commands.spawn(desk.line(now, &line));
+        }
+    }
+}
+
+/// Music and surroundings: the game's choice, or the usual ones after half a second.
+fn change_tracks(
+    mut commands: Commands,
+    time: Res<Time<Real>>,
+    assets: Res<DexAssets>,
+    mut desk: ResMut<Desk>,
+    mut heard: ResMut<DexHeard>,
+    (air, hud, files): (Res<DexAir>, Res<Hud>, Res<Assets<AudioSource>>),
+    mut voices: Query<&mut Voice>,
+) {
+    let usual = || exactly("music-play").or_else(|| groups().iter().position(|group| group.kind == "music"));
+    // The title has a piece of its own, or that of the game. What the game wants meanwhile is for its round. It begins while
+    // the game still loads, but not before its file is there: it shall come in softly.
+    let title = hud.on_title.then(|| exactly("music-menu").or_else(|| desk.music.wanted.unwrap_or_else(usual)));
+    let there = title.flatten().is_none_or(|group| groups()[group].versions.iter()
+        .all(|sound| desk.files[*sound].iter().flatten().all(|file| files.contains(file))));
+    let title = title.filter(|_| there);
+    if !assets.ready && title.flatten().is_none() {
+        return;
+    }
+    let now = time.elapsed_secs();
+    let since = if assets.ready { now - *desk.ready_at.get_or_insert(now) } else { 0.0 };
+    if since > 0.5 {
+        if desk.music.wanted.is_none() {
+            desk.music.wanted = Some(usual());
+        }
+        if desk.ambience.wanted.is_none() {
+            let first = surroundings(air.around.is_empty());
+            desk.ambience.wanted = Some(first);
+            if let Some(index) = first.filter(|_| desk.map.is_empty()) {
+                desk.map = first_map(index);
+            }
+        }
+    }
+    for role in [Role::Music, Role::Ambience] {
+        let track = if role == Role::Music { &mut desk.music } else { &mut desk.ambience };
+        let wanted = if role == Role::Music && hud.on_title { title } else { track.wanted.filter(|_| assets.ready) };
+        let Some(wanted) = wanted else { continue; };
+        if wanted == track.playing {
+            continue;
+        }
+        track.playing = wanted;
+        for mut voice in &mut voices {
+            if voice.role == role {
+                voice.toward = 0.0;
+            }
+        }
+        let name = wanted.map(|index| groups()[index].name.to_string()).unwrap_or_default();
+        if role == Role::Music {
+            heard.music = name;
+        } else {
+            heard.ambience = name;
+        }
+        if let Some(group) = wanted {
+            // The same piece again while it still fades out, as at a new round: it goes on.
+            let old = voices.iter_mut().find(|voice| voice.role == role && voice.group == group && voice.fade > 0.0);
+            match old {
+                Some(mut voice) => voice.toward = 1.0,
+                None => { commands.spawn(desk.line(now, &Line { role, group, place: None, gain: 1.0, speed: 1.0, luck: 0.0 })); }
+            }
+        }
+    }
+    // Behind the title the place is heard only quietly.
+    let loud = if hud.on_title { 0.6 } else { 1.0 };
+    for mut voice in voices.iter_mut().filter(|voice| voice.role == Role::Ambience) {
+        if voice.toward > 0.0 && voice.toward != loud {
+            voice.toward = loud;
+        }
+    }
+}
+
+/// What a sound tells of: 1 something bursts or dies, 2 a shot or a blow, 3 something is hit.
+fn family(group: &Group) -> u8 {
+    if matches!(group.class.name, "voice" | "animal") {
+        0 // a cry tells of nobody's shell
+    } else if group.class.name == "explosion" || listed(group.when, "death") {
+        1
+    } else if listed(group.when, "attack") && !matches!(group.class.name, "swing" | "magic" | "hit" | "body" | "machine") {
+        2 // the blow of a sword and the spell of the same moment are two things
+    } else if listed(group.when, "hit") || matches!(group.class.name, "hit" | "impact" | "debris") {
+        3
+    } else {
+        0
+    }
+}
+
+/// What a sound is worth beside another one that tells of the same thing.
+fn worth(group: &Group) -> (u8, bool) {
+    (group.class.rank, group.name.starts_with("explosion-big"))
+}
+
+/// Has this been told already? The game and the host tell the same shot; a hit is told by the actor,
+/// by its sparks and by its splinters, and an explosion says all of it. A rifle never says that a cannon
+/// has fired, and a normal explosion not that a tank blows up: the smaller one silences nothing.
+fn told_already(past: &Past, wish: &Wish, now: f32) -> bool {
+    let near = match (past.place, wish.place) {
+        (Some(one), Some(other)) => one.distance(other) < TWICE_METRES,
+        (None, None) => true,
+        _ => false,
+    };
+    let age = now - past.at;
+    if !near || age > TWICE_SECONDS {
+        return false;
+    }
+    says_it(&groups()[past.group], &groups()[wish.group], past.origin != wish.origin, age)
+}
+
+/// Does the first sound say what the second one would? `other`: another one tells of it.
+fn says_it(before: &Group, after: &Group, other: bool, age: f32) -> bool {
+    let same = before.name == after.name;
+    if !same && worth(before) < worth(after) {
+        return false;
+    }
+    let (first, second) = (family(before), family(after));
+    (other && (same || (first != 0 && first == second)))
+        || (second == 3 && first == 3 && age < HIT_SECONDS)
+        || (second == 3 && first == 1 && after.name != "collapse")
+}
+
+/// A cannon or an explosion: of these one leads, and the end of an older one makes room.
+fn is_big(class: &Class) -> bool {
+    matches!(class.name, "cannon" | "explosion")
+}
+
+/// How loud one of many is, when so many of its kind were heard within the last moment. Two cannons at once are two
+/// cannons; of ten, two lead and the others stand behind them. Ten that are all as loud are a wall and no battle.
+fn crowded(others: f32, class: &Class) -> f32 {
+    if is_big(class) { 1.0 / (1.0 + BIG_CROWD * (others - BIG_LEADS).max(0.0)) } else { 1.0 / (1.0 + 0.8 * others).sqrt() }
+}
+
+/// What a voice is worth now: how loud it still is, and a cannon more than a step.
+fn heard_worth(class: &Class, whole: f32, left: f32) -> f32 {
+    whole * factor(class.loud) * left * f32::from(class.rank).powi(2)
+}
+
+/// Which of these (worth, still new) makes room for a new one: the least of those that had their moment.
+fn makes_room(voices: &[(f32, bool)], new: f32) -> Option<usize> {
+    let (index, least) = voices.iter().enumerate().filter(|(_, (_, fresh))| !fresh)
+        .min_by(|(_, a), (_, b)| a.0.total_cmp(&b.0))?;
+    (least.0 < new * 0.7).then_some(index)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn play_wishes(
+    mut commands: Commands,
+    time: Res<Time<Real>>,
+    mut desk: ResMut<Desk>,
+    ears: Res<EarsNow>,
+    wish_for_ears: Res<DexEars>,
+    volume: Res<DexVolume>,
+    mut heard: ResMut<DexHeard>,
+    voices: Query<(Entity, &Voice)>,
+) {
+    let now = time.elapsed_secs();
+    desk.past.retain(|past| now - past.at < 1.6);
+    desk.pushes.retain(|(at, _)| now - at < 12.0); // as long as the longest echo
+    let (mut playing, mut worths) = (Vec::new(), Vec::new());
+    for (entity, voice) in voices.iter().filter(|(_, voice)| voice.role == Role::Once) {
+        let age = now - voice.starts;
+        let whole = voice.aim.left.hypot(voice.aim.right) / SQRT_2 * voice.low;
+        playing.push(entity);
+        worths.push((heard_worth(groups()[voice.group].class, whole, left_of(age, voice.ends - voice.starts)), age < SAFE));
+    }
+    let lines = voices.iter().count() - playing.len();
+    let mut wishes = std::mem::take(&mut desk.wishes);
+    // Big things first, then what the game asks for: it knows better than the host what happens.
+    wishes.sort_by_key(|wish| {
+        let rank = groups()[wish.group].class.rank;
+        let big = worth(&groups()[wish.group]).1;
+        (rank < 9, !big, wish.origin as u8, Reverse(rank))
+    });
+    for wish in wishes {
+        let group = &groups()[wish.group];
+        let class = group.class;
+        if desk.past.iter().any(|past| told_already(past, &wish, now)) {
+            continue;
+        }
+        // The same cry twice within a breath is nobody's cry.
+        let (most, within) = match (class.name, group.versions.len()) {
+            ("voice" | "animal", versions) if versions < 4 => (1, 2.0 / versions as f32),
+            _ => (class.most, class.within),
+        };
+        if desk.past.iter().filter(|past| past.group == wish.group && now - past.at < within).count() >= most {
+            continue;
+        }
+        let near = ears.0.hear(wish.place, class);
+        let mut gain = wish.strength * (0.92 + 0.16 * desk.roll()) * group.level * kind_volume(&volume, group.kind);
+        if class.rank < 8 {
+            // Nobody hears a step beside an explosion, and a rifle less than half.
+            gain *= 1.0 - DUCK_NEW * desk.pushed(now);
+        }
+        if class.name == "step" {
+            gain *= (10.0 / ears.0.seen).min(1.0); // nor single steps from high above
+        }
+        // From far away an explosion of an older game is a dull thump, as loud as the clear one would be.
+        let mut heard_as = wish.group;
+        if near.gain < FAR && group.name.starts_with("explosion") && SOUNDS[group.versions[0]].far.is_empty() {
+            heard_as = exactly("explosion-far").unwrap_or(wish.group);
+        }
+        // Ten rifles are louder than one, but not ten times: there must be room left for a cannon.
+        let whole = near.gain * gain;
+        // What blows up a tank stands before every shot; beside it only another one of its kind counts.
+        let same = |other: &Group| match is_big(class) {
+            true => is_big(other.class) && worth(other).1 >= worth(group).1,
+            false => other.class.name == class.name,
+        };
+        let lately = if is_big(class) { CROWD_SECONDS } else { 0.7 };
+        let crowd: f32 = desk.past.iter().filter(|past| now - past.at < lately && same(&groups()[past.group]))
+            .map(|past| (past.loud / whole.max(1e-6)).min(1.0)).sum();
+        let room = crowded(crowd, class);
+        let (whole, gain) = (whole * room, gain * room);
+        if whole < TOO_QUIET {
+            continue;
+        }
+        if worths.len() >= MOST_VOICES {
+            let Some(index) = makes_room(&worths, heard_worth(class, whole, 1.0)) else { continue; };
+            commands.entity(playing.swap_remove(index)).try_despawn();
+            worths.swap_remove(index);
+        }
+        let sound = desk.pick(heard_as);
+        let vary = class.vary * if groups()[heard_as].versions.len() == 1 { 1.6 } else { 1.0 };
+        let speed = 1.0 - vary + 2.0 * vary * desk.roll();
+        let has = [0, 1, 2].map(|part| desk.files[sound][part].is_some());
+        let aim = aimed(near, class, whole, has);
+        let late = if wish_for_ears.late && class.rank >= 6 && class.push > 0.0 {
+            ((near.distance - AT_ONCE).max(0.0) / SPEED_OF_SOUND).min(LATEST)
+        } else {
+            0.0
+        };
+        let starts = now + late;
+        desk.started += 1;
+        let voice = Voice {
+            group: heard_as, sound, role: Role::Once, place: wish.place, gain, fade: 1.0, toward: 1.0, speed, from: 0.0,
+            starts, ends: starts + SOUNDS[sound].seconds.max(0.05) / speed + 0.1, aim, low: 1.0, number: desk.started,
+            sent: false,
+        };
+        playing.push(commands.spawn(voice).id());
+        worths.push((heard_worth(class, whole, 1.0), true));
+        // The steps of a machine as big as a house are loud, but nothing makes room for them; nor for one of many.
+        let push = if listed(group.when, "step") { 0.0 } else { class.push * (near.gain * wish.strength * room).min(1.0) };
+        if push > 0.0 {
+            desk.pushes.push((starts, push));
+        }
+        desk.bustle = (desk.bustle + push * 0.4).min(1.0);
+        desk.past.push(Past { at: now, group: wish.group, place: wish.place, origin: wish.origin, loud: whole });
+        *heard.counts.entry(groups()[heard_as].name.to_string()).or_default() += 1;
+        if heard.last.len() >= 60 {
+            heard.last.remove(0);
+        }
+        heard.last.push((starts, SOUNDS[sound].name.to_string(), aim.left, aim.right, wish.place));
+    }
+    heard.most_at_once = heard.most_at_once.max((worths.len() + lines) as u32);
+}
+
+/// The short files of shots, hits and explosions: the first battle shall not have to unpack all of them at once.
+fn files_to_unpack() -> Vec<(usize, usize)> {
+    let short = SOUNDS.iter().enumerate()
+        .filter(|(_, sound)| class_of(sound).rank >= 5 && matches!(sound.kind, "effect" | "") && sound.seconds < 7.0);
+    short.flat_map(|(index, _)| [(index, 0), (index, 1)]).collect()
+}
+
+/// Gives the next loaded one to the thread that unpacks, one a frame.
+fn unpack_early(desk: &mut Desk, files: &Assets<AudioSource>) {
+    let Some(line_out) = desk.line_out.as_ref() else { return; };
+    desk.early.retain(|(sound, part)| desk.files[*sound][*part].is_some());
+    let loaded = desk.early.iter().enumerate().rev().find_map(|(place, (sound, part))| {
+        Some((place, files.get(desk.files[*sound][*part].as_ref()?)?.clone()))
+    });
+    if let Some((place, file)) = loaded {
+        let (sound, part) = desk.early[place];
+        if file.bytes.len() >= LONG_FILE || line_out.keep.try_send((sound, part, file)).is_ok() {
+            desk.early.swap_remove(place);
+        }
+    }
+}
+
+/// Fades, moves and ends every voice, and gives all of them to the console unless nobody listens.
+fn mix(
+    mut commands: Commands,
+    time: Res<Time<Real>>,
+    game_time: Res<Time<Virtual>>,
+    mut desk: ResMut<Desk>,
+    ears: Res<EarsNow>,
+    volume: Res<DexVolume>,
+    files: Res<Assets<AudioSource>>,
+    flow: Res<DexFlow>,
+    mut voices: Query<(Entity, &mut Voice)>,
+) {
+    let (now, step) = (time.elapsed_secs(), time.delta_secs());
+    // In a game that hands its pages over (flow.rs) the music only becomes quieter while the round waits, what sounded in
+    // the world goes on afterwards where it stood, and what is for the player alone is heard: the fanfare of a victory.
+    let guided = flow.handed_over();
+    let stands = guided && game_time.is_paused();
+    if !stands {
+        desk.stands_since = None;
+    } else if desk.stands_since.is_none() {
+        desk.stands_since = Some(now - 0.25);
+    }
+    let hush = if guided { flow.music() } else { 1.0 };
+    desk.hush += (hush - desk.hush) * (1.0 - (-step / 0.3).exp());
+    desk.bustle *= (-step / 2.5).exp();
+    let (pushed, bustle) = (desk.pushed(now), desk.bustle);
+    let mut scene = Vec::new();
+    let (mut strong, mut strong_big) = (0.0, 0.0);
+    let small_turn = 1.0 + (SMALL_TURN - 1.0) * (desk.strong_big / desk.strong.max(1e-9)).clamp(0.0, 1.0);
+    for (entity, mut voice) in &mut voices {
+        let group = &groups()[voice.group];
+        let effect = !matches!(group.kind, "music" | "ambience" | "menu" | "voice");
+        let share = if is_big(group.class) { BIG_TURN } else { small_turn };
+        let turned = if effect { desk.turned.powf(share) } else { 1.0 };
+        let track = matches!(voice.role, Role::Music | Role::Ambience);
+        // Machines and steps wait with the game; music and menus go on.
+        let for_player = guided && voice.place.is_none() && desk.stands_since.is_some_and(|since| voice.starts >= since);
+        let waits = game_time.is_paused() && !track && group.kind != "menu" && !for_player;
+        if stands && waits {
+            (voice.starts, voice.ends) = (voice.starts + step, voice.ends + step);
+        }
+        let pace = step / if track { MUSIC_FADE } else { 0.35 };
+        voice.fade += (voice.toward - voice.fade).clamp(-pace, pace);
+        // The last part of an echo that nobody hears any more gives its place back.
+        let spent = voice.role == Role::Once && now - voice.starts > SAFE && voice.low * left_of(now - voice.starts, voice.ends - voice.starts)
+            * voice.aim.left.hypot(voice.aim.right) * factor(group.class.loud) < SPENT;
+        if spent || now > voice.ends || (voice.toward == 0.0 && voice.fade <= 0.0) {
+            commands.entity(entity).try_despawn();
+            continue;
+        }
+        if voice.role != Role::Once {
+            // Everything that goes on steps back for a moment when something big sounds.
+            let room = match voice.role {
+                Role::Music => (1.0 - 0.55 * pushed) * (1.0 - 0.3 * bustle),
+                Role::Ambience | Role::Weather | Role::Battle => 1.0 - 0.65 * pushed,
+                _ => 1.0 - 0.4 * pushed,
+            };
+            let has = [0, 1, 2].map(|part| desk.files[voice.sound][part].is_some());
+            let near = ears.0.hear(voice.place, group.class);
+            let room = if track { room * desk.hush } else { room };
+            let whole = near.gain * voice.gain * group.level * voice.fade * room * kind_volume(&volume, group.kind);
+            voice.low = turned;
+            voice.aim = aimed(near, group.class, whole, has);
+        } else if effect {
+            // The end of an echo makes room for the next cannon, a rifle in the same second a little less.
+            let deep = if is_big(group.class) { DUCK_TAIL } else { DUCK_OLD };
+            voice.low = turned * (1.0 - deep * pushed_since(&desk.pushes, now, voice.starts, is_big(group.class)));
+        }
+        if effect && now >= voice.starts {
+            let left = if voice.role == Role::Once { left_of(now - voice.starts, voice.ends - voice.starts) } else { 1.0 };
+            let whole = voice.aim.left.hypot(voice.aim.right) / SQRT_2 * voice.low / turned;
+            let power = (whole * left * factor(group.class.loud)).powi(2);
+            strong += power;
+            strong_big += if is_big(group.class) { power } else { 0.0 };
+        }
+        let Some(line_out) = desk.line_out.as_ref().filter(|line_out| line_out.runs.load(Ordering::Relaxed)) else {
+            continue;
+        };
+        let aim = Aim { left: voice.aim.left * voice.low, right: voice.aim.right * voice.low, ..voice.aim };
+        scene.push(Setting { number: voice.number, aim, speed: voice.speed, waits });
+        if voice.sent {
+            continue;
+        }
+        let wanted = &desk.files[voice.sound];
+        let loaded: Vec<(usize, AudioSource)> = wanted.iter().enumerate()
+            .filter_map(|(part, file)| Some((part, files.get(file.as_ref()?)?.clone())))
+            .collect();
+        let late = now - voice.starts;
+        if voice.role == Role::Once && late > 0.25 {
+            voice.sent = true; // its file came too late; a shot without its flash helps nobody
+        } else if loaded.len() == wanted.iter().flatten().count() {
+            voice.sent = true;
+            // What is not heard now is only opened for things that move.
+            let files = loaded.into_iter()
+                .filter(|(part, _)| voice.role != Role::Once || voice.aim.parts[*part] > 0.0).collect();
+            line_out.open(Job {
+                number: voice.number, sound: voice.sound, files, goes_on: voice.role != Role::Once, from: voice.from,
+                wait: (-late).max(0.0), aim, speed: voice.speed,
+            });
+        }
+    }
+    if !game_time.is_paused() {
+        let part = 1.0 - (-step / FULL_SECONDS).exp();
+        desk.strong += (strong - desk.strong) * part;
+        desk.strong_big += (strong_big - desk.strong_big) * part;
+        let wanted = (factor(FULL) / desk.strong.sqrt().max(1e-6)).clamp(0.2, 1.0);
+        desk.turned += (wanted - desk.turned) * (1.0 - (-step / 0.4).exp());
+    }
+    unpack_early(&mut desk, &files);
+    if let Some(line_out) = desk.line_out.as_ref() {
+        line_out.set(scene);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The console: every sound added up in one place, in the thread of the sound card
+// ---------------------------------------------------------------------------
+
+/// Samples a second; the files are written with as many.
+const RATE: u32 = 48_000;
+/// The console works in steps of 4 ms, the limiter of film_sound.py as well.
+const STEP: usize = 192;
+const CEILING: f32 = 0.891_25;
+/// From this tone on nothing is taken away.
+const CLEAR: f32 = 20_000.0;
+
+/// So many samples are kept unpacked, 2 bytes each; what is played again and again costs nothing then.
+const MOST_KEPT: usize = 60_000_000;
+/// Longer files (music, surroundings) are always unpacked while they play. Bytes of the file.
+const LONG_FILE: usize = 700_000;
+
+type Unpacker = <AudioSource as Decodable>::Decoder;
+type Both = [f32; 2];
+
+/// How one voice sounds from now on.
+struct Setting {
+    number: u64,
+    aim: Aim,
+    speed: f32,
+    waits: bool,
+}
+
+/// A sound to be opened. That takes a moment, so it is done in a thread of its own.
+struct Job {
+    number: u64,
+    /// Which of `SOUNDS` it is.
+    sound: usize,
+    files: Vec<(usize, AudioSource)>,
+    goes_on: bool,
+    from: f32,
+    wait: f32,
+    aim: Aim,
+    speed: f32,
+}
+
+enum Order {
+    Start(Box<Strip>),
+    Scene(Vec<Setting>),
+}
+
+struct LineOut {
+    jobs: SyncSender<Job>,
+    orders: SyncSender<Order>,
+    /// To the thread that unpacks whole files.
+    keep: SyncSender<(usize, usize, AudioSource)>,
+    /// The sound card has asked for the first samples.
+    runs: Arc<AtomicBool>,
+}
+
+impl LineOut {
+    fn open(&self, job: Job) {
+        let _ = self.jobs.try_send(job); // full: the sound card stands still, so nobody misses it
+    }
+
+    fn set(&self, scene: Vec<Setting>) {
+        if self.runs.load(Ordering::Relaxed) {
+            let _ = self.orders.try_send(Order::Scene(scene));
+        }
+    }
+}
+
+/// What bevy plays: one endless sound that is everything.
+#[derive(Asset, TypePath)]
+struct Console {
+    orders: Mutex<Option<Receiver<Order>>>,
+    runs: Arc<AtomicBool>,
+}
+
+fn open_console() -> (Console, LineOut) {
+    let (jobs, wanted) = sync_channel::<Job>(256);
+    let (orders, given) = sync_channel::<Order>(512);
+    let runs = Arc::new(AtomicBool::new(false));
+    let opened = orders.clone();
+    let shelf = Arc::new(Mutex::new(Shelf::default()));
+    let (to_keep, unpack) = sync_channel::<(usize, usize, AudioSource)>(64);
+    let (kept, keep) = (shelf.clone(), to_keep.clone());
+    thread::spawn(move || {
+        for (sound, part, file) in unpack {
+            if kept.lock().is_ok_and(|shelf| shelf.tapes.contains_key(&(sound, part))) {
+                continue;
+            }
+            if let (Some(tape), Ok(mut shelf)) = (Kept::new(&file), kept.lock()) {
+                shelf.put((sound, part), tape);
+            }
+        }
+    });
+    thread::spawn(move || {
+        for job in wanted {
+            let (opened, shelf, to_keep) = (opened.clone(), shelf.clone(), to_keep.clone());
+            let slow = job.from > 0.0;
+            let open = move || {
+                let (number, again) = (job.number, (job.sound, job.files.clone()));
+                match Strip::new(job, &shelf) {
+                    Some(strip) => drop(opened.try_send(Order::Start(Box::new(strip)))),
+                    None => warn!("DEX_SOUND voice {number}: its file cannot be read"),
+                }
+                for (part, file) in again.1.into_iter().filter(|(_, file)| file.bytes.len() < LONG_FILE) {
+                    let _ = to_keep.try_send((again.0, part, file));
+                }
+            };
+            // Finding a place in the middle of a recording takes a while; no shot shall wait for it.
+            if slow {
+                thread::spawn(open);
+            } else {
+                open();
+            }
+        }
+    });
+    (Console { orders: Mutex::new(Some(given)), runs: runs.clone() }, LineOut { jobs, orders, keep, runs })
+}
+
+impl Decodable for Console {
+    type Decoder = Mixer;
+
+    fn decoder(&self) -> Mixer {
+        let orders = self.orders.lock().ok().and_then(|mut orders| orders.take());
+        Mixer::new(orders, self.runs.clone())
+    }
+}
+
+/// A whole file, unpacked.
+struct Kept {
+    channels: u16,
+    rate: u32,
+    samples: Vec<i16>,
+}
+
+impl Kept {
+    fn new(file: &AudioSource) -> Option<Kept> {
+        let tape = Unpacker::new(Cursor::new(file.clone())).ok()?;
+        let (channels, rate) = (tape.channels().get(), tape.sample_rate().get());
+        Some(Kept { channels, rate, samples: tape.map(|sample| (sample * 32767.0) as i16).collect() })
+    }
+}
+
+/// The unpacked files; the ones that were not played for the longest time go first.
+#[derive(Default)]
+struct Shelf {
+    tapes: HashMap<(usize, usize), Arc<Kept>>,
+    order: VecDeque<(usize, usize)>,
+    size: usize,
+}
+
+impl Shelf {
+    fn put(&mut self, name: (usize, usize), tape: Kept) {
+        self.size += tape.samples.len();
+        self.tapes.insert(name, Arc::new(tape));
+        self.order.push_back(name);
+        while self.size > MOST_KEPT && self.order.len() > 1 {
+            if let Some(old) = self.order.pop_front().and_then(|old| self.tapes.remove(&old)) {
+                self.size -= old.samples.len();
+            }
+        }
+    }
+
+    fn take(&mut self, name: (usize, usize)) -> Option<Arc<Kept>> {
+        let tape = self.tapes.get(&name)?.clone();
+        self.order.retain(|other| *other != name);
+        self.order.push_back(name);
+        Some(tape)
+    }
+}
+
+/// Where the samples come from.
+enum Tape {
+    Unpacks(Box<Unpacker>),
+    Kept(Arc<Kept>, usize),
+}
+
+impl Tape {
+    fn next(&mut self) -> Option<f32> {
+        match self {
+            Tape::Unpacks(tape) => tape.next(),
+            Tape::Kept(tape, place) => {
+                let sample = *tape.samples.get(*place)?;
+                *place += 1;
+                Some(f32::from(sample) / 32767.0)
+            }
+        }
+    }
+}
+
+/// One file while it plays: the last four samples and the place between the middle two.
+struct Reader {
+    tape: Tape,
+    /// To begin again at the end.
+    file: Option<AudioSource>,
+    channels: u16,
+    rate: f32,
+    last: [Both; 4],
+    place: f32,
+    rest: u8,
+}
+
+impl Reader {
+    fn new(file: AudioSource, kept: Option<Arc<Kept>>, goes_on: bool, from: f32) -> Option<Reader> {
+        let (tape, channels, rate) = match kept {
+            Some(kept) => {
+                let (channels, rate) = (kept.channels, kept.rate);
+                (Tape::Kept(kept, 0), channels, rate)
+            }
+            None => {
+                let tape = Unpacker::new(Cursor::new(file.clone())).ok()?;
+                let (channels, rate) = (tape.channels().get(), tape.sample_rate().get());
+                (Tape::Unpacks(Box::new(tape)), channels, rate)
+            }
+        };
+        let mut reader = Reader {
+            tape, file: goes_on.then_some(file), channels, rate: rate as f32, last: [[0.0; 2]; 4], place: 0.0, rest: 3,
+        };
+        let skip = (from * reader.rate) as usize;
+        match &mut reader.tape {
+            Tape::Kept(_, place) => *place = skip * usize::from(channels),
+            Tape::Unpacks(tape) if skip > 0 => drop(tape.nth(skip * usize::from(channels) - 1)),
+            Tape::Unpacks(_) => {}
+        }
+        let first = reader.sample();
+        reader.last = [first, first, reader.sample(), reader.sample()];
+        Some(reader)
+    }
+
+    /// The next sample for both ears. One channel goes to both, together as loud as it was.
+    fn sample(&mut self) -> Both {
+        let Some(left) = self.tape.next().or_else(|| self.again()) else {
+            self.rest = self.rest.saturating_sub(1);
+            return [0.0; 2];
+        };
+        if self.channels == 1 {
+            return [left / SQRT_2; 2];
+        }
+        let right = self.tape.next().unwrap_or(left);
+        for _ in 2..self.channels {
+            self.tape.next();
+        }
+        [left, right]
+    }
+
+    fn again(&mut self) -> Option<f32> {
+        let file = self.file.as_ref()?;
+        match &mut self.tape {
+            Tape::Kept(_, place) => *place = 0,
+            Tape::Unpacks(tape) => **tape = Unpacker::new(Cursor::new(file.clone())).ok()?,
+        }
+        self.tape.next()
+    }
+
+    /// The sound between two samples, along a smooth curve through four of them, and on to the next.
+    fn read(&mut self, speed: f32) -> Both {
+        let ([a, b, c, d], part) = (self.last, self.place);
+        let out = [0, 1].map(|ear| {
+            let (a, b, c, d) = (a[ear], b[ear], c[ear], d[ear]);
+            b + 0.5 * part * (c - a + part * (2.0 * a - 5.0 * b + 4.0 * c - d + part * (3.0 * (b - c) + d - a)))
+        });
+        self.place += speed * self.rate / RATE as f32;
+        while self.place >= 1.0 {
+            self.place -= 1.0;
+            self.last = [self.last[1], self.last[2], self.last[3], self.sample()];
+        }
+        out
+    }
+}
+
+/// One voice in the console.
+struct Strip {
+    number: u64,
+    readers: Vec<(usize, Reader)>,
+    /// Steps of silence until it begins.
+    wait: usize,
+    now: Aim,
+    to: Aim,
+    speed: f32,
+    waits: bool,
+    gone: bool,
+    /// What the air lets through, twice for each ear.
+    dull: [Both; 2],
+}
+
+/// One number that is none would stay in every sum after it: such a sound is silent instead.
+fn sound_aim(aim: Aim) -> Aim {
+    let all = [aim.left, aim.right, aim.width, aim.air, aim.parts[0], aim.parts[1], aim.parts[2]];
+    if all.iter().all(|value| value.is_finite()) { aim } else { Aim::default() }
+}
+
+impl Strip {
+    fn new(job: Job, shelf: &Mutex<Shelf>) -> Option<Strip> {
+        let readers: Vec<_> = job.files.into_iter()
+            .filter_map(|(part, file)| {
+                let kept = shelf.lock().ok().and_then(|mut shelf| shelf.take((job.sound, part)));
+                Some((part, Reader::new(file, kept, job.goes_on, job.from)?))
+            })
+            .collect();
+        let wait = (job.wait * RATE as f32) as usize;
+        (!readers.is_empty()).then(|| Strip {
+            number: job.number, readers, wait, now: sound_aim(job.aim), to: sound_aim(job.aim), speed: job.speed,
+            waits: false, gone: false,
+            dull: [[0.0; 2]; 2],
+        })
+    }
+
+    /// Adds the next 4 ms. False when nothing more will come.
+    fn add(&mut self, out: &mut [Both; STEP]) -> bool {
+        let silent = self.now.left + self.now.right < 1e-4;
+        if silent && (self.gone || self.waits) {
+            return !self.gone; // who is gone does not wait for the end of a pause
+        }
+        let from = self.now;
+        let quiet = self.gone || self.waits;
+        // About 10 ms to get somewhere: no click, and nobody notices.
+        let go = |now: f32, to: f32| now + (to - now) * 0.35;
+        self.now = Aim {
+            left: go(from.left, if quiet { 0.0 } else { self.to.left }),
+            right: go(from.right, if quiet { 0.0 } else { self.to.right }),
+            width: go(from.width, self.to.width),
+            air: go(from.air, self.to.air),
+            parts: [0, 1, 2].map(|part| go(from.parts[part], self.to.parts[part])),
+        };
+        let keep = (-TAU * self.now.air / RATE as f32).exp();
+        let clear = from.air >= CLEAR * 0.99 && self.now.air >= CLEAR * 0.99;
+        let first = self.wait.min(STEP);
+        self.wait -= first;
+        for (index, sample) in out.iter_mut().enumerate().skip(first) {
+            let part = index as f32 / STEP as f32;
+            let on = |a: f32, b: f32| a + (b - a) * part;
+            let mut sum = [0.0; 2];
+            for (which, reader) in &mut self.readers {
+                let gain = on(from.parts[*which], self.now.parts[*which]) * FILE_GAIN[*which];
+                let [left, right] = reader.read(self.speed);
+                sum[0] += left * gain;
+                sum[1] += right * gain;
+            }
+            let (middle, side) = ((sum[0] + sum[1]) * 0.5, (sum[0] - sum[1]) * 0.5 * on(from.width, self.now.width));
+            let mut both = [middle + side, middle - side];
+            for ear in 0..2 {
+                let first = both[ear] + (self.dull[0][ear] - both[ear]) * keep;
+                let second = first + (self.dull[1][ear] - first) * keep;
+                self.dull[0][ear] = first;
+                self.dull[1][ear] = second;
+                if !clear {
+                    both[ear] = second;
+                }
+            }
+            sample[0] += both[0] * on(from.left, self.now.left);
+            sample[1] += both[1] * on(from.right, self.now.right);
+        }
+        let over = self.readers.iter().all(|(_, reader)| reader.rest == 0);
+        !(over || (self.gone && self.now.left + self.now.right < 1e-4))
+    }
+}
+
+/// Holds the peaks: a loud moment is turned down a few milliseconds before it comes, afterwards it
+/// lets go within 0.12 s. The same sum as `held` in sound_files.py, so a film is as loud as the game.
+struct Limiter {
+    /// The steps on their way through and how far each has to be turned down.
+    blocks: VecDeque<([Both; STEP], f32)>,
+    /// What the last step got and what this one gets.
+    gains: [f32; 2],
+}
+
+impl Limiter {
+    fn new() -> Limiter {
+        Limiter { blocks: VecDeque::from([([[0.0; 2]; STEP], 1.0); 2]), gains: [1.0, 1.0] }
+    }
+
+    /// Takes the newest step and gives back the one before the last one.
+    fn pass(&mut self, mut new: [Both; STEP]) -> [Both; STEP] {
+        for sample in new.iter_mut().flatten().filter(|sample| !sample.is_finite()) {
+            *sample = 0.0; // a broken file must not silence everything else
+        }
+        let peak = new.iter().flatten().fold(1e-9f32, |peak, sample| peak.max(sample.abs()));
+        self.blocks.push_back((new, (CEILING / peak).min(1.0)));
+        let Some((mut out, need)) = self.blocks.pop_front() else { return new; };
+        let least = self.blocks.iter().fold(need, |least, (_, need)| least.min(*need));
+        let back = (-(STEP as f32) / (0.12 * RATE as f32)).exp();
+        let [before, now] = self.gains;
+        let next = least.min(1.0 - (1.0 - now) * back);
+        for (index, sample) in out.iter_mut().enumerate() {
+            let place = index as f32 / STEP as f32 - 0.5;
+            let gain = if place < 0.0 { now + (before - now) * -place } else { now + (next - now) * place };
+            *sample = sample.map(|value| (value * gain).clamp(-CEILING, CEILING));
+        }
+        self.gains = [now, next];
+        out
+    }
+}
+
+/// Adds everything up while the sound card asks for more.
+struct Mixer {
+    orders: Option<Receiver<Order>>,
+    runs: Arc<AtomicBool>,
+    strips: Vec<Strip>,
+    limiter: Limiter,
+    out: [Both; STEP],
+    place: usize,
+}
+
+impl Mixer {
+    fn new(orders: Option<Receiver<Order>>, runs: Arc<AtomicBool>) -> Mixer {
+        Mixer { orders, runs, strips: Vec::new(), limiter: Limiter::new(), out: [[0.0; 2]; STEP], place: STEP * 2 }
+    }
+
+    fn obey(&mut self, order: Order) {
+        match order {
+            Order::Start(strip) => self.strips.push(*strip),
+            Order::Scene(scene) => for strip in &mut self.strips {
+                match scene.iter().find(|setting| setting.number == strip.number) {
+                    Some(setting) => {
+                        strip.to = sound_aim(setting.aim);
+                        strip.speed = if setting.speed.is_finite() { setting.speed.clamp(0.25, 4.0) } else { 1.0 };
+                        strip.waits = setting.waits;
+                    }
+                    None => strip.gone = true,
+                }
+            },
+        }
+    }
+
+    fn step(&mut self) {
+        while let Some(order) = self.orders.as_ref().and_then(|orders| orders.try_recv().ok()) {
+            self.obey(order);
+        }
+        let mut sum = [[0.0; 2]; STEP];
+        self.strips.retain_mut(|strip| strip.add(&mut sum));
+        self.out = self.limiter.pass(sum);
+        self.place = 0;
+    }
+}
+
+impl Iterator for Mixer {
+    type Item = f32;
+
+    fn next(&mut self) -> Option<f32> {
+        if self.place >= STEP * 2 {
+            self.runs.store(true, Ordering::Relaxed);
+            self.step();
+        }
+        let sample = self.out[self.place / 2][self.place % 2];
+        self.place += 1;
+        Some(sample)
+    }
+}
+
+impl Source for Mixer {
+    fn current_span_len(&self) -> Option<usize> {
+        None
+    }
+
+    fn channels(&self) -> ChannelCount {
+        ChannelCount::MIN.saturating_add(1)
+    }
+
+    fn sample_rate(&self) -> SampleRate {
+        SampleRate::new(RATE).unwrap_or(SampleRate::MIN)
+    }
+
+    fn total_duration(&self) -> Option<Duration> {
+        None
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Films and testers
+// ---------------------------------------------------------------------------
+
+/// What a film would sound like: when which file plays, how loud left and right. film.rs keeps
+/// `second` right and calls `write` at the end; film_sound.py mixes the track.
+#[derive(Resource, Default)]
+pub struct Reel {
+    /// Folder of the film; None = nobody films.
+    pub out: Option<PathBuf>,
+    /// Second of the film that is drawn now; before 0 the film has not begun.
+    pub second: f32,
+    /// By the number of the voice and which of its files: near, middle or far.
+    once: BTreeMap<(u64, usize), serde_json::Value>,
+    /// How far a voice that plays once was turned down: (second, factor).
+    low: BTreeMap<u64, Vec<[f32; 2]>>,
+    lines: BTreeMap<(u64, usize), Taken>,
+    /// The voices that play once and when they are over.
+    playing: HashMap<u64, f32>,
+}
+
+/// One line of the film: the last second it was heard, and (second, left, right, speed, air, width).
+struct Taken {
+    sound: usize,
+    from: f32,
+    end: f32,
+    keys: Vec<[f32; 6]>,
+}
+
+fn round(value: f32) -> f64 {
+    (f64::from(value) * 10_000.0).round() / 10_000.0
+}
+
+fn file_of(sound: &DexSound, part: usize) -> &'static str {
+    [sound.path, sound.middle, sound.far][part]
+}
+
+/// Adds a key (second, values...). While nothing changes the last key only moves on, so that a sudden change is
+/// sudden in the film as well: film_sound.py draws straight lines from key to key.
+fn note<const N: usize>(keys: &mut Vec<[f32; N]>, key: [f32; N]) {
+    let same = |old: &[f32; N]| key[0] - old[0] < 0.5
+        && (1..N).all(|part| (old[part] - key[part]).abs() <= 0.03 * old[part].abs() + 0.0005);
+    match &mut keys[..] {
+        [.., first, last] if same(first) && same(last) => *last = key,
+        _ => keys.push(key),
+    }
+}
+
+fn note_reel(mut reel: ResMut<Reel>, time: Res<Time<Real>>, voices: Query<&Voice>) {
+    if reel.out.is_none() || reel.second < -12.0 {
+        return;
+    }
+    let (now, second) = (time.elapsed_secs(), reel.second);
+    // Who is gone before its end had to make room for something bigger.
+    let here: HashSet<u64> = voices.iter().map(|voice| voice.number).collect();
+    let gone: Vec<(u64, f32)> = reel.playing.extract_if(|number, _| !here.contains(number)).collect();
+    for (number, _) in gone.into_iter().filter(|(_, ends)| now < *ends) {
+        for (_, item) in reel.once.range_mut((number, 0)..(number, 3)) {
+            item["until"] = round(second).into();
+        }
+    }
+    for voice in &voices {
+        let (sound, aim, class) = (&SOUNDS[voice.sound], voice.aim, groups()[voice.group].class.name);
+        for part in 0..3 {
+            let gain = aim.parts[part] * FILE_GAIN[part];
+            let (left, right) = (aim.left * gain, aim.right * gain);
+            if voice.role == Role::Once {
+                reel.playing.insert(voice.number, voice.ends);
+                if part == 0 {
+                    note(reel.low.entry(voice.number).or_default(), [second, voice.low]);
+                }
+                if gain > 0.0 {
+                    reel.once.entry((voice.number, part)).or_insert_with(|| serde_json::json!({
+                        "at": round(second + voice.starts - now), "file": file_of(sound, part), "name": sound.name,
+                        "kind": sound.kind, "class": class, "distance": DISTANCES[part], "voice": voice.number,
+                        "left": round(left), "right": round(right), "speed": round(voice.speed),
+                        "width": round(aim.width), "air": aim.air.round(),
+                        "place": voice.place.map(|place| place.to_array().map(round)),
+                    }));
+                }
+                continue;
+            }
+            if gain == 0.0 && !reel.lines.contains_key(&(voice.number, part)) {
+                continue;
+            }
+            let line = reel.lines.entry((voice.number, part))
+                .or_insert_with(|| Taken { sound: voice.sound, from: voice.from, end: second, keys: Vec::new() });
+            line.end = second;
+            let key = [second, left * voice.low, right * voice.low, voice.speed, aim.air, aim.width];
+            note(&mut line.keys, key);
+        }
+    }
+}
+
+impl Reel {
+    pub fn write(&self, seconds: f32) {
+        let Some(out) = self.out.as_ref() else { return; };
+        // The game runs on while the last pictures are written: that is not in the film.
+        let filmed = self.lines.iter().filter(|(_, line)| line.keys.first().is_some_and(|key| key[0] < seconds));
+        let loops: Vec<_> = filmed.map(|((voice, part), line)| {
+            let mut keys: Vec<_> = line.keys.iter().copied().filter(|key| key[0] < seconds).collect();
+            if let Some(last) = keys.last().copied().filter(|_| line.end < seconds - 0.1) {
+                keys.push([line.end + 0.03, 0.0, 0.0, last[3], last[4], last[5]]);
+            }
+            let sound = &SOUNDS[line.sound];
+            serde_json::json!({"file": file_of(sound, *part), "name": sound.name, "kind": sound.kind,
+                               "distance": DISTANCES[*part], "voice": voice, "from": round(line.from),
+                               "keys": keys.iter().map(|key| key.map(round)).collect::<Vec<_>>()})
+        }).collect();
+        let filmed = self.once.iter().filter(|(_, item)| item["at"].as_f64().is_some_and(|at| at < f64::from(seconds)));
+        let sounds: Vec<_> = filmed.map(|((voice, _), item)| {
+            let mut item = item.clone();
+            let keys: Vec<_> = self.low.get(voice).into_iter().flatten().filter(|key| key[0] < seconds).collect();
+            if keys.iter().any(|key| key[1] < 0.99) {
+                item["low"] = keys.iter().map(|key| key.map(round)).collect::<Vec<_>>().into();
+            }
+            item
+        }).collect();
+        info!("DEX_SOUND film sounds={} loops={}", sounds.len(), loops.len());
+        let report = serde_json::json!({
+            "schema": "cinti-dex.sounds/1", "seconds": round(seconds), "sounds": sounds, "loops": loops,
+        });
+        if let Err(error) = fs::write(out.join("sounds.json"), report.to_string()) {
+            warn!("DEX_SOUND cannot write sounds.json: {error}");
+        }
+    }
+}
+
+fn tell_the_tester(
+    bridge: Res<crate::DexBridge>,
+    heard: Res<DexHeard>,
+    ears: Res<EarsNow>,
+    voices: Query<&Voice>,
+    time: Res<Time<Real>>,
+    mut wait: Local<f32>,
+) {
+    let Some(bridge) = bridge.0.as_ref() else { return; };
+    *wait -= time.delta_secs();
+    if *wait > 0.0 {
+        return;
+    }
+    *wait = 0.25;
+    let now: Vec<_> = voices.iter().map(|voice| {
+        let main = (0..3).max_by(|a, b| voice.aim.parts[*a].total_cmp(&voice.aim.parts[*b])).unwrap_or(0);
+        serde_json::json!({
+            "name": SOUNDS[voice.sound].name, "left": round(voice.aim.left * voice.low),
+            "right": round(voice.aim.right * voice.low),
+            "speed": round(voice.speed), "distance": DISTANCES[main],
+        })
+    }).collect();
+    let last: Vec<_> = heard.last.iter().map(|(at, name, left, right, place)| serde_json::json!({
+        "at": round(*at), "name": name, "left": round(*left), "right": round(*right),
+        "place": place.map(|place| place.to_array().map(round)),
+    })).collect();
+    bridge.set_sounds(serde_json::json!({
+        "sounds": SOUNDS.len(), "counts": heard.counts, "most_at_once": heard.most_at_once,
+        "music": heard.music, "ambience": heard.ambience, "now": now, "last": last,
+        "ears": ears.0.at.to_array().map(round), "seen": round(ears.0.seen),
+    }).to_string());
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_car_that_passes_is_no_engine_and_loading_is_no_shot() {
+        let with = |kind, class| Group { class: named(class), ..group("x", kind, "") };
+        assert!(fits(&with("loop", "engine"), "engine") && !fits(&with("effect", "engine"), "engine"));
+        assert!(fits(&with("effect", "gun"), "attack") && !fits(&with("effect", "body"), "attack"));
+        assert!(fits(&with("effect", "body"), "fall") && !fits(&with("effect", "body"), "step"));
+        let runs = group("run-dirt", "effect", "");
+        assert!(fits(&runs, "run") && !fits(&runs, "step"));
+    }
+
+    fn group(name: &'static str, kind: &'static str, also: &'static str) -> Group {
+        Group { name, versions: vec![0], kind, when: "", who: "", map: "", also, level: 0.5, class: &CLASSES[0] }
+    }
+
+    fn named(name: &str) -> &'static Class {
+        class_named(name).expect("a class of this name")
+    }
+
+    /// A WAV file with these samples.
+    fn wave(samples: &[Both]) -> AudioSource {
+        let size = samples.len() as u32 * 4;
+        let mut bytes = b"RIFF".to_vec();
+        bytes.extend((36 + size).to_le_bytes());
+        bytes.extend(b"WAVEfmt \x10\0\0\0\x01\0\x02\0");
+        bytes.extend(RATE.to_le_bytes());
+        bytes.extend((RATE * 4).to_le_bytes());
+        bytes.extend(b"\x04\0\x10\0data");
+        bytes.extend(size.to_le_bytes());
+        for value in samples.iter().flatten() {
+            bytes.extend(((value * 32767.0) as i16).to_le_bytes());
+        }
+        AudioSource { bytes: bytes.into() }
+    }
+
+    fn job(number: u64, samples: &[Both], goes_on: bool, aim: Aim) -> Job {
+        Job { number, sound: 0, files: vec![(0, wave(samples))], goes_on, from: 0.0, wait: 0.0, aim, speed: 1.0 }
+    }
+
+    /// What comes out of the console, without the 8 ms it looks ahead.
+    fn played(mixer: &mut Mixer, count: usize) -> Vec<Both> {
+        let all: Vec<f32> = mixer.take((count + 2 * STEP) * 2).collect();
+        all.chunks(2).skip(2 * STEP).map(|both| [both[0], both[1]]).collect()
+    }
+
+    fn at_once(jobs: Vec<Job>) -> Mixer {
+        let mut mixer = Mixer::new(None, Default::default());
+        mixer.strips.extend(jobs.into_iter().filter_map(|job| Strip::new(job, &Default::default())));
+        mixer
+    }
+
+    const PLAIN: Aim = Aim { left: 1.0, right: 1.0, width: 1.0, air: CLEAR, parts: [1.0, 0.0, 0.0] };
+
+    #[test]
+    fn names_find_their_sound() {
+        let shelf = [group("cannon", "effect", "tank shot gun"), group("rifle", "effect", "shot gun soldier"),
+                     group("explosion-big", "effect", "vehicle"), group("music-play", "music", "tank")];
+        assert_eq!(look_up(&shelf, "cannon-2"), Some(0));
+        assert_eq!(look_up(&shelf, "Tank Shot"), Some(0));
+        assert_eq!(look_up(&shelf, "soldier_shot"), Some(1));
+        assert_eq!(look_up(&shelf, "big-explosion"), Some(2));
+        assert_eq!(look_up(&shelf, "harp"), None);
+        assert_eq!(look_up(&shelf, "enemy_tank_shot"), Some(0));
+        assert_eq!(look_up(&shelf, "tank-turret"), None, "half a name is not enough: it stays silent");
+        assert_eq!(look_up(&shelf, "big-sound"), None);
+        assert_eq!(without_number("explosion-big"), "explosion-big");
+    }
+
+    #[test]
+    fn a_rifle_strikes_a_tank_like_a_bullet() {
+        assert!(by_bullet([("step", 0.1, 0.0), ("gun", 0.5, 40.0)].into_iter()) && by_bullet([("burst", 0.1, 9.0)].into_iter()));
+        // A cannon that fires far away, or this tank's own one, has nothing to do with the bullet that strikes now.
+        assert!(by_bullet([("gun", 0.1, 30.0), ("cannon", 0.1, 80.0), ("explosion", 0.1, 60.0)].into_iter()));
+        assert!(by_bullet([("gun", 0.1, 30.0), ("cannon", 0.1, 3.0)].into_iter()));
+        assert!(!by_bullet([("gun", 0.1, 30.0), ("explosion", 0.0, 1.0)].into_iter()), "a shell bursts on it");
+        assert!(by_bullet([("gun", 0.1, 30.0), ("explosion", 0.8, 1.0)].into_iter()), "that was the shell before");
+        assert!(!by_bullet([("step", 0.1, 1.0)].into_iter()), "nobody shot: a car hits a tank");
+    }
+
+    #[test]
+    fn a_small_sound_never_silences_a_bigger_one() {
+        let of = |name, class: &str, when| Group { when, class: named(class), ..group(name, "effect", "") };
+        let (rifle, cannon) = (of("rifle", "gun", "attack"), of("cannon", "cannon", "attack"));
+        assert!(!says_it(&rifle, &cannon, true, 0.1), "a tank fires beside a man who has just fired");
+        assert!(says_it(&cannon, &rifle, true, 0.1) && says_it(&cannon, &cannon, true, 0.1));
+        let (cry, blast) = (of("death", "voice", "death"), of("explosion", "explosion", "death"));
+        assert!(!says_it(&cry, &blast, true, 0.15) && !says_it(&blast, &cry, true, 0.15), "a man dies and then a shell bursts");
+        let big = of("explosion-big", "explosion", "death");
+        assert!(!says_it(&blast, &big, true, 0.0), "the tank blows up after the shell that struck it");
+        assert!(says_it(&big, &blast, true, 0.0));
+        let (sparks, armour) = (of("ricochet", "hit", ""), of("armour-hit", "impact", "hit"));
+        assert!(says_it(&blast, &armour, false, 0.1) && says_it(&armour, &sparks, false, 0.1) && !says_it(&armour, &sparks, false, 0.2));
+        assert!(!says_it(&cannon, &cannon, false, 0.1), "two tanks side by side");
+        let (sword, spell) = (of("sword", "swing", "attack"), of("fire-magic", "magic", "attack"));
+        assert!(!says_it(&spell, &sword, true, 0.0) && !says_it(&sword, &spell, true, 0.0), "a knight beside a mage");
+    }
+
+    #[test]
+    fn what_has_no_place_is_not_heard_and_harms_nobody() {
+        let ears = Ears { at: Vec3::ZERO, right: Vec3::X, seen: 12.0 };
+        let heard = ears.hear(Some(Vec3::new(f32::NAN, 0.0, 1.0)), named("engine"));
+        assert_eq!((heard.gain, heard.side), (0.0, 0.0));
+        let lost = Ears { at: Vec3::splat(f32::INFINITY), ..ears };
+        assert_eq!(lost.hear(Some(Vec3::ONE), named("engine")).gain, 0.0);
+        // A number that is none in the console: this sound is silent for so long, the others go on, and it comes back.
+        let samples = [[0.25; 2]; 48000];
+        let mut mixer = at_once(vec![job(1, &samples, true, PLAIN), job(2, &samples, true, PLAIN)]);
+        let bad = Aim { left: f32::NAN, right: f32::NAN, ..PLAIN };
+        let told = |aim| Order::Scene([aim, PLAIN].into_iter().zip(1..)
+            .map(|(aim, number)| Setting { number, aim, speed: f32::NAN, waits: false }).collect());
+        mixer.obey(told(bad));
+        assert!(played(&mut mixer, 9600)[4800..].iter().all(|both| (both[0] - 0.25).abs() < 0.01));
+        mixer.obey(told(PLAIN));
+        assert!(played(&mut mixer, 9600)[4800..].iter().all(|both| (both[0] - 0.5).abs() < 0.01));
+        let mut limiter = Limiter::new();
+        let mut broken = [[0.1; 2]; STEP];
+        broken[7] = [f32::NAN, f32::INFINITY];
+        for block in [broken, [[0.1; 2]; STEP], [[0.1; 2]; STEP], [[0.1; 2]; STEP]] {
+            assert!(limiter.pass(block).iter().flatten().all(|sample| sample.is_finite()));
+        }
+    }
+
+    #[test]
+    fn a_shot_that_ends_during_a_pause_leaves_the_desk() {
+        let mut mixer = at_once(vec![job(1, &[[0.5; 2]; 48000], false, PLAIN)]);
+        played(&mut mixer, 960);
+        mixer.obey(Order::Scene(vec![Setting { number: 1, aim: PLAIN, speed: 1.0, waits: true }]));
+        played(&mut mixer, 9600);
+        assert_eq!(mixer.strips.len(), 1); // it waits ...
+        mixer.obey(Order::Scene(Vec::new()));
+        played(&mut mixer, 960);
+        assert!(mixer.strips.is_empty()); // ... and does not stay for ever when nobody needs it any more
+    }
+
+    #[test]
+    fn far_is_quiet_dull_and_narrow_and_sides_are_sides() {
+        let ears = Ears { at: Vec3::ZERO, right: Vec3::X, seen: 12.0 };
+        let (close, far) = (Vec3::new(3.0, 0.0, 0.0), Vec3::new(200.0, 0.0, 0.0));
+        let step = named("step");
+        assert_eq!(ears.hear(Some(close), step).gain, 1.0);
+        let heard = ears.hear(Some(far), step);
+        assert!(heard.gain < 0.02 && heard.side > 0.7);
+        assert!(ears.hear(Some(far), named("cannon")).gain > 0.2); // a cannon carries further
+        let aim = aimed(heard, step, 0.5, [true, false, false]);
+        assert!(aim.right > aim.left * 4.0 && aim.air < 8000.0 && aim.width < 0.3);
+        let middle = aimed(ears.hear(None, step), step, 0.5, [true, false, false]);
+        assert!((middle.left - 0.5).abs() < 1e-5 && (middle.right - 0.5).abs() < 1e-5 && middle.width == 1.0);
+    }
+
+    #[test]
+    fn near_goes_over_into_middle_and_far_without_a_hole() {
+        let cannon = named("cannon");
+        assert_eq!(parts_of(cannon, 20.0, [true; 3]), [1.0, 0.0, 0.0]);
+        assert_eq!(parts_of(cannon, 1000.0, [true; 3]), [0.0, 0.0, 1.0]);
+        assert_eq!(parts_of(cannon, 1000.0, [true, false, false]), [1.0, 0.0, 0.0]);
+        for metres in 1..1000 {
+            let parts = parts_of(cannon, metres as f32, [true; 3]);
+            let (waves, power) = (parts.iter().sum::<f32>(), parts.map(|part| part * part).iter().sum::<f32>().sqrt());
+            assert!(waves < 1.26 && power > 0.83, "{metres} m: {parts:?}");
+        }
+        assert!(parts_of(cannon, 130.0, [true; 3])[1] > 0.95);
+    }
+
+    #[test]
+    fn the_ears_are_where_one_looks() {
+        // From 60 m above, looking down: just over the ground in the middle of the picture.
+        let ahead = Vec3::new(0.0, -0.8, -0.6);
+        let above = Ears::new(Vec3::new(0.0, 60.0, 0.0), ahead, Vec3::X, 0.0, 0.7, None);
+        assert!(above.at.distance(Vec3::new(0.0, 0.0, -45.0)) < 8.0, "{:?}", above.at);
+        assert_eq!(parts_of(named("cannon"), above.hear(Some(Vec3::new(25.0, 0.0, -30.0)), named("cannon")).distance,
+                            [true; 3]), [1.0, 0.0, 0.0]);
+        // Behind a hero: near him, whatever lies on the horizon.
+        let hero = Ears::new(Vec3::new(0.0, 3.0, 6.0), Vec3::new(0.0, -0.2, -1.0).normalize(), Vec3::X, 0.0, 0.7, None);
+        assert!(hero.at.distance(Vec3::new(0.0, 1.5, 0.0)) < 3.0, "{:?}", hero.at);
+        // A camera without perspective stands far off and still shows only a small place.
+        let flat = Ears::new(Vec3::new(0.0, 120.0, 90.0), ahead, Vec3::X, 0.0, 0.7, Some(15.0));
+        assert_eq!(flat.scale(), 1.0);
+    }
+
+    #[test]
+    fn no_version_comes_back_at_once() {
+        let mut last = VecDeque::new();
+        let mut heard = Vec::new();
+        for number in 0..200 {
+            heard.push(another(4, &mut last, (number * 37 % 100) as f32 / 100.0));
+        }
+        assert!(heard.windows(3).all(|three| three[0] != three[1] && three[0] != three[2] && three[1] != three[2]));
+        assert!((0..4).all(|version| heard.contains(&version)));
+        assert!((0..20).all(|_| another(1, &mut VecDeque::new(), 0.9) == 0));
+        let pair = &mut VecDeque::new();
+        assert_ne!(another(2, pair, 0.1), another(2, pair, 0.1));
+    }
+
+    #[test]
+    fn a_cannon_never_loses_to_a_step() {
+        let (cannon, rifle, step) = (named("cannon"), named("gun"), named("step"));
+        let old = |class: &Class, whole: f32| (heard_worth(class, whole, 1.0), false);
+        let playing = [old(cannon, 0.1), old(step, 0.4), old(rifle, 0.2), old(step, 0.3)];
+        assert_eq!(makes_room(&playing, heard_worth(rifle, 0.1, 1.0)), Some(3));                      // the quietest step goes
+        assert_eq!(makes_room(&[old(cannon, 0.1), old(rifle, 0.2)], heard_worth(step, 1.0, 1.0)), None); // the loudest step gets nothing
+        assert_eq!(makes_room(&[old(cannon, 0.1), old(cannon, 0.5)], heard_worth(cannon, 0.12, 1.0)), None);
+        assert_eq!(makes_room(&[old(cannon, 0.1), old(cannon, 0.5)], heard_worth(cannon, 0.4, 1.0)), Some(0));
+        // What nobody hears any more goes first, whatever it was; what has just begun stays.
+        let echo = (heard_worth(cannon, 1.0, left_of(5.0, 5.5)), false);
+        assert_eq!(makes_room(&[old(rifle, 0.2), echo], heard_worth(rifle, 0.2, 1.0)), Some(1));
+        assert_eq!(makes_room(&[(0.0, true)], heard_worth(cannon, 1.0, 1.0)), None);
+    }
+
+    #[test]
+    fn many_rifles_are_louder_than_one_and_leave_room_for_a_cannon() {
+        let gun = named("gun");
+        let all = |count: f32| count.sqrt() * crowded(count, gun);
+        assert!(crowded(0.0, gun) == 1.0 && all(10.0) > 1.0 && all(10.0) < 1.2 && all(40.0) < 1.2);
+        // Two cannons at once are full; of many, the next ones stand behind the first.
+        let cannon = named("cannon");
+        assert!(crowded(0.0, cannon) == 1.0 && crowded(1.0, cannon) > 0.6 && crowded(4.0, cannon) < 0.25);
+    }
+
+    #[test]
+    fn big_sounds_push_the_rest_aside_for_a_moment() {
+        assert_eq!((swell(-0.1), swell(0.1)), (0.0, 1.0));
+        assert!(swell(0.6) > 0.4 && swell(3.0) < 0.02);
+    }
+
+    #[test]
+    fn an_echo_makes_room_for_the_next_cannon() {
+        let push = |now: f32, starts: f32, stays: bool| {
+            pushed_since(&[(10.0, 0.85)], now, starts, stays)
+        };
+        assert_eq!(push(10.2, 10.0, true), 0.0); // the big one itself stays as it is
+        assert!(push(10.2, 9.0, true) > 0.8 && push(12.0, 9.0, true) > 0.8); // the echo before it does not come up again
+        assert!(push(10.2, 9.0, false) > 0.8 && push(13.0, 9.0, false) < 0.02); // a rifle does
+        assert!(left_of(0.0, 5.0) == 1.0 && left_of(5.0, 5.0) < 0.002 && left_of(-1.0, 5.0) == 1.0);
+    }
+
+    #[test]
+    fn a_recording_keeps_its_left_and_right() {
+        let samples: Vec<Both> = (0..4800)
+            .map(|index| [(index as f32 * 0.05).sin() * 0.5, (index as f32 * 0.21).sin() * 0.3]).collect();
+        let out = played(&mut at_once(vec![job(1, &samples, false, PLAIN)]), 4800);
+        for index in 100..4600 {
+            assert!((out[index][0] - samples[index][0]).abs() < 2e-3 && (out[index][1] - samples[index][1]).abs() < 2e-3);
+        }
+        // Everything over: the strip is gone.
+        let mut mixer = at_once(vec![job(1, &samples, false, PLAIN)]);
+        played(&mut mixer, 9600);
+        assert!(mixer.strips.is_empty());
+    }
+
+    #[test]
+    fn a_sudden_change_is_sudden_in_the_film() {
+        let mut keys = Vec::new();
+        for frame in 0..60 {
+            let second = frame as f32 / 30.0;
+            note(&mut keys, [second, if frame < 45 { 1.0 } else { 0.4 }]);
+        }
+        let at = |second: f32| {
+            let next = keys.iter().position(|key| key[0] >= second).unwrap().max(1);
+            let ([from, old], [to, new]) = (keys[next - 1], keys[next]);
+            old + (new - old) * (second - from) / (to - from)
+        };
+        assert!(at(1.4) > 0.99 && at(1.52) < 0.41 && keys.len() < 12, "{keys:?}");
+    }
+
+    #[test]
+    fn late_things_come_late_and_loops_go_on() {
+        let samples = [[0.5; 2]; 960];
+        let mut late = job(1, &samples, false, PLAIN);
+        late.wait = 0.05;
+        let out = played(&mut at_once(vec![late]), 4800);
+        assert!(out[..2390].iter().all(|both| both[0].abs() < 1e-3) && out[2500][0] > 0.4 && out[4000][0].abs() < 1e-3);
+        let out = played(&mut at_once(vec![job(2, &samples, true, PLAIN)]), 9600);
+        assert!(out[10..].iter().all(|both| (both[0] - 0.5).abs() < 0.01));
+    }
+
+    #[test]
+    fn a_kept_file_sounds_like_an_unpacked_one() {
+        let samples: Vec<Both> = (0..4800).map(|index| [(index as f32 * 0.05).sin() * 0.5; 2]).collect();
+        let shelf = Mutex::new(Shelf::default());
+        let sound = || {
+            let wish = Job { from: 0.05, ..job(1, &samples, true, PLAIN) };
+            let mut mixer = Mixer::new(None, Default::default());
+            mixer.strips.extend(Strip::new(wish, &shelf));
+            played(&mut mixer, 9600)
+        };
+        let unpacked = sound();
+        shelf.lock().expect("a shelf").put((0, 0), Kept::new(&wave(&samples)).expect("a file"));
+        let kept = sound();
+        assert!((unpacked[0][0] - samples[2400][0]).abs() < 1e-3);
+        assert!(unpacked.iter().zip(&kept).all(|(one, other)| (one[0] - other[0]).abs() < 1e-3));
+    }
+
+    #[test]
+    fn a_wish_goes_all_the_way_to_the_sound_card() {
+        let (console, line_out) = open_console();
+        let samples = [[0.5; 2]; 9600];
+        line_out.set(Vec::new()); // the card stands still: nothing is stored up
+        let mut card = console.decoder();
+        assert_eq!((card.next(), line_out.runs.load(Ordering::Relaxed)), (Some(0.0), true));
+        assert_eq!((card.channels().get(), card.sample_rate().get()), (2, RATE));
+        line_out.open(job(5, &samples, true, PLAIN));
+        let broken = AudioSource { bytes: (*b"no sound at all").into() };
+        line_out.open(Job { files: vec![(0, broken)], ..job(6, &samples, true, PLAIN) });
+        let listen = |card: &mut Mixer| card.take(960).fold(0.0f32, |peak, sample| peak.max(sample));
+        let heard = (0..400).any(|_| {
+            line_out.set(vec![Setting { number: 5, aim: PLAIN, speed: 1.0, waits: false }]);
+            thread::sleep(Duration::from_millis(5));
+            listen(&mut card) > 0.45
+        });
+        assert!(heard);
+        line_out.set(Vec::new());
+        card.by_ref().take(48_000).for_each(drop);
+        assert!(card.strips.is_empty() && listen(&mut card) < 1e-3);
+    }
+
+    #[test]
+    fn the_limiter_holds_ten_explosions() {
+        let samples: Vec<Both> = (0..24000).map(|index| {
+            let fades = (-(index as f32) / 6000.0).exp();
+            [(index as f32 * 0.04).sin() * 0.9 * fades, (index as f32 * 0.05).sin() * 0.9 * fades]
+        }).collect();
+        let jobs = (0..10).map(|number| job(number, &samples, false, PLAIN)).collect();
+        let out = played(&mut at_once(jobs), 24000);
+        let peak = out.iter().flatten().fold(0.0f32, |peak, sample| peak.max(sample.abs()));
+        assert!(peak <= CEILING + 1e-4 && peak > 0.7);
+        // Held, not cut off flat.
+        let flat = out.windows(4).filter(|four| four.iter().all(|both| both[0].abs() > CEILING - 1e-4)).count();
+        assert!(flat < 5, "{flat}");
+    }
+
+    #[test]
+    fn who_leaves_the_scene_fades_without_a_click() {
+        let samples = [[0.5; 2]; 48000];
+        let mut mixer = at_once(vec![job(7, &samples, true, PLAIN)]);
+        played(&mut mixer, 960);
+        mixer.obey(Order::Scene(Vec::new()));
+        let out = played(&mut mixer, 9600);
+        assert!(out.windows(2).all(|two| (two[0][0] - two[1][0]).abs() < 0.002));
+        assert!(mixer.strips.is_empty());
+    }
+
+    #[test]
+    fn every_vehicle_has_an_engine_of_its_own() {
+        let numbers: HashSet<u32> = (1..40).map(|number| (luck_of(number) * 1000.0) as u32).collect();
+        assert!(numbers.len() > 36);
+        let fires: HashSet<u32> = (1..40).map(|step| (luck_at(Vec3::new(step as f32 * 0.5, 0.0, 3.0)) * 1000.0) as u32).collect();
+        assert!(fires.len() > 36 && luck_at(Vec3::ONE) == luck_at(Vec3::ONE));
+    }
+
+    #[test]
+    fn a_map_hears_its_own_place_or_nothing() {
+        let bed = |name, map| Group { map, ..group(name, "ambience", "") };
+        let two = [group("wind", "loop", ""), bed("ambience-farm", "clover-hollow river-port"), bed("ambience-castle", "crypt")];
+        assert_eq!((bed_of(&two, "river-port"), bed_of(&two, "crypt")), (Some(1), Some(2)));
+        assert_eq!(bed_of(&two, "cellar"), None, "neither the birds of the farm nor the wind");
+        assert_eq!(bed_of(&[bed("ambience", "")], "cellar"), Some(0));
+    }
+
+    #[test]
+    fn what_comes_after_the_film_is_not_in_it() {
+        let folder = std::env::temp_dir().join(format!("dex-reel-{}", std::process::id()));
+        fs::create_dir_all(&folder).expect("a folder");
+        let mut reel = Reel { out: Some(folder.clone()), ..default() };
+        for (number, at) in [(1, 2.0), (2, 9.9), (3, 10.4)] {
+            reel.once.insert((number, 0), serde_json::json!({"at": at, "name": number}));
+        }
+        reel.low.insert(2, vec![[9.9, 1.0], [9.95, 0.5], [10.2, 0.1]]);
+        if !SOUNDS.is_empty() {
+            let line = |from: f32| Taken { sound: 0, from: 0.0, end: 11.0, keys: (0..12).map(|step| [from + step as f32, 0.5, 0.5, 1.0, CLEAR, 1.0]).collect() };
+            reel.lines.insert((4, 0), line(-1.0));
+            reel.lines.insert((5, 0), line(10.0));
+        }
+        reel.write(10.0);
+        let told: serde_json::Value = serde_json::from_str(&fs::read_to_string(folder.join("sounds.json")).expect("a list")).expect("a report");
+        fs::remove_dir_all(&folder).ok();
+        let sounds = told["sounds"].as_array().expect("sounds");
+        assert_eq!(sounds.len(), 2, "{sounds:?}");
+        assert_eq!(sounds[1]["low"].as_array().map(Vec::len), Some(2));
+        for line in told["loops"].as_array().expect("loops") {
+            assert!(line["keys"].as_array().expect("keys").iter().all(|key| key[0].as_f64() < Some(10.0)));
+        }
+        assert!(told["loops"].as_array().map(Vec::len) <= Some(1));
+    }
+}

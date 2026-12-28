@@ -1,0 +1,144 @@
+//! "Continue" on the title. It is there as soon as there is something to go on with, first and marked, and small under it
+//! stands where it leads: "Frozen River". A new player does not see it at all, not even grey. Which way it is comes from
+//! flow.rs; this file puts it on the page.
+//!
+//! In a game with levels nobody has to do anything for it: it leads to the next open level, and to the page of the levels
+//! when all are done. "Start" would do the same there, so it goes as long as "Continue" is there. A game that keeps a long
+//! state of its own says after every `remember(..)` where that is: `flow.saved_at("Day 5")`. Then "Continue" begins a round
+//! in which `flow.continued()` is true, and beside it stands "New game".
+
+use bevy::prelude::*;
+use serde_json::{json, Value};
+
+use crate::hud::Hud;
+use crate::hud_levels::LEVELS;
+use crate::hud_spec::{Entry, Kind, Screen, Spec};
+use crate::words::word;
+
+const TITLE: &str = "main_menu";
+/// The button, in every hud.json and here.
+pub const CONTINUE: &str = "continue";
+/// The buttons that begin from nothing.
+const STARTS: [&str; 3] = ["start", "play", "new_game"];
+/// The usual words on them. Any others are the owner's, and stay.
+const USUAL: [&str; 6] = ["start", "play", "starten", "spielen", "start game", "spiel starten"];
+
+/// Where "Continue" leads.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Way {
+    /// What stands under the button; "" when nobody has said it.
+    pub line: String,
+    /// The level, day or map of the round it begins.
+    pub number: usize,
+    /// The game takes up what it remembers itself (`flow.continued()`).
+    pub own: bool,
+    /// There is a choice left to make: it opens the page of the levels instead.
+    pub page: bool,
+}
+
+/// The title for a player who comes back, made from the one in hud.json. `way`: none for who has nothing to go on with.
+/// `both`: beginning from nothing is something else than going on.
+pub fn title(spec: &Spec, plain: &Screen, way: Option<&Way>, both: bool) -> Screen {
+    let planned = plain.items.iter().find(|item| item.id == CONTINUE);
+    let mut items: Vec<Entry> = plain.items.iter().filter(|item| item.id != CONTINUE).cloned().collect();
+    let is_start = |item: &Entry| item.kind == Kind::Button && STARTS.contains(&item.id.as_str());
+    let Some(way) = way else {
+        // Somebody may have marked the button that is not there now.
+        if !items.iter().any(|item| item.flag("primary")) {
+            let first = items.iter().position(is_start).or(items.iter().position(|item| item.kind == Kind::Button));
+            if let Some(first) = first {
+                items[first] = with(&items[first], &[("primary", true.into())]);
+            }
+        }
+        return Screen { items, ..plain.clone() };
+    };
+    let sign = |icon: &str| if spec.icons.iter().any(|known| known == icon) { icon.to_string() } else { String::new() };
+    if both {
+        for item in items.iter_mut().filter(|item| is_start(item)) {
+            if USUAL.contains(&item.word("text").to_lowercase().as_str()) {
+                *item = with(item, &[("text", word("new_game").into()), ("icon", sign("restart").into())]);
+            }
+        }
+    } else {
+        items.retain(|item| !is_start(item));
+    }
+    for item in items.iter_mut().filter(|item| item.flag("primary")) {
+        *item = with(item, &[("primary", false.into())]);
+    }
+    let text = planned.map(|item| item.word("text")).filter(|text| !text.is_empty()).unwrap_or(word("continue").into());
+    items.splice(0..0, Entry::make(&json!({
+        "id": CONTINUE, "type": "button", "text": text, "icon": sign("play"), "primary": true, "under": way.line,
+    })));
+    Screen { items, ..plain.clone() }
+}
+
+/// In a game without levels the best result stands small under the button that begins a round.
+pub(crate) fn say_the_best(page: &mut Screen, best: &str) {
+    if let Some(start) = page.items.iter_mut().find(|item| item.kind == Kind::Button && STARTS.contains(&item.id.as_str())) {
+        *start = with(start, &[("under", best.into())]);
+    }
+}
+
+/// The same item with these things said about it.
+pub(crate) fn with(item: &Entry, more: &[(&str, Value)]) -> Entry {
+    let mut all = item.raw().clone();
+    for (key, value) in more {
+        all[*key] = value.clone();
+    }
+    Entry::make(&all).unwrap_or_else(|| item.clone())
+}
+
+/// For a picture of the planned title: as somebody sees it who comes back, with the place hud.json has for an example.
+pub(crate) fn fill(hud: &mut Hud) {
+    let Some(spec) = hud.spec.as_mut() else { return; };
+    let Some(plain) = spec.screens.get(TITLE).cloned() else { return; };
+    let Some(planned) = plain.items.iter().find(|item| item.id == CONTINUE) else { return; };
+    let way = planned.value("under").as_str().map(|line| Way { line: line.into(), ..default() });
+    let levels = spec.screens.values().any(|screen| screen.layout == LEVELS);
+    let page = title(spec, &plain, way.as_ref(), !levels);
+    spec.put_page(TITLE, page);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn spec(items: &str) -> Spec {
+        Spec::parse(&r#"{"icons":["play","restart"],"screens":{"main_menu":{"title":"T","items":[ITEMS]}}}"#.replace("ITEMS", items)).unwrap()
+    }
+
+    fn page(spec: &Spec, way: Option<&Way>, both: bool) -> Vec<(String, String, bool)> {
+        let page = title(spec, &spec.screens[TITLE], way, both);
+        page.items.iter().map(|item| (item.id.clone(), item.word("text"), item.flag("primary"))).collect()
+    }
+
+    const PLANNED: &str = r#"{"id":"continue","type":"button","text":"Weiterspielen","under":"Day 5"},
+        {"id":"start","type":"button","text":"Start","icon":"play","primary":true},{"id":"quit","type":"button","text":"Quit"}"#;
+
+    fn row(id: &str, text: &str, primary: bool) -> (String, String, bool) {
+        (id.into(), text.into(), primary)
+    }
+
+    #[test]
+    fn a_new_player_sees_no_such_button_and_whoever_comes_back_finds_it_first() {
+        let spec = spec(PLANNED);
+        assert_eq!(page(&spec, None, false), [row("start", "Start", true), row("quit", "Quit", false)]);
+        let way = Way { line: "Frozen River".into(), number: 1, ..default() };
+        // Between levels "Start" would do the same.
+        assert_eq!(page(&spec, Some(&way), false), [row("continue", "Weiterspielen", true), row("quit", "Quit", false)]);
+        let own = page(&spec, Some(&way), true);
+        assert_eq!(own, [row("continue", "Weiterspielen", true), row("start", "New game", false), row("quit", "Quit", false)]);
+        let made = title(&spec, &spec.screens[TITLE], Some(&way), false);
+        assert_eq!((made.items[0].word("under"), made.items[0].word("icon")), ("Frozen River".into(), "play".into()));
+    }
+
+    #[test]
+    fn a_page_from_before_gets_the_button_too_and_words_of_the_owner_stay() {
+        let spec = spec(r#"{"id":"start","type":"button","text":"Enter the valley","primary":true}"#);
+        let way = Way::default();
+        assert_eq!(page(&spec, Some(&way), true), [row("continue", "Continue", true), row("start", "Enter the valley", false)]);
+        // Whoever has marked the button that is not there yet: another one is marked then.
+        let marked = self::spec(r#"{"id":"continue","type":"button","text":"On","primary":true},{"id":"start","type":"button","text":"Go"}"#);
+        assert_eq!(page(&marked, None, false), [row("start", "Go", true)]);
+    }
+}

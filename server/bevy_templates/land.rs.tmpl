@@ -1,0 +1,1469 @@
+//! The land: ground, the hills beyond the edge of the map, what stands at the horizon, roads.
+//! `spawn_map(commands, "Frozen River", 240.0)` puts one map of the game into the world with
+//! all of it, its light and its weather. The play area itself is flat at y = 0.
+
+use bevy::asset::RenderAssetUsages;
+use bevy::camera::primitives::Aabb;
+use bevy::light::NotShadowCaster;
+use bevy::mesh::{Indices, MeshVertexBufferLayoutRef, PrimitiveTopology};
+use bevy::pbr::{ExtendedMaterial, MaterialExtension, MaterialExtensionKey, MaterialExtensionPipeline};
+use bevy::prelude::*;
+use bevy::render::render_resource::{AsBindGroup, RenderPipelineDescriptor, ShaderType,
+                                    SpecializedMeshPipelineError};
+use bevy::shader::ShaderRef;
+use std::f32::consts::{FRAC_PI_2, PI, TAU};
+//[real]
+use bevy::math::Affine3A;
+use std::collections::HashMap;
+//[end]
+
+use crate::actors::{DexAssets, DexModelIndex, DexTextured};
+use crate::look::{renew, DexAir, DexSky, NOISE_WESL};
+use crate::moves::Fallen;
+use crate::places::{DexGroundPicture, DexMap, BACKDROPS, GROUNDS, MAPS, TREES};
+use crate::scene::{DexGround, DexModel, GROUND_TEXTURE, MODELS};
+use crate::weather::DexWeather;
+
+const GROUND_CELLS: usize = 72;
+/// One picture of the ground is this wide.
+const TILE_METRES: f32 = 24.0;
+/// Lines of the ground beyond the play area, in metres from its edge. The last lie in the fog.
+const OUTSIDE: [f32; 24] = [4.0, 8.0, 13.0, 19.0, 26.0, 34.0, 43.0, 53.0, 64.0, 77.0, 92.0, 110.0,
+                            131.0, 156.0, 186.0, 222.0, 265.0, 317.0, 380.0, 470.0, 590.0, 740.0,
+                            920.0, 1100.0];
+/// Roads that leave the map end here, behind the hills and the fog.
+const ROAD_BEYOND: f32 = 330.0;
+/// Instead of the number of its hills: this map is flat to its end.
+const FLAT: f32 = -1.0;
+/// So far behind the edge of a room its walls stand, and there the floor ends too: nobody may see it run on behind them.
+const WALLS: f32 = 0.6;
+
+type LandMaterial = ExtendedMaterial<StandardMaterial, Ground>;
+
+/// A road: `spawn_road` makes it, the host builds and rebuilds its surface.
+#[derive(Component)]
+pub struct Road {
+    pub points: Vec<Vec3>,
+    pub width: f32,
+    kind: &'static str,
+    built_for: Option<(f32, f32)>,
+}
+
+/// Earth without grass around a house, a stall or a bed: a road that leads nowhere.
+#[derive(Component)]
+struct Worn {
+    at: Vec2,
+    half: Vec2,
+    yaw: f32,
+    /// Metres until it has become grass again.
+    fades: f32,
+}
+
+/// Lays worn earth on the flat ground of the play area.
+pub fn spawn_worn(commands: &mut Commands, at: Vec2, half: Vec2, yaw: f32, fades: f32) -> Entity {
+    commands.spawn((Worn { at, half, yaw, fades }, Transform::default(), Visibility::default(), NotShadowCaster)).id()
+}
+
+//[plain]
+/// The ground reacts to the weather: it gets wet with puddles, or white.
+#[derive(Asset, TypePath, AsBindGroup, Clone)]
+struct Ground {
+    #[uniform(100)]
+    values: GroundValues,
+    #[texture(101)]
+    #[sampler(102)]
+    picture: Handle<Image>,
+}
+
+#[derive(ShaderType, Clone, Copy, PartialEq, Default)]
+struct GroundValues {
+    /// x = wet, y = snow, z = rain falls, w = 1 for a road
+    weather: Vec4,
+    /// x = metres of one picture, y = how uneven the surface looks,
+    /// z = how bright the sky is that water shows
+    form: Vec4,
+}
+
+//[real]
+mod real;
+pub use real::photographs;
+use real::{spots, Ground, GroundValues, GROUND_WESL, SPOTS};
+
+//[end]
+const GROUND_SHADER: Handle<Shader> = bevy::asset::uuid_handle!("5be3a1a2-6f64-4c8e-9d0e-3e0c0f6a7104");
+
+//[plain]
+impl MaterialExtension for Ground {
+    fn fragment_shader() -> ShaderRef {
+        GROUND_SHADER.into()
+    }
+
+    fn enable_prepass() -> bool {
+        false
+    }
+
+    fn enable_shadows() -> bool {
+        false
+    }
+
+    fn specialize(_: &MaterialExtensionPipeline, descriptor: &mut RenderPipelineDescriptor,
+                  _: &MeshVertexBufferLayoutRef, _: MaterialExtensionKey<Self>)
+                  -> Result<(), SpecializedMeshPipelineError> {
+        // A road has soft edges and lies on the ground. Its `depth_bias` only says that it is
+        // drawn before all smoke and marks; here it gets the small step it really needs.
+        if let Some(depth) = &mut descriptor.depth_stencil {
+            depth.bias.constant = if depth.depth_write_enabled == Some(false) { 40 } else { 0 };
+        }
+        Ok(())
+    }
+}
+
+const GROUND_WESL: &str = r#"
+import bevy_pbr::render::{
+    forward_io::{VertexOutput, FragmentOutput},
+    mesh_view_bindings::{globals, view},
+    pbr_fragment::pbr_input_from_standard_material,
+    pbr_functions::{apply_pbr_lighting, main_pass_post_lighting_processing},
+};
+
+struct Ground { weather: vec4<f32>, form: vec4<f32> }
+
+@group(constants::MATERIAL_BIND_GROUP) @binding(100) var<uniform> ground: Ground;
+@group(constants::MATERIAL_BIND_GROUP) @binding(101) var picture: texture_2d<f32>;
+@group(constants::MATERIAL_BIND_GROUP) @binding(102) var picture_sampler: sampler;
+
+/// How raindrops tilt the water of a puddle.
+fn ripples(at: vec2<f32>, time: f32) -> vec2<f32> {
+    var tilt = vec2(0.0);
+    for (var layer = 0; layer < 2; layer += 1) {
+        let place = at * (1.7 + f32(layer) * 0.9) + f32(layer) * 5.3;
+        let cell = floor(place);
+        let clock = time * 0.9 + dice(cell) * 7.0;
+        let part = fract(clock);
+        let turn = floor(clock);
+        let spot = vec2(dice(cell + turn * 0.37), dice(cell - turn * 0.53)) * 0.5 + 0.25;
+        let away = fract(place) - spot;
+        let far = length(away);
+        let edge = abs(far - part * 0.5);
+        let wave = sin((far - part * 0.5) * 55.0) * (1.0 - smoothstep(0.0, 0.07, edge)) * (1.0 - part);
+        tilt += away / max(far, 0.001) * wave;
+    }
+    return tilt;
+}
+
+@fragment
+fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> FragmentOutput {
+    var pbr = pbr_input_from_standard_material(in, is_front);
+    let at = in.world_position.xz;
+    let is_road = ground.weather.w > 0.5;
+    var color = textureSample(picture, picture_sampler, in.uv).rgb;
+    // The same picture turned and wider, in soft patches: nothing repeats before one's eyes.
+    let turned = vec2(at.x * 0.8 - at.y * 0.6, at.x * 0.6 + at.y * 0.8) / (ground.form.x * 1.31) + 0.37;
+    let other = textureSample(picture, picture_sampler, turned).rgb;
+    let spots = layered(at * 0.055, 3);
+    if !is_road {
+        color = mix(color, other, smoothstep(0.44, 0.60, spots));
+        // Near the eye the picture shows itself again, small, as grain; and slow light and
+        // dark patches keep a wide field from looking painted in one go.
+        let small = textureSample(picture, picture_sampler, turned.yx * 7.3).rgb;
+        let mean = textureSampleLevel(picture, picture_sampler, in.uv, 20.0).rgb;
+        let grit = 0.6 * (1.0 - smoothstep(10.0, 45.0, distance(in.world_position.xyz, view.world_position)));
+        color *= mix(vec3(1.0), clamp(small / max(mean, vec3(0.02)), vec3(0.45), vec3(1.7)), grit);
+        color *= vec3(1.02, 1.0, 0.95) * (0.74 + 0.46 * layered(at * 0.035 + 40.0, 4));
+    }
+    let steep = 1.0 - clamp(in.world_normal.y, 0.0, 1.0);
+    color *= 1.0 - smoothstep(0.03, 0.30, steep) * 0.22;
+
+    // Small bumps catch a low sun.
+    let here = layered(at * 0.8, 3);
+    let bump = vec2(layered((at + vec2(0.35, 0.0)) * 0.8, 3), layered((at + vec2(0.0, 0.35)) * 0.8, 3)) - here;
+    var normal = normalize(pbr.N - vec3(bump.x, 0.0, bump.y) * ground.form.y);
+
+    let grain = layered(at * 0.42 + 31.0, 4);
+    let snow = ground.weather.y;
+    var white = 0.0;
+    if snow > 0.0 {
+        let edge = 1.02 - snow * 1.15;
+        white = smoothstep(edge, edge + 0.20, grain * 0.55 + spots * 0.25 + 0.20 - steep * 0.5);
+        // On a road the snow is driven thin.
+        white *= select(0.97, 0.30 + 0.40 * grain, is_road);
+        let drift = layered(at * vec2(0.09, 0.21) + 3.0, 3);
+        color = mix(color, vec3(0.74, 0.79, 0.86) * (0.80 + 0.10 * grain + 0.16 * drift), white);
+    }
+    let wet = ground.weather.x * (1.0 - white);
+    var rough = mix(pbr.material.perceptual_roughness, 0.92, white);
+    if wet > 0.0 {
+        color *= mix(vec3(1.0), vec3(0.50, 0.51, 0.54), wet);
+        rough = mix(rough, 0.46, wet * 0.85);
+        let level = layered(at * 0.13 + 7.0, 4);
+        let shore = 0.71 - wet * 0.13;
+        let pool = smoothstep(shore, shore + 0.07, level) * step(steep, 0.004) * select(1.0, 0.55, is_road);
+        rough = mix(rough, 0.05, pool);
+        color *= mix(1.0, 0.42, pool);
+        let rings = ripples(at, globals.time) * ground.weather.z;
+        normal = normalize(mix(normal, vec3(0.0, 1.0, 0.0), pool) + vec3(rings.x, 0.0, rings.y) * 0.16 * pool);
+        pbr.material.reflectance = mix(pbr.material.reflectance, vec3(0.55 * ground.form.z), max(pool, wet * 0.4));
+    }
+    pbr.N = normal;
+    pbr.material.perceptual_roughness = rough;
+    pbr.material.base_color = vec4(pbr.material.base_color.rgb * color, pbr.material.base_color.a);
+@if(VERTEX_COLORS)
+    if is_road {
+        // The edge of a road is worn, not cut, and its end lies there in patches.
+        var worn = in.color.a + (grain - 0.5) * 0.45;
+        @if(VERTEX_UVS_B) {
+            let lost = smoothstep(0.0, 0.5, in.uv_b.x);
+            // A trodden way is lost patch by patch, asphalt crumbles at its edge.
+            let hard = in.uv_b.y;
+            worn += lost * ((layered(at * mix(0.62, 0.95, hard) + 17.0, 3) - 0.5) * mix(1.7, 1.2, hard) + (grain - 0.5) * 0.6);
+        }
+        pbr.material.base_color.a = smoothstep(0.30, 0.62, worn) * smoothstep(0.0, 0.10, in.color.a);
+    }
+    var out: FragmentOutput;
+    out.color = apply_pbr_lighting(pbr);
+    out.color = main_pass_post_lighting_processing(pbr, out.color);
+    return out;
+}
+"#;
+
+//[end]
+pub fn plugin(app: &mut App) {
+    app.add_plugins(MaterialPlugin::<LandMaterial>::default())
+        .add_systems(PreUpdate, renew::<LandMaterial>)
+        .init_resource::<Roads>()
+        .add_systems(PreStartup, prepare)
+        .add_systems(PostUpdate, (build_roads, build_worn, clear_roads, wet_ground).chain().before(TransformSystems::Propagate))
+        .add_systems(PostUpdate, floor_outside.after(TransformSystems::Propagate));
+    //[real]
+    // The parts of a house know their places only when they have been handed down.
+    app.add_systems(PostUpdate, cap_roofs.after(TransformSystems::Propagate));
+    //[end]
+}
+
+//[plain]
+fn prepare(mut shaders: ResMut<Assets<Shader>>) {
+//[real]
+fn prepare(mut shaders: ResMut<Assets<Shader>>, mut images: ResMut<Assets<Image>>) {
+    let _ = images.insert(SPOTS.id(), spots());
+//[end]
+    let source = format!("{GROUND_WESL}{NOISE_WESL}");
+    let _ = shaders.insert(GROUND_SHADER.id(), Shader::from_wesl(source, "embedded://dex/ground.wesl"));
+}
+
+// ---------------------------------------------------------------------------
+// For game code
+// ---------------------------------------------------------------------------
+
+/// A textured ground of `size` metres around the middle of the world. Beyond it hills rise,
+/// and what belongs to the horizon stands in the fog. The tint colours it; white leaves the
+/// picture as it is.
+pub fn spawn_ground(commands: &mut Commands, size: f32, tint: Color) -> Entity {
+    let map = if MAPS.len() == 1 { MAPS.first() } else { None };
+    put_land(commands, main_ground(), map, size, tint)
+}
+
+/// Another ground of the game: "snow", "ground-sand", or the name of a map.
+pub fn spawn_ground_of(commands: &mut Commands, name: &str, size: f32, tint: Color) -> Entity {
+    let map = map_of(name);
+    let ground = map.and_then(|map| ground_named(map.ground)).or_else(|| ground_named(name));
+    put_land(commands, ground.or_else(main_ground), map, size, tint)
+}
+
+/// Everything of one map of the game by its name: ground, hills, horizon, light and weather.
+/// Despawn the entity to leave the map. An unknown name gives the main ground.
+pub fn spawn_map(commands: &mut Commands, name: &str, size: f32) -> Entity {
+    let land = spawn_ground_of(commands, name, size, Color::WHITE);
+    let map = map_of(name);
+    crate::sound::enter_map(commands, map.map(|map| map.name).unwrap_or(name));
+    crate::census::on_map(map.map(|map| map.name).unwrap_or(name));
+    let words = map.map(|map| map.weather).unwrap_or("");
+    let around = map.map(|map| map.around).unwrap_or("");
+    let closed = !around.is_empty();
+    if !words.is_empty() || closed {
+        let dark = around == "indoors" && is_unlit(map.map(|map| map.name).unwrap_or(name), words);
+        commands.insert_resource(if dark { DexSky::night() } else { DexSky::named(words) });
+        // `DexAir` lets nothing fall under a roof; without the words there is no wind either.
+        commands.insert_resource(if closed { DexWeather::still() } else { DexWeather::named(words) });
+    }
+    if !closed {
+        crate::levels::light_up(commands, map.map(|map| map.name).unwrap_or(name));
+    }
+    commands.queue(arrive);
+    land
+}
+
+/// The light is there at once, and the wrecks and the dead of the round before do not lie on this map.
+fn arrive(world: &mut World) {
+    world.resource_mut::<DexAir>().at_once = true;
+    let fallen: Vec<Entity> = world.query_filtered::<Entity, With<Fallen>>().iter(world).collect();
+    for one in fallen {
+        world.despawn(one);
+    }
+    crate::fx::sweep(world);
+}
+
+/// Does a map without a sky lie in the dark? A crypt does unless somebody lit it, a shop does not.
+fn is_unlit(name: &str, words: &str) -> bool {
+    let (name, words) = (name.to_lowercase(), words.to_lowercase());
+    let says = |text: &str, list: &[&str]| list.iter().any(|word| text.contains(word));
+    let dark = ["dark", "torch", "candle", "gloom", "lantern", "night", "dim", "black", "moon", "unlit", "shadow"];
+    let deep = ["cave", "cavern", "crypt", "mine", "tunnel", "cellar", "dungeon", "sewer", "catacomb", "tomb",
+                "grotto", "vault", "bunker", "underground"];
+    says(&words, &dark) || (says(&name, &deep) && !says(&words, &["bright", "daylight", "well lit", "sunl"]))
+}
+
+/// A road as others see it: its middle line on the map and half its width.
+pub struct Strip {
+    line: Vec<Vec2>,
+    pub half: f32,
+    /// Asphalt: a road for cars.
+    pub paved: bool,
+}
+
+impl Strip {
+    pub fn holds(&self, place: Vec2, gap: f32) -> bool {
+        let reach = (self.half + gap).max(0.0);
+        self.line.iter().any(|point| point.distance_squared(place) < reach * reach)
+    }
+
+//[real]
+    pub fn line(&self) -> &[Vec2] {
+        &self.line
+    }
+
+    #[cfg(test)]
+    pub fn of(line: Vec<Vec2>, half: f32) -> Self {
+        Strip { line, half, paved: false }
+    }
+
+//[end]
+    /// Metres from the middle line, up to `most`.
+    pub fn away(&self, place: Vec2, most: f32) -> f32 {
+        self.line.iter().map(|point| point.distance_squared(place)).fold(most * most, f32::min).sqrt() - self.half
+    }
+}
+
+/// All roads that lie now.
+#[derive(Resource, Default)]
+pub struct Roads(pub Vec<(Entity, Strip)>);
+
+/// A road through these points: "asphalt", "dirt", "stone" or "snow". An end at the edge of
+/// the map runs on over the hills, an end inside the map frays out.
+pub fn spawn_road(commands: &mut Commands, points: &[Vec3], width: f32, kind: &str) -> Entity {
+    let kind = kind.to_lowercase();
+    let has = |words: &[&str]| words.iter().any(|word| kind.contains(word));
+    let kind = if has(&["snow", "ice"]) {
+        "snow"
+    } else if has(&["dirt", "mud", "sand", "path", "track", "gravel", "trail"]) {
+        "dirt"
+    } else if has(&["stone", "cobble", "pav", "brick", "plaza"]) {
+        "stone"
+    } else {
+        "asphalt"
+    };
+    commands.spawn((
+        Road { points: points.to_vec(), width: width.clamp(0.4, 60.0), kind, built_for: None },
+        Transform::default(), Visibility::default(), NotShadowCaster,
+    )).id()
+}
+
+/// How high the ground is here: 0 in the play area, more on the hills around it.
+pub fn ground_height(place: Vec3, air: &DexAir) -> f32 {
+    if air.land <= 0.0 || (place.x.abs() <= air.land && place.z.abs() <= air.land) {
+        return 0.0;
+    }
+    grid_height(place.x, place.z, air.land, air.hills)
+}
+
+// ---------------------------------------------------------------------------
+// Grounds and maps by name
+// ---------------------------------------------------------------------------
+
+fn plain(name: &str) -> String {
+    name.to_lowercase().chars().filter(|letter| letter.is_alphanumeric()).collect()
+}
+
+fn main_ground() -> Option<&'static DexGroundPicture> {
+    GROUNDS.iter().find(|ground| ground.name == "ground").or(GROUNDS.first())
+}
+
+fn ground_named(name: &str) -> Option<&'static DexGroundPicture> {
+    let wanted = plain(name);
+    if wanted.is_empty() {
+        return None;
+    }
+    GROUNDS.iter().find(|ground| plain(ground.name) == wanted || plain(ground.kind) == wanted)
+        .or_else(|| GROUNDS.iter().find(|ground| {
+            !ground.kind.is_empty() && wanted.contains(&plain(ground.kind))
+        }))
+}
+
+fn map_of(name: &str) -> Option<&'static DexMap> {
+    let wanted = plain(name);
+    if wanted.is_empty() {
+        return None;
+    }
+    MAPS.iter().find(|map| plain(map.name) == wanted).or_else(|| MAPS.iter().find(|map| {
+        let name = plain(map.name);
+        !name.is_empty() && (name.contains(&wanted) || wanted.contains(&name))
+    }))
+}
+
+/// A number that gives this map hills of its own.
+fn hills_of(name: &str) -> f32 {
+    (name.bytes().fold(7u32, |sum, byte| sum.wrapping_mul(31).wrapping_add(byte as u32)) % 977) as f32
+}
+
+//[plain]
+/// How much darker this ground gets. Some pictures of the packs are painted for a weak light: under a
+/// real sun such a meadow shines like neon, and no spell and nobody in green is seen on it.
+fn calm(ground: Option<&DexGroundPicture>) -> f32 {
+    let Some(ground) = ground else { return 1.0; };
+    let bright = Color::srgb_from_array(ground.tone).to_linear().to_vec3().dot(Vec3::new(0.2126, 0.7152, 0.0722));
+    let is = |words: &[&str]| words.iter().any(|word| ground.kind.contains(word));
+    let most = if is(&["snow", "ice", "salt"]) { 1.0 } else if is(&["grass", "meadow", "moss", "jungle", "field", "forest", "clover"]) { 0.30 } else { 0.50 };
+    (most / bright.max(0.01)).min(1.0)
+}
+
+//[end]
+fn put_land(commands: &mut Commands, ground: Option<&'static DexGroundPicture>,
+            map: Option<&'static DexMap>, size: f32, tint: Color) -> Entity {
+    let half = if size.is_finite() { size.clamp(1.0, 6000.0) / 2.0 } else { 100.0 };
+    let around = map.map(|map| map.around).unwrap_or("");
+    let hills = if around == "indoors" { FLAT } else { map.map(|map| hills_of(map.name)).unwrap_or(0.0) };
+    let land = commands
+        .spawn((Transform::default(), Visibility::default(), NotShadowCaster, DexGround))
+        .id();
+    commands.queue(move |world: &mut World| {
+//[plain]
+        let picture = ground.map(|ground| ground.texture).unwrap_or(GROUND_TEXTURE);
+        let picture: Handle<Image> = world.resource::<AssetServer>().load(picture);
+        world.resource_mut::<DexAssets>().wait_for(picture.clone().untyped());
+//[real]
+        let extension = real::ground_of(world, ground, half);
+//[end]
+        let indoors = around == "indoors";
+        let mesh = if indoors { ground_mesh(half + WALLS + 0.1, hills, |inside| inside) } else { ground_mesh(half, hills, |_| true) };
+        let mesh = world.resource_mut::<Assets<Mesh>>().add(mesh);
+//[plain]
+        let (calm, bright) = (if around == "indoors" { 1.0 } else { calm(ground) }, tint.to_linear());
+        let tint = Color::linear_rgba(bright.red * calm, bright.green * calm, bright.blue * calm, bright.alpha);
+//[end]
+        let base = StandardMaterial {
+            base_color: tint, perceptual_roughness: 0.96, reflectance: 0.12, ..default()
+        };
+//[plain]
+        let values = GroundValues { form: Vec4::new(TILE_METRES, 0.35, 1.0, 0.0), ..default() };
+        let material = world.resource_mut::<Assets<LandMaterial>>()
+            .add(ExtendedMaterial { base, extension: Ground { values, picture } });
+//[real]
+        let material = world.resource_mut::<Assets<LandMaterial>>().add(ExtendedMaterial { base, extension });
+//[end]
+        if around == "indoors" {
+            put_walls(world, land, half, ground, tint);
+        }
+        let mut air = world.resource_mut::<DexAir>();
+        (air.land, air.hills, air.around) = (half, hills, around);
+        air.map = map.map(|map| map.name).unwrap_or("");
+        if let Some(ground) = ground {
+            //[plain]
+            let tone = Color::srgb_from_array(ground.tone).to_linear().to_vec3();
+            //[real]
+            let tone = real::tone_of(ground);
+            //[end]
+            (air.kind, air.tone) = (ground.kind, tone * tint.to_linear().to_vec3());
+        }
+        if let Ok(mut land) = world.get_entity_mut(land) {
+            land.insert((Mesh3d(mesh), MeshMaterial3d(material)));
+            if indoors {
+                land.insert(Room(half));
+            }
+        }
+    });
+    if !around.is_empty() {
+        return land;                 // no mountains and no woods behind the walls of a cellar
+    }
+    let backdrops = map.map(|map| map.backdrop).filter(|roles| !roles.is_empty()).unwrap_or(BACKDROPS);
+    ring(commands, land, &models(backdrops), half, hills);
+    let trees = map.map(|map| map.trees).filter(|roles| !roles.is_empty()).unwrap_or(TREES);
+    woods(commands, land, &models(trees), half, hills);
+    land
+}
+
+/// A map under a roof: half its size. Its floor ends at the walls.
+#[derive(Component)]
+struct Room(f32);
+
+/// Is something of this size on the ground behind the walls of such a room? What flies there or hangs deep below needs no floor, and the sky
+/// is no thing.
+fn needs_floor(room: f32, low: Vec3, high: Vec3) -> bool {
+    let beyond = high.x.max(high.z).max(-low.x).max(-low.z);
+    beyond > room + WALLS + 1.0 && low.y > -0.6 && low.y < 0.6
+}
+
+/// Whatever a game has behind the walls of the host needs the floor there too, once and for good: a yard, another hall, somebody who
+/// goes out at the door. One person or one wall is enough: nobody may ever stand on nothing.
+#[allow(clippy::type_complexity)]
+fn floor_outside(
+    mut commands: Commands,
+    mut meshes: ResMut<Assets<Mesh>>,
+    rooms: Query<(Entity, Ref<Room>, &MeshMaterial3d<LandMaterial>)>,
+    models: Query<(&DexModelIndex, Ref<GlobalTransform>, Ref<InheritedVisibility>)>,
+    // What the game has built itself; what throws no shadow is light, rain, a mark or the sky.
+    shapes: Query<(Ref<Aabb>, Ref<GlobalTransform>, Ref<InheritedVisibility>),
+                  (With<Mesh3d>, Without<DexTextured>, Without<DexGround>, Without<NotShadowCaster>)>,
+) {
+    for (land, room, floor) in &rooms {
+        let fresh = |place: &Ref<GlobalTransform>, visible: &Ref<InheritedVisibility>| visible.get() && (room.is_added() || place.is_changed() || visible.is_changed());
+        let outside = models.iter().any(|(index, place, visible)| {
+            let (at, size) = (place.translation(), &MODELS[index.0]);
+            fresh(&place, &visible) && needs_floor(room.0 + size.width.max(size.length) / 2.0, at, at)
+        }) || shapes.iter().any(|(bounds, place, visible)| {
+            if !fresh(&place, &visible) && !(bounds.is_added() && visible.get()) {
+                return false;
+            }
+            let (shape, half) = (place.affine(), Vec3::from(bounds.half_extents));
+            let half = [Vec3::X * half.x, Vec3::Y * half.y, Vec3::Z * half.z].map(|side| shape.transform_vector3(side).abs()).into_iter().sum::<Vec3>();
+            let middle = shape.transform_point3(bounds.center.into());
+            needs_floor(room.0, middle - half, middle + half)
+        });
+        if !outside {
+            continue;
+        }
+        let ring = commands.spawn((Mesh3d(meshes.add(ground_mesh(room.0, FLAT, |inside| !inside))), floor.clone(),
+                                   Transform::from_xyz(0.0, -0.004, 0.0), Visibility::default(), NotShadowCaster, DexGround)).id();
+        commands.entity(land).add_child(ring).remove::<Room>();
+    }
+}
+
+/// Walls around a map under a roof or under the earth. They are seen from inside only, so a
+/// camera that hangs outside looks over them into the room.
+fn put_walls(world: &mut World, land: Entity, half: f32, ground: Option<&'static DexGroundPicture>, tint: Color) {
+    let kind = ground.map(|ground| ground.kind).unwrap_or("");
+    let built = ["tile", "wood", "metal", "carpet", "marble", "floor", "concrete", "parquet"].iter()
+        .any(|word| kind.contains(word));
+    let picture: Handle<Image> = world.resource::<AssetServer>()
+        .load(ground.map(|ground| ground.texture).unwrap_or(GROUND_TEXTURE));
+    let mesh = world.resource_mut::<Assets<Mesh>>().add(wall_mesh(half, if built { 0.0 } else { 0.9 }));
+    let shade = if built { 0.75 } else { 0.55 };
+    let color = tint.to_linear().to_vec3() * shade;
+    let material = world.resource_mut::<Assets<StandardMaterial>>().add(StandardMaterial {
+        base_color: Color::linear_rgb(color.x, color.y, color.z), base_color_texture: Some(picture),
+        perceptual_roughness: 0.95, reflectance: 0.10, ..default()
+    });
+    let walls = world.spawn((Mesh3d(mesh), MeshMaterial3d(material), Transform::default(), Visibility::default(),
+                             NotShadowCaster)).id();
+    if let Ok(mut land) = world.get_entity_mut(land) {
+        land.add_child(walls);
+    }
+}
+
+/// Four walls that look inwards; `rough` metres of bumps make rock of them.
+fn wall_mesh(half: f32, rough: f32) -> Mesh {
+    const HIGH: f32 = 7.0;
+    const ROWS: usize = 6;
+    let columns = (half * 2.0 / 1.6).ceil().clamp(4.0, 160.0) as usize;
+    let place = |side: usize, column: usize, row: usize| {
+        let (along, up) = (column as f32 / columns as f32 * 2.0 - 1.0, row as f32 / ROWS as f32);
+        // The corners stay closed: there nothing is moved.
+        let free = (1.0 - along.abs().powi(12)) * rough;
+        let bump = (layered_noise(along * half * 0.30 + side as f32 * 37.0, up * HIGH * 0.45, 3) - 0.35) * free * (0.4 + up);
+        let (x, z) = (along * half, half + WALLS - bump);
+        let ragged = if row == ROWS { (noise(along * half * 0.5, side as f32) - 0.5) * 2.4 * free } else { 0.0 };
+        let turn = Quat::from_rotation_y(side as f32 * FRAC_PI_2);
+        turn * Vec3::new(x + along * WALLS, up * HIGH + ragged, z)
+    };
+    let (mut positions, mut normals, mut uvs) = (Vec::new(), Vec::new(), Vec::new());
+    let (mut colors, mut indices) = (Vec::new(), Vec::new());
+    for side in 0..4 {
+        for row in 0..=ROWS {
+            for column in 0..=columns {
+                let here = place(side, column, row);
+                let right = place(side, (column + 1).min(columns), row) - place(side, column.saturating_sub(1), row);
+                let up = place(side, column, (row + 1).min(ROWS)) - place(side, column, row.saturating_sub(1));
+                positions.push(here.to_array());
+                normals.push(up.cross(right).normalize_or(Vec3::Y).to_array());
+                uvs.push([column as f32 / columns as f32 * half * 2.0 / TILE_METRES, 1.0 - row as f32 / ROWS as f32 * HIGH / TILE_METRES]);
+                // Darker towards the foot, where the floor takes the light.
+                let light = 0.62 + 0.38 * row as f32 / ROWS as f32;
+                colors.push([light, light, light, 1.0]);
+            }
+        }
+        let first = (side * (ROWS + 1) * (columns + 1)) as u32;
+        for row in 0..ROWS as u32 {
+            for column in 0..columns as u32 {
+                let corner = first + row * (columns as u32 + 1) + column;
+                let above = corner + columns as u32 + 1;
+                indices.extend([corner, above, corner + 1, corner + 1, above, above + 1]);
+            }
+        }
+    }
+    mesh_of(positions, normals, uvs, colors, indices)
+}
+
+/// The models with exactly these roles, by their number in the catalogue.
+fn models(roles: &[&str]) -> Vec<(usize, &'static DexModel)> {
+    MODELS.iter().enumerate().filter(|(_, model)| roles.contains(&model.role)).collect()
+}
+
+/// A model that only belongs to the view: no part of the game, gone with the ground.
+fn put_scenery(commands: &mut Commands, land: Entity, index: usize, place: Transform) -> Entity {
+    let piece = crate::actors::place_model(commands, index, place);
+    commands.entity(land).add_child(piece);
+    piece
+}
+
+/// Stands on the hills and makes room for a road.
+#[derive(Component)]
+struct Wood;
+
+/// Mountains, buildings or walls of trees stand around the map, half hidden in the fog.
+fn ring(commands: &mut Commands, land: Entity, models: &[(usize, &DexModel)], half: f32, hills: f32) {
+    if models.is_empty() {
+        return;
+    }
+    let far = (half * 1.42 + 90.0).max(half * 0.6 + 230.0);
+    let around = TAU * far;
+    let wide = |model: &DexModel| model.width.max(model.length).max(1.0);
+    let usual = models.iter().map(|(_, model)| wide(model)).sum::<f32>() / models.len() as f32;
+    let count = (around / usual).round().clamp(9.0, 44.0);
+    for number in 0..count as usize {
+        let (index, model) = models[number % models.len()];
+        let chance = |what: i32| dice(number as i32 + hills as i32, what);
+        let turn = (number as f32 + 0.4 * (chance(77) - 0.5)) / count * TAU;
+        // Small pieces stand in two loose rows, so there is depth between them.
+        let row = if count > 16.0 && number % 3 == 1 { 1.22 } else { 1.0 };
+        let away = far * (0.96 + 0.14 * chance(5)) * row;
+        // It fills its part of the ring, but never becomes a toy or a giant.
+        let scale = (around / count * 1.12 / wide(model)).clamp(0.7, 1.9) * (0.9 + 0.25 * chance(9));
+        let (x, z) = (turn.sin() * away, turn.cos() * away);
+        let y = lowest_near(x, z, wide(model) * scale * 0.3, half, hills) - (model.height * scale * 0.03).min(4.0);
+        // The broad side looks at the middle.
+        let quarter = if model.length > model.width * 1.3 { FRAC_PI_2 } else { 0.0 };
+        put_scenery(commands, land, index, Transform::from_xyz(x, y, z)
+            .with_rotation(Quat::from_rotation_y(turn + PI + quarter))
+            .with_scale(Vec3::splat(scale)));
+    }
+}
+
+fn lowest_near(x: f32, z: f32, reach: f32, half: f32, hills: f32) -> f32 {
+    [(0.0, 0.0), (1.0, 0.0), (-1.0, 0.0), (0.0, 1.0), (0.0, -1.0)].iter()
+        .map(|(a, b)| grid_height(x + a * reach, z + b * reach, half, hills))
+        .fold(f32::MAX, f32::min)
+}
+
+/// The trees and rocks of the game also stand on the hills, in groups, thinner with distance.
+fn woods(commands: &mut Commands, land: Entity, models: &[(usize, &DexModel)], half: f32, hills: f32) {
+    if models.is_empty() {
+        return;
+    }
+    let (wanted, seed) = ((half * 0.45).clamp(28.0, 64.0) as i32, hills as i32);
+    let mut placed = 0;
+    for number in 0..wanted * 4 {
+        let chance = |what: i32| dice(number * 7 + what, seed + 11);
+        let away = margin(half) + 3.0 + chance(1).powf(1.6) * 95.0;
+        let along = (chance(2) * 2.0 - 1.0) * (half + away);
+        let (x, z) = match (chance(3) * 4.0) as i32 {
+            0 => (half + away, along),
+            1 => (-half - away, along),
+            2 => (along, half + away),
+            _ => (along, -half - away),
+        };
+        // They stand together: groves with open land between them.
+        if placed >= wanted || noise(x * 0.028 + hills, z * 0.028) < 0.48 {
+            continue;
+        }
+        placed += 1;
+        let (index, _) = models[(chance(4) * models.len() as f32) as usize % models.len()];
+        let y = grid_height(x, z, half, hills) - 0.12;
+        let tree = put_scenery(commands, land, index, Transform::from_xyz(x, y, z)
+            .with_rotation(Quat::from_rotation_y(chance(5) * TAU))
+            .with_scale(Vec3::splat(0.85 + chance(6) * 0.45)));
+        commands.entity(tree).insert(Wood);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The shape of the land
+// ---------------------------------------------------------------------------
+
+pub fn dice(x: i32, y: i32) -> f32 {
+    let mut value = (x as u32).wrapping_mul(0x9E37_79B1) ^ (y as u32).wrapping_mul(0x85EB_CA77);
+    value = (value ^ (value >> 15)).wrapping_mul(0x2C1B_3C6D);
+    value = (value ^ (value >> 12)).wrapping_mul(0x297A_2D39);
+    (value ^ (value >> 15)) as f32 / u32::MAX as f32
+}
+
+/// Smooth value noise, 0 to 1.
+pub fn noise(x: f32, y: f32) -> f32 {
+    let (cell_x, cell_y) = (x.floor(), y.floor());
+    let smooth = |t: f32| t * t * (3.0 - 2.0 * t);
+    let (u, v) = (smooth(x - cell_x), smooth(y - cell_y));
+    let (i, j) = (cell_x as i32, cell_y as i32);
+    let near = dice(i, j) + (dice(i + 1, j) - dice(i, j)) * u;
+    let far = dice(i, j + 1) + (dice(i + 1, j + 1) - dice(i, j + 1)) * u;
+    near + (far - near) * v
+}
+
+fn layered_noise(mut x: f32, mut y: f32, layers: u32) -> f32 {
+    let (mut sum, mut weight, mut total) = (0.0, 0.5, 0.0);
+    for _ in 0..layers {
+        sum += noise(x, y) * weight;
+        total += weight;
+        weight *= 0.5;
+        (x, y) = (x * 2.03 + 17.3, y * 2.03 - 9.1);
+    }
+    sum / total
+}
+
+/// How far the land stays flat beyond the edge.
+fn margin(half: f32) -> f32 {
+    5.0 + (half * 0.05).min(9.0)
+}
+
+/// The hills as they are meant; `grid_height` is what the mesh makes of them.
+fn hill(x: f32, z: f32, half: f32, hills: f32) -> f32 {
+    if hills == FLAT {
+        return 0.0;
+    }
+    let beyond = Vec2::new((x.abs() - half).max(0.0), (z.abs() - half).max(0.0)).length();
+    let rise = |from: f32, to: f32| {
+        let part = ((beyond - from) / (to - from)).clamp(0.0, 1.0);
+        part * part * (3.0 - 2.0 * part)
+    };
+    let edge = margin(half);
+    if beyond <= edge {
+        return 0.0;
+    }
+    let near = layered_noise(x * 0.016 + hills, z * 0.016 - hills, 3);
+    let far = layered_noise(x * 0.0052 - hills, z * 0.0052 + hills, 2);
+    rise(edge, edge + 75.0) * (1.2 + 25.0 * near * near) + rise(130.0, 460.0) * far * 34.0
+}
+
+/// The lines of the ground mesh along one axis.
+fn lines(half: f32) -> Vec<f32> {
+    OUTSIDE.iter().rev().map(|away| -half - away)
+        .chain((0..=GROUND_CELLS).map(|i| -half + 2.0 * half * i as f32 / GROUND_CELLS as f32))
+        .chain(OUTSIDE.iter().map(|away| half + away))
+        .collect()
+}
+
+/// The two lines around a value and how far it lies between them.
+fn between_lines(value: f32, half: f32) -> (f32, f32, f32) {
+    let away = value.abs() - half;
+    if away <= 0.0 {
+        let cell = 2.0 * half / GROUND_CELLS as f32;
+        let number = ((value + half) / cell).floor().clamp(0.0, GROUND_CELLS as f32 - 1.0);
+        let low = -half + number * cell;
+        return (low, low + cell, ((value - low) / cell).clamp(0.0, 1.0));
+    }
+    let next = OUTSIDE.iter().position(|line| *line >= away).unwrap_or(OUTSIDE.len() - 1);
+    let (low, high) = (if next == 0 { 0.0 } else { OUTSIDE[next - 1] }, OUTSIDE[next]);
+    let part = ((away - low) / (high - low)).clamp(0.0, 1.0);
+    if value >= 0.0 { (half + low, half + high, part) } else { (-half - high, -half - low, 1.0 - part) }
+}
+
+/// The height of the ground mesh at any place, exactly as its triangles run.
+fn grid_height(x: f32, z: f32, half: f32, hills: f32) -> f32 {
+    let (left, right, u) = between_lines(x, half);
+    let (back, front, v) = between_lines(z, half);
+    let at = |x: f32, z: f32| hill(x, z, half, hills);
+    let (corner, other) = (at(right, back), at(left, front));
+    if u + v <= 1.0 {
+        let first = at(left, back);
+        first + (corner - first) * u + (other - first) * v
+    } else {
+        let last = at(right, front);
+        last + (other - last) * (1.0 - u) + (corner - last) * (1.0 - v)
+    }
+}
+
+/// A grid. The play area is flat, around it the land rises in soft hills that end in the fog. `cells`: which of it is laid,
+/// the play area (true) and what is around it (false).
+fn ground_mesh(half: f32, hills: f32, cells: impl Fn(bool) -> bool) -> Mesh {
+    let line = lines(half);
+    let count = line.len() as u32;
+    let room = line.len() * line.len();
+    let (mut positions, mut normals) = (Vec::with_capacity(room), Vec::with_capacity(room));
+    let (mut uvs, mut colors) = (Vec::with_capacity(room), Vec::with_capacity(room));
+    for &z in &line {
+        for &x in &line {
+            let inside = x.abs() <= half && z.abs() <= half;
+            positions.push([x, if inside { 0.0 } else { hill(x, z, half, hills) }, z]);
+            normals.push(if inside {
+                [0.0, 1.0, 0.0]
+            } else {
+                let step = 2.5;
+                let slope = |a: f32, b: f32| hill(x + a, z + b, half, hills);
+                Vec3::new(slope(-step, 0.0) - slope(step, 0.0), 2.0 * step,
+                          slope(0.0, -step) - slope(0.0, step)).normalize().to_array()
+            });
+            uvs.push([x / TILE_METRES, z / TILE_METRES]);
+            colors.push([1.0; 4]);
+        }
+    }
+    let mut indices = Vec::with_capacity(room * 6);
+    for row in 0..count - 1 {
+        for column in 0..count - 1 {
+            let corner = row * count + column;
+            let middle = |number: u32| (line[number as usize] + line[number as usize + 1]) / 2.0;
+            if cells(middle(row).abs() < half && middle(column).abs() < half) {
+                indices.extend([corner, corner + count, corner + 1,
+                                corner + 1, corner + count, corner + count + 1]);
+            }
+        }
+    }
+    mesh_of(positions, normals, uvs, colors, indices)
+}
+
+fn mesh_of(positions: Vec<[f32; 3]>, normals: Vec<[f32; 3]>, uvs: Vec<[f32; 2]>, colors: Vec<[f32; 4]>,
+           indices: Vec<u32>) -> Mesh {
+    Mesh::new(PrimitiveTopology::TriangleList, RenderAssetUsages::default())
+        .with_inserted_attribute(Mesh::ATTRIBUTE_POSITION, positions)
+        .with_inserted_attribute(Mesh::ATTRIBUTE_NORMAL, normals)
+        .with_inserted_attribute(Mesh::ATTRIBUTE_UV_0, uvs)
+        .with_inserted_attribute(Mesh::ATTRIBUTE_COLOR, colors)
+        .with_inserted_indices(Indices::U32(indices))
+}
+
+// ---------------------------------------------------------------------------
+// Roads
+// ---------------------------------------------------------------------------
+
+/// Roads are laid when the ground is there, and again when it changes.
+fn build_roads(
+    mut commands: Commands,
+    air: Res<DexAir>,
+    server: Res<AssetServer>,
+    mut assets: ResMut<DexAssets>,
+    mut meshes: ResMut<Assets<Mesh>>,
+    mut materials: ResMut<Assets<LandMaterial>>,
+    mut roads: Query<(Entity, &mut Road)>,
+    mut number: Local<u32>,
+    mut strips: ResMut<Roads>,
+) {
+    if strips.0.iter().any(|strip| !roads.contains(strip.0)) {
+        strips.0.retain(|strip| roads.contains(strip.0));
+    }
+    let land = (air.land, air.hills);
+    // All of them are known before the first one is laid: an end that meets another road is no end.
+    for (entity, road) in roads.iter().filter(|(_, road)| road.built_for != Some(land)) {
+        strips.0.retain(|strip| strip.0 != entity);
+        if let Some((mut line, ..)) = road_line(&road.points, road.width, air.land, air.hills) {
+            line.retain(|point| point.abs().max_element() < air.land.max(30.0) + 20.0);
+            strips.0.push((entity, Strip { line, half: road.width * 0.5, paved: road.kind == "asphalt" }));
+        }
+    }
+    for (entity, mut road) in &mut roads {
+        if road.built_for == Some(land) {
+            continue;
+        }
+        road.built_for = Some(land);
+        *number += 1;
+        let meets = |point: Vec2| strips.0.iter().any(|(other, strip)| *other != entity && strip.holds(point, 0.5));
+        // Where roads cross, one lies a hair above the other.
+        let lift = 0.022 + (*number % 5) as f32 * 0.004;
+        let hard = road.kind == "asphalt" || road.kind == "stone";
+        let Some(mesh) = road_mesh(&road.points, road.width, &air, lift, hard, meets) else { continue; };
+//[plain]
+        let picture: Handle<Image> = server.load(format!("dex_road_{}.jpg", road.kind));
+        assets.wait_for(picture.clone().untyped());
+        // A trodden way has something of the ground it runs over.
+        let tone = air.tone / air.tone.max_element().max(0.01);
+        let tint = if road.kind == "dirt" { Vec3::ONE.lerp(tone, 0.5) } else { Vec3::ONE };
+//[real]
+        let tint = Vec3::ONE;
+//[end]
+        let base = StandardMaterial {
+            base_color: Color::linear_rgb(tint.x, tint.y, tint.z), perceptual_roughness: 0.90, reflectance: 0.18,
+            alpha_mode: AlphaMode::Blend,
+            depth_bias: -200_000.0 + (*number % 5) as f32, ..default()
+        };
+//[plain]
+        let values = GroundValues {
+            weather: Vec4::new(air.wet, air.snow, air.weather.rain, 1.0),
+            form: Vec4::new(road.width, 0.12, 1.0, 0.0),
+        };
+        let material = ExtendedMaterial { base, extension: Ground { values, picture } };
+//[real]
+        let extension = real::road_of(&server, Some(&mut assets), &air, road.kind, road.width);
+        let material = ExtendedMaterial { base, extension };
+//[end]
+        commands.entity(entity).insert((Mesh3d(meshes.add(mesh)), MeshMaterial3d(materials.add(material))));
+    }
+}
+
+fn build_worn(
+    mut commands: Commands,
+    air: Res<DexAir>,
+    server: Res<AssetServer>,
+    mut meshes: ResMut<Assets<Mesh>>,
+    mut materials: ResMut<Assets<LandMaterial>>,
+    fresh: Query<(Entity, &Worn), Added<Worn>>,
+    // One material for all of a map: (its tint, the material).
+    mut known: Local<Option<(Vec3, Handle<LandMaterial>)>>,
+) {
+    if fresh.is_empty() {
+        return;
+    }
+    let tone = air.tone / air.tone.max_element().max(0.01);
+//[real]
+    // The same ground in winter is another one.
+    let tone = tone + Vec3::splat(if air.is_snowy() { 1.0 } else { 0.0 });
+//[end]
+    let material = match &*known {
+        Some((tint, material)) if *tint == tone => material.clone(),
+        _ => {
+//[plain]
+            let tint = Vec3::ONE.lerp(tone, 0.45) * 1.15;
+//[real]
+            let tint = Vec3::ONE;
+//[end]
+            let base = StandardMaterial {
+                base_color: Color::linear_rgb(tint.x, tint.y, tint.z), perceptual_roughness: 0.95, reflectance: 0.10,
+                alpha_mode: AlphaMode::Blend, depth_bias: -200_010.0, ..default()
+            };
+//[plain]
+            let values = GroundValues {
+                weather: Vec4::new(air.wet, air.snow, air.weather.rain, 1.0),
+                form: Vec4::new(4.0, 0.20, 1.0, 0.0),
+            };
+            let picture = server.load("dex_road_dirt.jpg");
+            let made = materials.add(ExtendedMaterial { base, extension: Ground { values, picture } });
+//[real]
+            let extension = real::yard_of(&server, &air);
+            let made = materials.add(ExtendedMaterial { base, extension });
+//[end]
+            *known = Some((tone, made.clone()));
+            made
+        }
+    };
+    for (entity, worn) in &fresh {
+//[plain]
+        commands.entity(entity).insert((Mesh3d(meshes.add(worn_mesh(worn))), MeshMaterial3d(material.clone())));
+//[real]
+        let mesh = if air.is_snowy() { bank_mesh(worn) } else { worn_mesh(worn) };
+        commands.entity(entity).insert((Mesh3d(meshes.add(mesh)), MeshMaterial3d(material.clone())));
+//[end]
+    }
+}
+
+//[real]
+/// The snow that lies on a house.
+#[derive(Component)]
+struct Cap;
+
+/// In winter snow lies on whatever looks up. Finished models know no winter, so the host lays it on
+/// their roofs, in patches, and takes it away when the next map has none.
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+fn cap_roofs(
+    mut commands: Commands,
+    air: Res<DexAir>,
+    server: Res<AssetServer>,
+    time: Res<Time>,
+    mut meshes: ResMut<Assets<Mesh>>,
+    mut materials: ResMut<Assets<LandMaterial>>,
+    houses: Query<(Entity, &crate::actors::DexModelIndex, &GlobalTransform)>,
+    caps: Query<(Entity, &ChildOf), With<Cap>>,
+    children: Query<&Children>,
+    parts: Query<(&Mesh3d, &GlobalTransform), With<crate::actors::DexTextured>>,
+    mut shapes: Local<HashMap<usize, Option<Handle<Mesh>>>>,
+    mut snow: Local<Option<Handle<LandMaterial>>>,
+    mut due: Local<f32>,
+) {
+    let now = time.elapsed_secs();
+    if now < *due {
+        return;
+    }
+    *due = now + 0.25;
+    if !air.is_snowy() || !matches!(air.around, "") {
+        *snow = None;
+        for (cap, _) in &caps {
+            commands.entity(cap).try_despawn();
+        }
+        return;
+    }
+    let capped: Vec<Entity> = caps.iter().map(|(_, house)| house.parent()).collect();
+    for (house, index, place) in &houses {
+        if MODELS[index.0].kind != "building" || knows_winter([MODELS[index.0].role, MODELS[index.0].name]) || capped.contains(&house) || shapes.get(&index.0).is_some_and(Option::is_none) {
+            continue;
+        }
+        if !shapes.contains_key(&index.0) {
+            let own = place.affine().inverse();
+            let scale = place.compute_transform().scale.y;
+            let shape: Vec<(&Mesh, Affine3A)> = children.iter_descendants(house).chain([house]).filter_map(|part| parts.get(part).ok())
+                .filter_map(|(mesh, at)| meshes.get(&mesh.0).map(|mesh| (mesh, own * at.affine()))).collect();
+            if shape.is_empty() {
+                continue; // it is still on its way
+            }
+            let mesh = cap_mesh(&shape, scale).map(|mesh| meshes.add(mesh));
+            shapes.insert(index.0, mesh);
+            // One kind of house in one picture, so that none takes long.
+            *due = now;
+            return;
+        }
+        let Some(Some(mesh)) = shapes.get(&index.0) else { continue; };
+        let snow = snow.get_or_insert_with(|| materials.add(ExtendedMaterial {
+            base: StandardMaterial { perceptual_roughness: 0.95, reflectance: 0.10, alpha_mode: AlphaMode::Blend,
+                                     depth_bias: -200_010.0, ..default() },
+            extension: real::yard_of(&server, &air),
+        }));
+        commands.entity(house).with_child((Cap, Mesh3d(mesh.clone()), MeshMaterial3d(snow.clone()), Transform::default(), NotShadowCaster));
+    }
+}
+
+/// Its own snow lies on it already.
+fn knows_winter(names: [&str; 2]) -> bool {
+    names.iter().any(|text| {
+        text.to_lowercase().split(|letter: char| !letter.is_alphabetic()).any(|word| matches!(word, "snow" | "snowy" | "winter" | "frosted" | "icy"))
+    })
+}
+
+/// All sides of a model that look up into the sky and are not its floor, a little above themselves.
+fn cap_mesh(shape: &[(&Mesh, Affine3A)], scale: f32) -> Option<Mesh> {
+    const FLOOR: f32 = 1.2;
+    const ABOVE: f32 = 0.03;
+    /// So wide are the cells that know how high the model is there.
+    const CELL: f32 = 0.30;
+    let scale = scale.abs().max(1e-3);
+    let mut sides: Vec<[Vec3; 3]> = Vec::new();
+    for (mesh, place) in shape {
+        let Ok(bevy::mesh::VertexAttributeValues::Float32x3(corners)) = mesh.try_attribute(Mesh::ATTRIBUTE_POSITION) else { continue; };
+        let order: Vec<usize> = mesh.try_indices_option().ok().flatten().map_or_else(|| (0..corners.len()).collect(), |indices| indices.iter().collect());
+        if order.len() > 60_000 * 3 {
+            continue;
+        }
+        sides.extend(order.chunks_exact(3).map(|side| [side[0], side[1], side[2]].map(|at| place.transform_point3(Vec3::from(corners[at])))));
+    }
+    // How high the model is in each cell. Floors indoors look up too, and one sees them through the windows.
+    let cell = |point: Vec3| ((point.x * scale / CELL).floor() as i32, (point.z * scale / CELL).floor() as i32);
+    let mut tops: HashMap<(i32, i32), f32> = HashMap::new();
+    for side in &sides {
+        let longest = (0..3).map(|at| side[at].distance(side[(at + 1) % 3])).fold(0.0, f32::max) * scale;
+        let steps = ((longest / CELL * 1.5).ceil() as usize).clamp(1, 120);
+        for a in 0..=steps {
+            for b in 0..=steps - a {
+                let (a, b) = (a as f32 / steps as f32, b as f32 / steps as f32);
+                let point = side[0] + (side[1] - side[0]) * a + (side[2] - side[0]) * b;
+                let top = tops.entry(cell(point)).or_insert(f32::MIN);
+                *top = top.max(point.y * scale);
+            }
+        }
+    }
+    let covered = |point: Vec3| tops.get(&cell(point)).is_some_and(|top| *top > point.y * scale + 1.2);
+    let mut positions: Vec<[f32; 3]> = Vec::new();
+    let mut normals: Vec<[f32; 3]> = Vec::new();
+    for points in &sides {
+        let up = (points[1] - points[0]).cross(points[2] - points[0]);
+        let area = up.length() * 0.5 * scale * scale;
+        let up = up.normalize_or_zero();
+        if up.y < 0.55 || area < 0.004 || points.iter().any(|point| point.y * scale < FLOOR) {
+            continue;
+        }
+        let middle = (points[0] + points[1] + points[2]) / 3.0;
+        let under = points.iter().filter(|point| covered(middle.lerp(**point, 0.6))).count() + covered(middle) as usize;
+        if under >= 2 {
+            continue;
+        }
+        for point in points {
+            positions.push((*point + up * ABOVE / scale).to_array());
+            normals.push(up.to_array());
+        }
+    }
+    let count = positions.len();
+    (count > 0).then(|| mesh_of(positions, normals, vec![[0.5, 0.0]; count], vec![[1.0, 0.0, 1.0, 0.68]; count], (0..count as u32).collect()))
+}
+
+/// The same as `worn_mesh` in winter: trodden snow, and what the wind has laid against the walls.
+fn bank_mesh(worn: &Worn) -> Mesh {
+    const AROUND: usize = 96;
+    let turn = Vec2::from_angle(-worn.yaw);
+    let half = worn.half.max(Vec2::splat(0.2));
+    let rings = real::bank(worn.fades);
+    let (mut positions, mut uvs, mut colors, mut indices) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    let corner = |ring: usize, step: usize| {
+        let way = Vec2::from_angle((step % AROUND) as f32 / AROUND as f32 * TAU);
+        // A house has corners, and the snow follows them.
+        let edge = (way.abs() / half).powf(12.0).element_sum().powf(-1.0 / 12.0);
+        let (more, high, _) = rings[ring];
+        let place = worn.at + turn.rotate(way * (edge + more).max(0.05));
+        // Here the wind has blown it away, there it lies up to the knee.
+        let much = ((noise(place.x * 0.45 + 3.0, place.y * 0.45) - 0.30) * 2.4).clamp(0.0, 1.35);
+        Vec3::new(place.x, 0.012 + (high - 0.012).max(0.0) * much, place.y)
+    };
+    for ring in 0..rings.len() {
+        for step in 0..=AROUND {
+            let place = corner(ring, step);
+            positions.push(place.to_array());
+            uvs.push([0.5, place.z / 4.0]);
+            colors.push([1.0, 1.0, 1.0, rings[ring].2]);
+        }
+        if ring > 0 {
+            let row = (ring as u32 - 1) * (AROUND as u32 + 1);
+            for column in 0..AROUND as u32 {
+                let (corner, outer) = (row + column, row + column + AROUND as u32 + 1);
+                indices.extend([corner, corner + 1, outer, corner + 1, outer + 1, outer]);
+            }
+        }
+    }
+    let normals = (0..rings.len()).flat_map(|ring| (0..=AROUND).map(move |step| (ring, step))).map(|(ring, step)| {
+        let along = corner(ring, step + 1) - corner(ring, step + AROUND - 1);
+        let out = corner((ring + 1).min(rings.len() - 1), step) - corner(ring.saturating_sub(1), step);
+        let up = along.cross(out).normalize_or(Vec3::Y);
+        (if up.y < 0.0 { -up } else { up }).to_array()
+    }).collect();
+    mesh_of(positions, normals, uvs, colors, indices)
+}
+
+//[end]
+/// Rings around the middle: solid earth, its edge, and nothing.
+fn worn_mesh(worn: &Worn) -> Mesh {
+    const AROUND: usize = 36;
+    let turn = Vec2::from_angle(-worn.yaw);
+    let (mut positions, mut normals, mut uvs) = (Vec::new(), Vec::new(), Vec::new());
+    let (mut colors, mut indices) = (Vec::new(), Vec::new());
+    let half = worn.half.max(Vec2::splat(0.2));
+    for (number, (part, more, solid)) in [(0.0, 0.0, 0.85), (0.85, 0.0, 0.85), (1.0, worn.fades * 0.25, 0.6), (1.0, worn.fades, 0.0)]
+        .into_iter().enumerate()
+    {
+        for step in 0..=AROUND {
+            let way = Vec2::from_angle(step as f32 / AROUND as f32 * TAU);
+            // A rectangle with round corners.
+            let edge = (way.abs() / half).powf(6.0).element_sum().powf(-1.0 / 6.0);
+            let place = worn.at + turn.rotate(way * (edge * part + more));
+            positions.push([place.x, 0.012, place.y]);
+            normals.push([0.0, 1.0, 0.0]);
+            // The middle of the picture of a road: there it has no ruts.
+            uvs.push([0.5 + 0.14 * (place.x * 0.9).sin(), place.y / 4.0]);
+            colors.push([1.0, 1.0, 1.0, solid]);
+        }
+        if number > 0 {
+            let row = (number as u32 - 1) * (AROUND as u32 + 1);
+            for column in 0..AROUND as u32 {
+                let (corner, outer) = (row + column, row + column + AROUND as u32 + 1);
+                indices.extend([corner, corner + 1, outer, corner + 1, outer + 1, outer]);
+            }
+        }
+    }
+    mesh_of(positions, normals, uvs, colors, indices)
+}
+
+/// No tree of the hills stands on a road that runs on into the distance.
+fn clear_roads(mut commands: Commands, air: Res<DexAir>, roads: Query<Ref<Road>>,
+               woods: Query<(Entity, Ref<Wood>, &Transform)>) {
+    let new_woods = woods.iter().any(|(_, wood, _)| wood.is_added());
+    for road in &roads {
+        if !new_woods && !road.is_changed() {
+            continue;
+        }
+        let Some((line, ..)) = road_line(&road.points, road.width, air.land, air.hills) else { continue; };
+        for (tree, _, place) in &woods {
+            if in_the_way(&line, road.width, place.translation) {
+                commands.entity(tree).try_despawn();
+            }
+        }
+    }
+}
+
+fn in_the_way(line: &[Vec2], width: f32, place: Vec3) -> bool {
+    let room = width * 0.55 + 2.2;
+    line.iter().any(|point| point.distance_squared(place.xz()) < room * room)
+}
+
+/// The way through the points as a soft curve with a point every two metres or so. True for
+/// the ends that leave the map.
+fn road_line(points: &[Vec3], width: f32, half: f32, hills: f32) -> Option<(Vec<Vec2>, bool, bool)> {
+    let mut path: Vec<Vec2> = Vec::new();
+    for point in points.iter().filter(|point| point.is_finite()) {
+        let point = Vec2::new(point.x, point.z);
+        if path.last().is_none_or(|last| last.distance(point) > 0.05) {
+            path.push(point);
+        }
+    }
+    if path.len() < 2 {
+        return None;
+    }
+    let leaves = |point: Vec2| half > 0.0 && hills != FLAT && point.abs().max_element() > half - width.max(3.0);
+    let beyond = |last: Vec2, before: Vec2| last + (last - before).normalize_or(Vec2::X) * ROAD_BEYOND;
+    let (starts_far, ends_far) = (leaves(path[0]), leaves(path[path.len() - 1]));
+    if starts_far {
+        path.insert(0, beyond(path[0], path[1]));
+    }
+    if ends_far {
+        let last = path.len() - 1;
+        path.push(beyond(path[last], path[last - 1]));
+    }
+    let at = |index: isize| path[index.clamp(0, path.len() as isize - 1) as usize];
+    let mut line = vec![path[0]];
+    for index in 0..path.len() as isize - 1 {
+        let (a, b, c, d) = (at(index - 1), at(index), at(index + 1), at(index + 2));
+        let long = b.distance(c);
+        // The swing of a corner never reaches farther than its own two sides.
+        let swing = |way: Vec2| way.normalize_or_zero() * long.min(way.length()) * 0.55;
+        let (from, to) = (swing(c - a), swing(d - b));
+        let steps = (long / 2.0).ceil().clamp(1.0, 400.0) as usize;
+        for step in 1..=steps {
+            let t = step as f32 / steps as f32;
+            line.push(b * (2.0 * t * t * t - 3.0 * t * t + 1.0) + from * (t * t * t - 2.0 * t * t + t)
+                + c * (3.0 * t * t - 2.0 * t * t * t) + to * (t * t * t - t * t));
+        }
+    }
+    Some((line, starts_far, ends_far))
+}
+
+fn road_mesh(points: &[Vec3], width: f32, air: &DexAir, lift: f32, hard: bool, meets: impl Fn(Vec2) -> bool) -> Option<Mesh> {
+    // Across: the worn edge, the edge, the middle, and the same again.
+    const ACROSS: [(f32, f32); 7] = [(-1.10, 0.0), (-0.98, 0.75), (-0.80, 1.4), (0.0, 1.5),
+                                     (0.80, 1.4), (0.98, 0.75), (1.10, 0.0)];
+    let (line, starts_far, ends_far) = road_line(points, width, air.land, air.hills)?;
+    let whole: f32 = line.windows(2).map(|pair| pair[0].distance(pair[1])).sum();
+    // On another road an end is short, and asphalt just breaks off. In the open land a way gets lost.
+    let ragged = |end: Vec2| {
+        if hard || meets(end) { (width * 0.9).clamp(1.0, 6.0).min(whole * 0.3) } else { (width * 2.2).clamp(3.0, 18.0).min(whole * 0.4) }
+    };
+    let (first, last) = (ragged(line[0]), ragged(line[line.len() - 1]));
+    let (mut positions, mut normals, mut uvs, mut loose) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    let (mut colors, mut indices) = (Vec::new(), Vec::new());
+    let mut walked = 0.0;
+    for (number, point) in line.iter().enumerate() {
+        let before = line[number.saturating_sub(1)];
+        let after = line[(number + 1).min(line.len() - 1)];
+        walked += point.distance(before);
+        let way = (after - before).normalize_or(Vec2::X);
+        let side = Vec2::new(-way.y, way.x);
+        let start = if starts_far { 1.0 } else { (walked / first).min(1.0) };
+        let end = if ends_far { 1.0 } else { ((whole - walked) / last).clamp(0.0, 1.0) };
+        let there: f32 = start.min(end);
+        for (across, solid) in ACROSS {
+            let place = *point + side * across * width * 0.5;
+            let height = ground_height(Vec3::new(place.x, 0.0, place.y), air);
+            // On the hills the land has edges between the points of the road.
+            let above = if height > 0.0 { lift + 0.10 } else { lift };
+            positions.push([place.x, height + above, place.y]);
+            normals.push([0.0, 1.0, 0.0]);
+            uvs.push([across * 0.5 + 0.5, walked / width]);
+            colors.push([1.0, 1.0, 1.0, solid * there * (1.0 - 0.45 * across.abs() * (1.0 - there))]);
+            loose.push([1.0 - there, hard as u32 as f32]);
+        }
+        if number > 0 {
+            let row = (number as u32 - 1) * ACROSS.len() as u32;
+            for column in 0..ACROSS.len() as u32 - 1 {
+                let corner = row + column;
+                indices.extend([corner, corner + 1, corner + 7, corner + 1, corner + 8, corner + 7]);
+            }
+        }
+    }
+    Some(mesh_of(positions, normals, uvs, colors, indices).with_inserted_attribute(Mesh::ATTRIBUTE_UV_1, loose))
+}
+
+/// Rain and snow change every ground and road.
+fn wet_ground(
+    air: Res<DexAir>,
+    mut materials: ResMut<Assets<LandMaterial>>,
+    grounds: Query<Ref<MeshMaterial3d<LandMaterial>>>,
+) {
+    // Water shows the sky, and at night there is little to show.
+    let bright = (air.sky.horizon.to_linear().luminance() * 5.0).clamp(0.3, 1.0);
+    for ground in &grounds {
+        if !air.is_changed() && !ground.is_added() {
+            continue;
+        }
+        let Some(old) = materials.get(&ground.0).map(|material| material.extension.values) else { continue; };
+        let weather = Vec4::new(air.wet, air.snow, air.weather.rain.clamp(0.0, 1.0), old.weather.w);
+        if old.weather != weather || old.form.z != bright {
+            if let Some(mut material) = materials.get_mut(&ground.0) {
+                material.extension.values.weather = weather;
+                material.extension.values.form.z = bright;
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_play_area_is_flat_and_the_land_beyond_rises() {
+        for (x, z) in [(0.0, 0.0), (49.9, -49.9), (-50.0, 20.0), (54.0, 0.0)] {
+            assert_eq!(grid_height(x, z, 50.0, 3.0), 0.0);
+        }
+        let highest = (0..40).map(|step| grid_height(150.0, step as f32 * 10.0 - 200.0, 50.0, 3.0))
+            .fold(0.0, f32::max);
+        assert!(highest > 5.0 && highest < 45.0, "{highest}");
+    }
+
+//[plain]
+    #[test]
+    fn a_meadow_is_no_neon_sign() {
+        let of = |kind: &'static str, tone: [f32; 3]| {
+            let ground = DexGroundPicture { name: "", kind, texture: "", tone };
+            Color::srgb_from_array(tone).to_linear().green * calm(Some(&ground))
+        };
+        let meadow = of("grass", [0.733, 0.867, 0.525]);
+        assert!(meadow < 0.36 && meadow > 0.20, "{meadow}");
+        // What was right before stays as it is.
+        for (kind, tone) in [("snow", [0.816, 0.851, 0.855]), ("dirt", [0.525, 0.482, 0.424]), ("desert", [0.722, 0.604, 0.482]),
+                             ("grass", [0.36, 0.48, 0.24])] {
+            assert_eq!(calm(Some(&DexGroundPicture { name: "", kind, texture: "", tone })), 1.0, "{kind}");
+        }
+        assert_eq!(calm(None), 1.0);
+    }
+
+//[end]
+    #[test]
+    fn the_dead_of_one_map_do_not_lie_on_the_next() {
+        let mut world = World::new();
+        world.init_resource::<DexAir>();
+        world.resource_mut::<DexAir>().at_once = false;
+        let body = world.spawn(Fallen::lying()).id();
+        let smoke = world.spawn(ChildOf(body)).id();
+        let alive = world.spawn(Transform::default()).id();
+        arrive(&mut world);
+        assert!(world.get_entity(body).is_err() && world.get_entity(smoke).is_err());
+        assert!(world.get_entity(alive).is_ok() && world.resource::<DexAir>().at_once);
+    }
+
+    #[test]
+    fn whoever_is_behind_the_walls_of_a_room_stands_on_a_floor() {
+        let floors = |add: fn(&mut World)| {
+            let mut app = App::new();
+            app.init_resource::<Assets<Mesh>>().add_systems(Update, floor_outside);
+            let land = app.world_mut().spawn((Room(6.0), MeshMaterial3d::<LandMaterial>(Handle::default()))).id();
+            app.update();                       // the room is there first, and later somebody comes
+            add(app.world_mut());
+            app.update();
+            app.update();
+            app.world().get::<Children>(land).map_or(0, |children| children.len())
+        };
+        fn wall(x: f32) -> impl Bundle {
+            let half = Vec3::new(0.1, 1.5, 4.0);
+            (Mesh3d(Handle::default()), Aabb::from_min_max(-half, half), GlobalTransform::from_xyz(x, 1.5, 0.0), InheritedVisibility::VISIBLE)
+        }
+        assert_eq!(floors(|_| {}), 0, "an empty yard is not laid");
+        if !MODELS.is_empty() {
+            assert_eq!(floors(|world| { world.spawn((DexModelIndex(0), GlobalTransform::from_xyz(30.0, 0.0, 1.0), InheritedVisibility::VISIBLE)); }), 1, "one person in the other hall");
+            assert_eq!(floors(|world| { world.spawn((DexModelIndex(0), GlobalTransform::from_xyz(2.0, 0.0, 1.0), InheritedVisibility::VISIBLE)); }), 0, "one in the room");
+            assert_eq!(floors(|world| { world.spawn((DexModelIndex(0), GlobalTransform::from_xyz(30.0, 0.0, 1.0), InheritedVisibility::HIDDEN)); }), 0, "one that waits unseen");
+        }
+        assert_eq!(floors(|world| { world.spawn(wall(30.0)); }), 1, "a hall of the game's own shapes");
+        assert_eq!(floors(|world| { world.spawn(wall(6.1)); }), 0, "a wall of the game's own around this room");
+        for (low, high) in [(Vec3::new(-6.2, 0.0, -6.2), Vec3::new(-6.0, 3.0, 6.2)), (Vec3::new(20.0, 4.0, 0.0), Vec3::new(21.0, 5.0, 1.0)), (Vec3::splat(-400.0), Vec3::splat(400.0))] {
+            assert!(!needs_floor(6.0, low, high), "a wall of the room, a bird, the sky: {low} {high}");
+        }
+    }
+
+    #[test]
+    fn walls_look_inwards_and_close_at_the_corners() {
+        for rough in [0.0, 0.9] {
+            let mesh = wall_mesh(20.0, rough);
+            let points = mesh.attribute(Mesh::ATTRIBUTE_POSITION).unwrap().as_float3().unwrap();
+            let normals = mesh.attribute(Mesh::ATTRIBUTE_NORMAL).unwrap().as_float3().unwrap();
+            for (point, normal) in points.iter().zip(normals) {
+                let (point, normal) = (Vec3::from(*point), Vec3::from(*normal));
+                assert!(point.with_y(0.0).abs().max_element() > 18.5 && point.y < 9.0, "{point}");
+                assert!(normal.dot(-point.with_y(0.0)) > 0.0 || rough > 0.0, "{point} {normal}");
+            }
+            // The triangles turn the same way as the normals.
+            let Some(Indices::U32(corners)) = mesh.indices() else { panic!() };
+            let at = |corner: usize| Vec3::from(points[corners[corner] as usize]);
+            let face = (at(1) - at(0)).cross(at(2) - at(0));
+            assert!(face.dot(-at(0).with_y(0.0)) > 0.0);
+        }
+        assert_eq!(grid_height(300.0, 20.0, 40.0, FLAT), 0.0);
+        // The floor of a room ends at its walls; what lies outside is laid on its own, and together they are the whole land.
+        let triangles = |mesh: &Mesh| mesh.indices().map_or(0, |all| all.len() / 3);
+        let [floor, outside, all] = [ground_mesh(40.0, FLAT, |inside| inside), ground_mesh(40.0, FLAT, |inside| !inside), ground_mesh(40.0, FLAT, |_| true)];
+        assert_eq!(triangles(&floor), 2 * GROUND_CELLS * GROUND_CELLS);
+        assert_eq!(triangles(&floor) + triangles(&outside), triangles(&all));
+    }
+
+    #[test]
+    fn heights_match_the_mesh() {
+        let (half, hills) = (40.0, 12.0);
+        for x in lines(half).into_iter().step_by(5) {
+            for z in [half + 92.0, half + 26.0, -half - 13.0, 0.0] {
+                assert!((grid_height(x, z, half, hills) - hill(x, z, half, hills)).abs() < 0.02, "{x} {z}");
+            }
+        }
+    }
+
+    #[test]
+    fn worn_earth_lies_flat_around_its_house_and_looks_up() {
+        let mesh = worn_mesh(&Worn { at: Vec2::new(5.0, -3.0), half: Vec2::new(4.0, 2.0), yaw: 0.0, fades: 1.0 });
+        let points = mesh.attribute(Mesh::ATTRIBUTE_POSITION).unwrap().as_float3().unwrap();
+        let far = points.iter().map(|point| (point[0] - 5.0).abs()).fold(0.0, f32::max);
+        assert!((4.9..5.1).contains(&far), "{far}");
+        let Some(Indices::U32(corners)) = mesh.indices() else { panic!() };
+        for three in corners.chunks_exact(3) {
+            let [a, b, c] = [0, 1, 2].map(|corner| Vec3::from(points[three[corner] as usize]));
+            assert!((b - a).cross(c - a).y >= -1e-5, "{a} {b} {c}");
+        }
+    }
+
+//[real]
+    #[test]
+    fn snow_lies_on_a_roof_and_not_on_the_floor_below_it() {
+        assert!(knows_winter(["village-house-red-snow", ""]) && knows_winter(["hut", "Frosted hut"]));
+        assert!(!knows_winter(["house-stepped", "House with a snowman-red door"]));
+        // Four walls with a roof, and a floor inside them.
+        let place = |high: f32| Affine3A::from_translation(Vec3::Y * high);
+        let (roof, floor) = (Mesh::from(Cuboid::new(4.0, 0.2, 6.0)), Mesh::from(Cuboid::new(3.6, 0.1, 5.6)));
+        let cap = cap_mesh(&[(&roof, place(3.0)), (&floor, place(1.5))], 1.0).unwrap();
+        let points = cap.attribute(Mesh::ATTRIBUTE_POSITION).unwrap().as_float3().unwrap();
+        assert!(points.len() == 6 && points.iter().all(|point| (point[1] - 3.13).abs() < 1e-3), "{points:?}");
+        assert!(cap_mesh(&[(&floor, place(0.1))], 1.0).is_none());
+    }
+
+    #[test]
+    fn snow_is_heaped_against_the_walls_and_runs_out() {
+        let mesh = bank_mesh(&Worn { at: Vec2::new(5.0, -3.0), half: Vec2::new(4.0, 2.0), yaw: 0.6, fades: 1.0 });
+        let points = mesh.attribute(Mesh::ATTRIBUTE_POSITION).unwrap().as_float3().unwrap();
+        let highest = points.iter().map(|point| point[1]).fold(0.0, f32::max);
+        assert!((0.2..0.6).contains(&highest), "{highest}");
+        let Some(bevy::mesh::VertexAttributeValues::Float32x4(colors)) = mesh.attribute(Mesh::ATTRIBUTE_COLOR) else { panic!() };
+        // Its outer edge lies flat and is not there any more: no line around the house.
+        let outer = points.len() - 97;
+        assert!(points[outer..].iter().all(|point| point[1] < 0.02) && colors[outer..].iter().all(|color| color[3] == 0.0));
+    }
+
+//[end]
+    #[test]
+    fn a_crypt_is_unlit_and_a_shop_is_not() {
+        assert!(is_unlit("The Crypt", "") && is_unlit("Hall", "Dark, only torches") && is_unlit("Old Mine", "no wind"));
+        assert!(!is_unlit("Corner Cafe", "Warm light from many lamps") && !is_unlit("Bright Cave", "Bright crystals"));
+    }
+
+    #[test]
+    fn trees_make_room_for_roads() {
+        let points = [Vec3::new(-20.0, 0.0, 0.0), Vec3::new(75.0, 0.0, 0.0)];
+        let (line, ..) = road_line(&points, 7.0, 75.0, 0.0).unwrap();
+        assert!(in_the_way(&line, 7.0, Vec3::new(160.0, 6.0, 1.0)));
+        assert!(!in_the_way(&line, 7.0, Vec3::new(160.0, 6.0, 9.0)));
+    }
+
+    #[test]
+    fn a_road_gets_lost_in_the_land_and_ends_short_on_another_road() {
+        let points = [Vec3::new(-30.0, 0.0, 0.0), Vec3::new(30.0, 0.0, 0.0)];
+        let air = DexAir { land: 50.0, ..default() };
+        // Metres from the end at which the middle of the road is whole.
+        let whole_from = |meets: bool| {
+            let mesh = road_mesh(&points, 6.0, &air, 0.02, false, |_| meets).unwrap();
+            let Some(bevy::mesh::VertexAttributeValues::Float32x2(loose)) = mesh.attribute(Mesh::ATTRIBUTE_UV_1) else { panic!() };
+            let Some(bevy::mesh::VertexAttributeValues::Float32x3(places)) = mesh.attribute(Mesh::ATTRIBUTE_POSITION) else { panic!() };
+            places.iter().zip(loose).filter(|(_, loose)| loose[0] <= 0.001).map(|(place, _)| place[0] + 30.0).fold(99.0, f32::min)
+        };
+        assert!(whole_from(true) < 7.5 && whole_from(false) > 11.0, "{} {}", whole_from(true), whole_from(false));
+    }
+
+    #[test]
+    fn roads_leave_the_map_or_end_in_it() {
+        let points = [Vec3::new(-50.0, 0.0, 0.0), Vec3::ZERO, Vec3::new(10.0, 0.0, 20.0)];
+        let (line, starts, ends) = road_line(&points, 6.0, 50.0, 0.0).unwrap();
+        assert!(starts && !ends);
+        assert!(line[0].x < -300.0 && line.last().unwrap().distance(Vec2::new(10.0, 20.0)) < 0.01);
+        assert!(line.windows(2).all(|pair| pair[0].distance(pair[1]) < 4.0));
+        assert!(road_line(&[Vec3::ZERO], 4.0, 50.0, 0.0).is_none());
+        assert!(road_line(&[Vec3::ZERO, Vec3::NAN], 4.0, 50.0, 0.0).is_none());
+    }
+}

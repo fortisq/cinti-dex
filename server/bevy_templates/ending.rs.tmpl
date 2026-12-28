@@ -1,0 +1,320 @@
+//! What a round and a whole game leave behind: the page of a result with the one button that is right, a friendly word for who
+//! has lost, and the ending of the whole game, which comes once by itself and can be seen again from the page of the levels or
+//! the credits. How it looks says hud_ending.rs, where its camera goes moment.rs, and when it is over flow.rs.
+//!
+//! What it says and when it comes stands in places.rs (`ENDING`): with levels when all of them are done, without levels when the
+//! plan has an ending and somebody has won, or when the game says so: `flow.the_end("Spring is here")`.
+
+use bevy::prelude::*;
+use serde_json::{json, Value};
+use std::collections::BTreeMap;
+
+use crate::carry_on::with;
+use crate::flow::{Deed, Ending};
+use crate::hud::Hud;
+use crate::hud_ending::{self, BUTTON};
+use crate::hud_levels::filled;
+use crate::hud_spec::{Entry, Kind, Screen, Spec};
+use crate::places::{DexStep, ENDING, STEPS};
+use crate::words::word;
+
+/// So long may a sentence be that is said to somebody who has just lost.
+const LONGEST: usize = 110;
+const CREDITS: &str = "credits";
+
+/// How far the player is with the whole game.
+#[derive(Default)]
+pub(crate) struct Tale {
+    /// Without a page of its own it can never come.
+    there: bool,
+    /// When it comes, as places.rs has it.
+    pub(crate) comes: &'static str,
+    reached: bool,
+    seen: bool,
+    /// It has just been reached: every way on leads through it.
+    owed: bool,
+    /// What the game itself has said about it.
+    line: String,
+    /// The pages of a result as hud.json has them.
+    plain: BTreeMap<String, Screen>,
+}
+
+/// What a page of a result has to know.
+pub(crate) struct After<'a> {
+    pub ending: Ending,
+    /// The level that comes next; none when nothing does. "" when it has no name.
+    pub next: Option<&'a str>,
+    /// The page of the levels, or "".
+    pub levels: &'a str,
+    pub hint: String,
+}
+
+/// Under this name stands whether it was reached and seen.
+fn kept_as() -> String {
+    let name = crate::remember::THE_END.to_string();
+    // The tests of the host play beside each other in one memory.
+    #[cfg(test)]
+    let name = format!("{name} {:?}", std::thread::current().id());
+    name
+}
+
+impl Tale {
+    pub(crate) fn load(&mut self, there: bool) {
+        let kept = crate::remember::recall(&kept_as()).unwrap_or_default();
+        self.there = there;
+        if self.comes.is_empty() {
+            self.comes = ENDING.comes;
+        }
+        (self.reached, self.seen, self.owed) = (kept["reached"] == true, kept["seen"] == true, false);
+        self.line = kept["line"].as_str().unwrap_or_default().to_string();
+    }
+
+    fn keep(&self) {
+        crate::remember::remember(&kept_as(), json!({ "reached": self.reached, "seen": self.seen, "line": self.line }));
+        crate::remember::write_down();
+    }
+
+    /// Does the whole game end with this round?
+    pub(crate) fn comes_with(&self, ending: Ending, levels: usize, all_done: bool) -> bool {
+        match self.comes {
+            "never" => false,
+            _ if levels > 0 => ending != Ending::Lost && all_done,
+            "won" => ending == Ending::Won,
+            _ => false,
+        }
+    }
+
+    /// The game is through. It comes by itself only the first time.
+    pub(crate) fn reach(&mut self, line: &str) {
+        if !self.there {
+            return;
+        }
+        self.reached = true;
+        self.owed = !self.seen;
+        if !line.is_empty() {
+            self.line = line.to_string();
+        }
+        self.keep();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn forget(&mut self) {
+        crate::remember::forget(&kept_as());
+    }
+
+    pub(crate) fn is_owed(&self) -> bool {
+        self.owed
+    }
+
+    pub(crate) fn next_round(&mut self) {
+        self.owed = false;
+    }
+
+    /// It is shown now.
+    pub(crate) fn begins(&mut self) {
+        (self.owed, self.seen) = (false, true);
+        self.keep();
+    }
+
+    pub(crate) fn lines(&self) -> Vec<String> {
+        let planned = ENDING.lines.iter().map(|line| line.to_string());
+        let mut lines: Vec<String> = Some(self.line.clone()).filter(|line| !line.is_empty()).into_iter().chain(planned).collect();
+        lines.dedup();
+        lines.truncate(3);
+        if lines.is_empty() {
+            lines.push(word("won").to_string());
+        }
+        lines
+    }
+
+    pub(crate) fn tell(&self, hud: Option<&'static str>) -> Value {
+        json!({ "there": self.there, "comes": self.comes, "reached": self.reached, "seen": self.seen, "owed": self.owed, "part": hud })
+    }
+
+    /// The page as hud.json has it, without what the last round has put there.
+    pub(crate) fn undress(&mut self, hud: &mut Hud, page: &str) {
+        let Some(spec) = hud.spec.as_mut() else { return; };
+        let Some(now) = spec.screens.get(page) else { return; };
+        let plain = self.plain.entry(page.to_string()).or_insert_with(|| now.clone()).clone();
+        spec.put_page(page, plain);
+    }
+
+    /// One button is marked: the next level, another try, or the ending of the whole game.
+    pub(crate) fn dress(&self, hud: &mut Hud, page: &str, after: &After, deed: impl Fn(&Spec, &str, &str) -> Option<(Deed, String)>) {
+        let Some(spec) = hud.spec.as_mut() else { return; };
+        let Some(screen) = spec.screens.get(page) else { return; };
+        let does = |item: &Entry| (item.kind == Kind::Button).then(|| deed(spec, page, &item.id)).flatten();
+        let is = |item: &Entry, wanted: Deed| does(item).is_some_and(|(deed, _)| deed == wanted);
+        let mut items = screen.items.clone();
+        let first = |items: &[Entry], wanted: &dyn Fn(&Entry) -> bool| items.iter().find(|item| wanted(item)).map(|item| item.id.clone());
+        let place = items.iter().position(|item| item.kind == Kind::Button).unwrap_or(items.len());
+        if self.owed {
+            items.retain(|item| !is(item, Deed::Next));
+            items.splice(place..place, hud_ending::button(spec, "the_ending", true));
+        }
+        if after.ending == Ending::Lost && !after.hint.is_empty() {
+            items.splice(place..place, Entry::make(&json!({ "id": "result_hint", "type": "text", "text": after.hint, "hint": true })));
+        }
+        let again = |items: &[Entry]| first(items, &|item| is(item, Deed::Again));
+        let marked = if self.owed {
+            Some(BUTTON.to_string())
+        } else if after.ending == Ending::Lost {
+            again(&items)
+        } else if after.next.is_some() {
+            first(&items, &|item| is(item, Deed::Next)).or_else(|| first(&items, &|item| is(item, Deed::PlayOn))).or_else(|| again(&items))
+        } else {
+            first(&items, &|item| does(item).is_some_and(|(deed, page)| deed == Deed::Open && page == after.levels)).or_else(|| again(&items))
+        };
+        if marked.is_none() {
+            return;
+        }
+        for item in &mut items {
+            let mut more: Vec<(&str, Value)> = Vec::new();
+            let is_marked = marked.as_ref() == Some(&item.id);
+            if item.kind == Kind::Button && item.flag("primary") != is_marked {
+                more.push(("primary", is_marked.into()));
+            }
+            // Where it leads.
+            if let Some(name) = after.next.filter(|name| !name.is_empty() && is(item, Deed::Next)) {
+                if item.word("under").is_empty() && !item.word("text").contains(name) {
+                    more.push(("under", name.into()));
+                }
+            }
+            if !more.is_empty() {
+                *item = with(item, &more);
+            }
+        }
+        let made = Screen { items, ..screen.clone() };
+        spec.put_page(page, made);
+    }
+
+    /// On the page of the levels and on that of the credits it can be seen again, but only from the title: nobody loses a round
+    /// for it.
+    pub(crate) fn offer(&self, hud: &mut Hud, page: &str, levels: &str, on_the_title: bool) {
+        if page != CREDITS && (page != levels || levels.is_empty()) {
+            return;
+        }
+        let Some(spec) = hud.spec.as_mut() else { return; };
+        let Some(mut screen) = spec.screens.get(page).cloned() else { return; };
+        let had = screen.items.len();
+        screen.items.retain(|item| item.id != BUTTON);
+        let had = had != screen.items.len();
+        if self.reached && on_the_title {
+            let place = screen.items.iter().position(|item| item.flag("back")).unwrap_or(screen.items.len());
+            let text = if self.seen { "ending_again" } else { "the_ending" };
+            screen.items.splice(place..place, hud_ending::button(spec, text, false));
+        } else if !had {
+            return;
+        }
+        spec.put_page(page, screen);
+    }
+}
+
+/// One friendly sentence for who has lost: what the game says, a thing he has not tried yet, or what this level is about.
+pub(crate) fn hint(own: &str, steps: &Value, goal: &str) -> String {
+    if !own.is_empty() {
+        return own.to_string();
+    }
+    let done: Vec<&str> = steps["done"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+    // Nobody has lost because he did not look around.
+    let helps = |step: &&DexStep| !done.contains(&step.name) && !["move", "look", "zoom"].contains(&step.seen);
+    let untried = STEPS.iter().filter(|_| steps.is_object()).find(helps).map(|step| step.text);
+    let said = |form: &str, text: &str| filled(word(form), &[text.trim().trim_end_matches(['.', '!'])]);
+    let line = match untried {
+        Some(text) => said("hint_step", text),
+        None if !goal.is_empty() => said("hint_goal", goal),
+        None => String::new(),
+    };
+    if line.chars().count() > LONGEST { String::new() } else { line }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const PAGES: &str = r#"{"icons":["play"],"screens":{
+        "victory":{"title":"Won","layout":"result","items":[{"id":"next_map","type":"button","text":"Next map","primary":true},
+            {"id":"play_again","type":"button","text":"Play again"},{"id":"victory_open_levels","type":"button","text":"Levels"},
+            {"id":"victory_to_menu","type":"button","text":"Main menu"}]},
+        "defeat":{"title":"Lost","layout":"result","items":[{"id":"defeat_to_menu","type":"button","text":"Main menu","primary":true},
+            {"id":"try_again","type":"button","text":"Try again"}]},
+        "levels":{"title":"Levels","items":[{"id":"play_level","type":"button","text":"Play"},{"id":"levels_back","type":"button","text":"Back","back":true}]},
+        "credits":{"title":"Credits","layout":"roll","items":[{"id":"credits_back","type":"button","text":"Back","back":true}]}}}"#;
+
+    fn hud() -> Hud {
+        let mut hud = Hud::default();
+        hud.begin(Spec::parse(PAGES).unwrap());
+        hud
+    }
+
+    fn deed(_: &Spec, _: &str, id: &str) -> Option<(Deed, String)> {
+        Some((match id {
+            "next_map" => Deed::Next,
+            "play_again" | "try_again" => Deed::Again,
+            "victory_open_levels" => return Some((Deed::Open, "levels".into())),
+            BUTTON => Deed::Ending,
+            _ => Deed::Menu,
+        }, String::new()))
+    }
+
+    /// The buttons of a page, the marked one with a star.
+    fn page(hud: &Hud, name: &str) -> String {
+        hud.spec.as_ref().unwrap().screens[name].items.iter().map(|item| if item.flag("primary") { format!("*{} ", item.id) } else { format!("{} ", item.id) }).collect()
+    }
+
+    fn dressed(tale: &mut Tale, hud: &mut Hud, name: &str, ending: Ending, next: Option<&str>) -> String {
+        tale.undress(hud, name);
+        tale.dress(hud, name, &After { ending, next, levels: "levels", hint: "What counts: the gate".into() }, deed);
+        page(hud, name)
+    }
+
+    #[test]
+    fn exactly_one_button_is_marked_and_it_is_the_right_one() {
+        let (mut tale, mut hud) = (Tale { there: true, ..default() }, hud());
+        assert_eq!(dressed(&mut tale, &mut hud, "victory", Ending::Won, Some("Frozen River")), "*next_map play_again victory_open_levels victory_to_menu ");
+        let next = hud.spec.as_ref().unwrap().find("next_map").unwrap().word("under");
+        assert_eq!(next, "Frozen River");
+        // Nothing comes next: one chooses.
+        assert_eq!(dressed(&mut tale, &mut hud, "victory", Ending::Won, None), "next_map play_again *victory_open_levels victory_to_menu ");
+        assert_eq!(hud.spec.as_ref().unwrap().find("next_map").unwrap().word("under"), "", "nothing is left of the round before");
+        assert_eq!(dressed(&mut tale, &mut hud, "defeat", Ending::Lost, None), "result_hint defeat_to_menu *try_again ");
+        crate::remember::forget(&kept_as());
+    }
+
+    #[test]
+    fn the_ending_comes_once_by_itself_and_again_when_somebody_wants_it() {
+        let (mut tale, mut hud) = (Tale { there: true, ..default() }, hud());
+        tale.offer(&mut hud, "credits", "levels", true);
+        assert_eq!(page(&hud, "credits"), "credits_back ", "nobody hears of it before");
+        tale.reach("The tower stands.");
+        assert!(tale.is_owed());
+        assert_eq!(dressed(&mut tale, &mut hud, "victory", Ending::Won, None), "*the_ending play_again victory_open_levels victory_to_menu ");
+        assert_eq!(tale.lines()[0], "The tower stands.");
+        tale.begins();
+        let mut tale = Tale::default();
+        tale.load(true);
+        assert!(tale.reached && tale.seen && !tale.is_owed());
+        tale.reach("");
+        assert!(!tale.is_owed(), "the second time one is asked");
+        for name in ["credits", "levels"] {
+            tale.offer(&mut hud, name, "levels", true);
+            tale.offer(&mut hud, name, "levels", true);
+            assert!(page(&hud, name).ends_with(&format!("the_ending {name}_back ")), "{}", page(&hud, name));
+            tale.offer(&mut hud, name, "levels", false);
+            assert!(!page(&hud, name).contains(BUTTON), "nobody loses a round for it");
+        }
+        crate::remember::forget(&kept_as());
+        tale.load(false);
+        tale.reach("");
+        assert!(!tale.is_owed(), "a game without pages has none");
+        crate::remember::forget(&kept_as());
+    }
+
+    #[test]
+    fn who_has_lost_hears_one_friendly_sentence() {
+        assert_eq!(hint("Smoke hides your men", &Value::Null, "Hold the bridge."), "Smoke hides your men");
+        assert_eq!(hint("", &Value::Null, "Hold the bridge."), filled(word("hint_goal"), &["Hold the bridge"]));
+        assert_eq!(hint("", &Value::Null, ""), "");
+        assert_eq!(hint("", &Value::Null, &"word ".repeat(40)), "");
+    }
+}

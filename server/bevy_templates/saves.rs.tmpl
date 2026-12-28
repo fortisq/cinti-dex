@@ -1,0 +1,518 @@
+//! Where the saved states of a long game lie: a few files beside `remembered.json`, each with one short line about itself and
+//! then the whole state. A state is written into a new file, laid down on the disk for good, and only then gets its name, so
+//! a power cut in the middle never costs the one before. Three of the game that is played are kept, the newest and two from a
+//! while before, and beside them the last one of each of the games the player had before he began anew. What is broken or too
+//! old is put aside under another name.
+//!
+//! While nobody plays, in a test, a film or a photo, all of it stays in memory (remember.rs).
+
+use serde_json::{json, Value};
+use std::collections::BTreeMap;
+use std::fs;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::path::{Path, PathBuf};
+
+/// So many are kept of the game that is played, and so many other games beside it with their last one.
+const MOST: usize = 3;
+pub(crate) const OTHERS: usize = 3;
+/// Two of one game that lie closer together than so many seconds of play are as good as one.
+const APART: f64 = 60.0;
+/// A virus scanner or a backup holds a file only for a moment: so often it is tried again, with so many milliseconds between.
+const TRIES: usize = 8;
+const APART_MS: u64 = 40;
+/// More than this is no state but a mistake.
+const MOST_BYTES: usize = 256 * 1024 * 1024;
+
+/// What a file says about itself in its first line.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct Head {
+    /// The game, whatever it is called today, and which of its versions wrote this.
+    pub game: String,
+    pub version: String,
+    /// The form of the state, which the game counts itself: `.saves(2)`.
+    pub form: u32,
+    /// What stands under "Continue", and whether the game has said it. The host's own words are found anew each time.
+    pub line: String,
+    pub said: bool,
+    /// The level, day or map, and what it was called.
+    pub number: usize,
+    pub level: String,
+    /// The game was won already, and the player plays on.
+    pub goes_on: bool,
+    /// Which new game this belongs to, how many seconds it was played, and when it was saved.
+    pub run: u64,
+    pub played: f64,
+    pub saved: u64,
+}
+
+impl Head {
+    fn write(&self, body: &str) -> Value {
+        json!({ "saved_game": 1, "game": self.game, "version": self.version, "form": self.form, "line": self.line, "said": self.said, "number": self.number,
+                "level": self.level, "goes_on": self.goes_on, "run": self.run, "played": (self.played * 10.0).round() / 10.0,
+                "saved": self.saved, "bytes": body.len(), "sum": sum(body.as_bytes()) })
+    }
+
+    fn read(line: &str) -> Option<(Head, u64, u64)> {
+        let all: Value = serde_json::from_str(line).ok()?;
+        let word = |name: &str| all[name].as_str().unwrap_or("").to_string();
+        all["saved_game"].as_u64()?;
+        Some((Head {
+            game: word("game"), version: word("version"), form: all["form"].as_u64()? as u32, line: word("line"), said: all["said"] == true,
+            number: all["number"].as_u64()? as usize, level: word("level"), goes_on: all["goes_on"] == true,
+            run: all["run"].as_u64()?, played: all["played"].as_f64()?, saved: all["saved"].as_u64()?,
+        }, all["bytes"].as_u64()?, all["sum"].as_u64()?))
+    }
+}
+
+/// A number that is another one as soon as one letter is.
+fn sum(bytes: &[u8]) -> u64 {
+    let mut sum = 0xcbf2_9ce4_8422_2325u64;
+    for part in bytes.chunks(8) {
+        let mut eight = [0u8; 8];
+        eight[..part.len()].copy_from_slice(part);
+        sum = (sum ^ u64::from_le_bytes(eight)).wrapping_mul(0x0100_0000_01b3).rotate_left(23);
+    }
+    // Every reader of JSON knows a number of this size exactly.
+    sum >> 11
+}
+
+/// All states there are, the newest first.
+#[derive(Default)]
+pub(crate) struct Shelf {
+    /// `None` = in memory only.
+    folder: Option<PathBuf>,
+    memory: BTreeMap<u64, String>,
+    pub known: Vec<(u64, Head)>,
+    /// The newest one could not be read when the shelf was opened.
+    pub broken: bool,
+    /// Those another program holds, when nothing newer is there to go on with.
+    pub held: Vec<u64>,
+    next: u64,
+}
+
+/// Why a state cannot be used.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum Trouble {
+    /// The file is not what was written.
+    Broken,
+    /// Another program holds it.
+    Closed,
+    /// It is not there: another window of the game has let go of it.
+    Gone,
+}
+
+fn trouble(error: std::io::Error) -> Trouble {
+    if error.kind() == std::io::ErrorKind::NotFound { Trouble::Gone } else { Trouble::Closed }
+}
+
+/// Opens it, and waits a moment when somebody else has it.
+fn patiently<T>(open: impl Fn() -> std::io::Result<T>) -> Result<T, Trouble> {
+    let mut tries = 1;
+    loop {
+        match open().map_err(trouble) {
+            Err(Trouble::Closed) if tries < TRIES => std::thread::sleep(std::time::Duration::from_millis(APART_MS)),
+            done => return done,
+        }
+        tries += 1;
+    }
+}
+
+fn name_of(number: u64) -> String {
+    format!("{number:06}.json")
+}
+
+fn number_of(name: &str) -> Option<u64> {
+    name.strip_suffix(".json").filter(|start| start.len() >= 6)?.parse().ok()
+}
+
+impl Shelf {
+    /// Looks at the first line of every state. What says nothing about itself is put aside at once.
+    pub fn open(folder: Option<PathBuf>) -> Shelf {
+        let folder = folder.map(|folder| folder.join("saved"));
+        let mut shelf = Shelf { folder, next: 1, ..Shelf::default() };
+        let Some(folder) = shelf.folder.clone() else { return shelf; };
+        let mut broken = Vec::new();
+        for one in fs::read_dir(&folder).into_iter().flatten().flatten() {
+            let name = one.file_name().to_string_lossy().to_string();
+            if name.ends_with(".new") {
+                let _ = fs::remove_file(one.path()); // the power went while it was being written
+            }
+            // The number of one that was put aside is never given again.
+            let number = number_of(name.rsplit('-').next().unwrap_or(""));
+            shelf.next = shelf.next.max(number.map_or(0, |number| number + 1));
+            let Some(number) = number_of(&name) else { continue; };
+            match first_line(&one.path()) {
+                Ok(head) => shelf.known.push((number, head)),
+                Err(Trouble::Broken) => broken.push(number),
+                Err(Trouble::Closed) => shelf.held.push(number),
+                Err(Trouble::Gone) => {}
+            }
+        }
+        shelf.known.sort_by_key(|(number, _)| std::cmp::Reverse(*number));
+        let newest = shelf.known.first().map_or(0, |(number, _)| *number);
+        shelf.broken = broken.iter().any(|number| *number > newest);
+        shelf.held.retain(|number| *number > newest);
+        broken.into_iter().for_each(|number| shelf.put_aside(number, "damaged"));
+        shelf
+    }
+
+    pub fn folder(&self) -> Option<PathBuf> {
+        self.folder.clone()
+    }
+
+    pub fn newest(&self) -> Option<&(u64, Head)> {
+        self.known.first()
+    }
+
+    /// The other games that lie beside this one, each with its last state, the one that was played last first.
+    pub fn others(&self, run: u64) -> Vec<&(u64, Head)> {
+        let mut seen = vec![run];
+        self.known.iter().filter(|(_, head)| {
+            let is_new = !seen.contains(&head.run);
+            seen.push(head.run);
+            is_new
+        }).collect()
+    }
+
+    /// A number nobody has used. The game may run in a second window, and that one saves too.
+    pub fn next_number(&mut self) -> u64 {
+        for one in self.folder.iter().flat_map(|folder| fs::read_dir(folder).into_iter().flatten().flatten()) {
+            let name = one.file_name().to_string_lossy().replace(".new", ".json");
+            self.next = self.next.max(number_of(name.rsplit('-').next().unwrap_or("")).map_or(0, |number| number + 1));
+        }
+        self.next += 1;
+        self.next - 1
+    }
+
+    /// Which ones go when this one is there.
+    pub fn leaving(&self, new: &Head) -> Vec<u64> {
+        let mut others = self.others(new.run);
+        // Whoever begins anew was told that his game is kept, so the one he had last stays, and of the rest those he has played long.
+        while others.len() > OTHERS {
+            let least = (1..others.len()).min_by(|a, b| others[*a].1.played.total_cmp(&others[*b].1.played)).unwrap_or(1);
+            others.remove(least);
+        }
+        let mut goes: Vec<u64> = self.known.iter().filter(|(number, head)| head.run != new.run && !others.iter().any(|one| one.0 == *number))
+            .map(|(number, _)| *number).collect();
+        let mut own: Vec<_> = self.known.iter().filter(|(_, head)| head.run == new.run).collect();
+        while own.len() > MOST - 1 {
+            // Who loses goes on from one that is a while older, so the younger one of two close ones goes.
+            let close = own.len() > 1 && own[0].1.played - own[1].1.played < APART;
+            goes.push(own.remove(if close { 0 } else { own.len() - 1 }).0);
+        }
+        goes
+    }
+
+    /// Who has lost goes on from a state that was saved at the latest after so many seconds of play, or from the first there is. The
+    /// younger ones go at once: the next start leads there too, and nothing of a life that is over ever comes back.
+    pub fn back_to(&mut self, run: u64, played: f64) {
+        let own: Vec<(u64, f64)> = self.known.iter().filter(|(_, head)| head.run == run).map(|(number, head)| (*number, head.played)).collect();
+        let Some(at) = own.iter().position(|(_, then)| *then <= played).or(own.len().checked_sub(1)) else { return; };
+        // Nothing goes for one that cannot be read.
+        if let Some(at) = (at..own.len()).find(|at| self.read(own[*at].0).is_ok()) {
+            own[..at].iter().for_each(|(number, _)| self.delete(*number));
+        }
+    }
+
+    /// The same folder, looked at anew.
+    pub fn open_again(&self) -> Shelf {
+        Shelf::open(self.folder.as_ref().and_then(|folder| folder.parent()).map(Path::to_path_buf))
+    }
+
+    /// This one stays as it is under another name, whatever becomes of the game that goes on from it.
+    pub fn keep_a_copy(&self, number: u64, why: &str) {
+        let Some(folder) = &self.folder else { return; };
+        let mut there = self.named(&format!("{why}-"));
+        there.sort();
+        let new = folder.join(format!("{why}-{}", name_of(number)));
+        for old in there.iter().filter(|one| **one != new).rev().skip(MOST - 1) {
+            let _ = fs::remove_file(old);
+        }
+        let _ = fs::copy(folder.join(name_of(number)), new);
+    }
+
+    /// Another program held the newest one: has it let go?
+    pub fn is_free_again(&self) -> bool {
+        let Some(folder) = &self.folder else { return false; };
+        self.held.iter().any(|number| fs::File::open(folder.join(name_of(*number))).is_ok())
+    }
+
+    /// It lies there now, and the others are gone.
+    pub fn is_there(&mut self, number: u64, head: Head, gone: &[u64]) {
+        self.known.retain(|(number, _)| !gone.contains(number));
+        self.known.insert(0, (number, head));
+    }
+
+    /// Without a disk.
+    pub fn keep_in_memory(&mut self, number: u64, body: String, gone: &[u64]) {
+        self.memory.retain(|number, _| !gone.contains(number));
+        self.memory.insert(number, body);
+    }
+
+    pub fn read(&self, number: u64) -> Result<Value, Trouble> {
+        let Some(folder) = &self.folder else {
+            return self.memory.get(&number).and_then(|body| serde_json::from_str(body).ok()).ok_or(Trouble::Broken);
+        };
+        let whole = patiently(|| fs::read(folder.join(name_of(number))))?;
+        let whole = String::from_utf8(whole).map_err(|_| Trouble::Broken)?;
+        let (line, body) = whole.split_once('\n').ok_or(Trouble::Broken)?;
+        let (_, bytes, right) = Head::read(line).ok_or(Trouble::Broken)?;
+        if bytes != body.len() as u64 || right != sum(body.as_bytes()) {
+            return Err(Trouble::Broken);
+        }
+        serde_json::from_str(body).map_err(|_| Trouble::Broken)
+    }
+
+    /// Nobody goes on with it, but it is not deleted: `why` stands before its name.
+    pub fn put_aside(&mut self, number: u64, why: &str) {
+        self.known.retain(|(known, _)| *known != number);
+        self.memory.remove(&number);
+        if let Some(folder) = &self.folder {
+            let _ = fs::rename(folder.join(name_of(number)), folder.join(format!("{why}-{}", name_of(number))));
+        }
+    }
+
+    fn delete(&mut self, number: u64) {
+        self.known.retain(|(known, _)| *known != number);
+        self.memory.remove(&number);
+        if let Some(folder) = &self.folder {
+            let _ = fs::remove_file(folder.join(name_of(number)));
+        }
+    }
+
+    /// This game is over. With `gone` nothing is left of it, otherwise its last state is put aside, and the one of the game that
+    /// was over before it goes.
+    pub fn end(&mut self, run: u64, gone: bool) {
+        let mut own: Vec<u64> = self.known.iter().filter(|(_, head)| head.run == run).map(|(number, _)| *number).collect();
+        if !gone && !own.is_empty() {
+            for old in self.named("finished-") {
+                let _ = fs::remove_file(old);
+            }
+            self.put_aside(own.remove(0), "finished");
+        }
+        own.into_iter().for_each(|number| self.delete(number));
+    }
+
+    /// "Erase my progress": nothing of it stays, not even what was put aside.
+    pub fn erase(&mut self) {
+        (self.known, self.memory) = (Vec::new(), BTreeMap::new());
+        for one in self.named("") {
+            let _ = fs::remove_file(one);
+        }
+    }
+
+    /// The files of this folder that are ours and begin so.
+    fn named(&self, start: &str) -> Vec<PathBuf> {
+        let ours = |name: &str| name.starts_with(start) && number_of(name.rsplit('-').next().unwrap_or("")).is_some();
+        self.folder.iter().flat_map(|folder| fs::read_dir(folder).into_iter().flatten().flatten())
+            .filter(|one| ours(&one.file_name().to_string_lossy())).map(|one| one.path()).collect()
+    }
+}
+
+/// What the file says about itself, if it is as long as it says.
+fn first_line(file: &Path) -> Result<Head, Trouble> {
+    let opened = patiently(|| fs::File::open(file))?;
+    let long = opened.metadata().map_err(trouble)?.len();
+    let mut line = String::new();
+    // A file the power cut left full of zeros has no end of its first line.
+    BufReader::new(opened).take(16 * 1024).read_line(&mut line).map_err(|_| Trouble::Broken)?;
+    let (head, bytes, _) = Head::read(&line).ok_or(Trouble::Broken)?;
+    if long == line.len() as u64 + bytes { Ok(head) } else { Err(Trouble::Broken) }
+}
+
+/// Writes one state beside the others and lets go of those that leave for it. Runs on a thread of its own.
+pub(crate) fn write(folder: &Path, number: u64, head: &Head, body: &str, gone: &[u64]) -> std::io::Result<()> {
+    if body.len() > MOST_BYTES {
+        return Err(std::io::Error::other("too much to save"));
+    }
+    fs::create_dir_all(folder)?;
+    let (there, fresh) = (folder.join(name_of(number)), folder.join(format!("{number:06}.new")));
+    let written = fs::File::create(&fresh).and_then(|mut file| {
+        file.write_all(format!("{}\n", head.write(body)).as_bytes())?;
+        file.write_all(body.as_bytes())?;
+        file.sync_all()
+    }).and_then(|()| fs::rename(&fresh, &there));
+    if written.is_err() {
+        let _ = fs::remove_file(&fresh);
+        return written;
+    }
+    for old in gone {
+        let _ = fs::remove_file(folder.join(name_of(*old)));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn folder(name: &str) -> PathBuf {
+        let folder = std::env::temp_dir().join(format!("dex-saves-{}-{name}", std::process::id()));
+        let _ = fs::remove_dir_all(&folder);
+        folder
+    }
+
+    fn head(run: u64, played: f64) -> Head {
+        Head { game: "farm".into(), version: "3".into(), form: 1, line: format!("Day {played}"), run, played, saved: 5, ..Head::default() }
+    }
+
+    /// Saves as long.rs does, only without a thread.
+    fn save(shelf: &mut Shelf, run: u64, played: f64) -> u64 {
+        let (new, number) = (head(run, played), shelf.next_number());
+        let (gone, body) = (shelf.leaving(&new), json!({ "played": played }).to_string());
+        match shelf.folder() {
+            Some(folder) => write(&folder, number, &new, &body, &gone).unwrap(),
+            None => shelf.keep_in_memory(number, body, &gone),
+        }
+        shelf.is_there(number, new, &gone);
+        number
+    }
+
+    fn played(shelf: &Shelf) -> Vec<f64> {
+        shelf.known.iter().map(|(_, head)| head.played).collect()
+    }
+
+    #[test]
+    fn three_are_kept_and_one_of_them_from_a_while_before() {
+        for place in [None, Some(folder("three"))] {
+            let mut shelf = Shelf::open(place.clone());
+            for seconds in [10.0, 100.0, 110.0, 120.0, 300.0] {
+                save(&mut shelf, 1, seconds);
+            }
+            assert_eq!(played(&shelf), [300.0, 100.0, 10.0], "twenty seconds are no difference");
+            // A new game: the last state of the old one stays among them, however often is saved now.
+            for seconds in [5.0, 90.0, 95.0] {
+                save(&mut shelf, 2, seconds);
+            }
+            assert_eq!(played(&shelf), [95.0, 90.0, 5.0, 300.0]);
+            assert_eq!(shelf.others(2).iter().map(|(_, head)| head.played).collect::<Vec<_>>(), [300.0]);
+            let number = shelf.known[2].0;
+            assert_eq!(shelf.read(number).unwrap()["played"], 5.0);
+            if let Some(place) = place {
+                let mut again = Shelf::open(Some(place.clone()));
+                assert_eq!((again.known.clone(), again.broken, again.next), (shelf.known.clone(), false, shelf.next));
+                // It is over: its last state is put aside, and later the next one takes that place.
+                again.end(2, false);
+                assert_eq!((played(&again), again.named("finished-").len()), (vec![300.0], 1));
+                again.end(1, false);
+                assert_eq!((played(&again).len(), again.named("finished-").len(), again.named("").len()), (0, 1, 1));
+                save(&mut again, 3, 1.0);
+                again.end(3, true);
+                again.erase();
+                assert_eq!(fs::read_dir(place.join("saved")).unwrap().count(), 0);
+                let _ = fs::remove_dir_all(place);
+            }
+        }
+    }
+
+    /// Twenty hours of a farm, and then somebody presses "New game" again and again.
+    #[test]
+    fn a_long_game_outlives_every_new_one() {
+        let place = folder("others");
+        let mut shelf = Shelf::open(Some(place.clone()));
+        save(&mut shelf, 1, 72_000.0);
+        for run in 2..12 {
+            save(&mut shelf, run, 5.0);
+            save(&mut shelf, run, 5.0 + run as f64);
+            let others = shelf.others(run);
+            assert!(others.iter().any(|(_, head)| head.run == 1), "new game number {run}: the long one is gone");
+            assert_eq!(others[0].1.run, run - 1, "the one just left was promised to be kept");
+            assert!(others.len() <= OTHERS && shelf.known.len() <= OTHERS + 2);
+        }
+        let again = Shelf::open(Some(place.clone()));
+        assert_eq!(again.known, shelf.known);
+        let _ = fs::remove_dir_all(place);
+    }
+
+    #[test]
+    fn a_life_that_is_over_never_comes_back() {
+        let mut shelf = Shelf::open(None);
+        for seconds in [100.0, 200.0, 290.0] {
+            save(&mut shelf, 1, seconds);
+        }
+        shelf.back_to(1, 270.0); // lost at 300
+        assert_eq!(played(&shelf), [200.0, 100.0]);
+        // The next life is shorter than the first one was, and what is found is its own.
+        save(&mut shelf, 1, 230.0);
+        shelf.back_to(1, 235.0);
+        assert_eq!(played(&shelf), [230.0, 200.0, 100.0]);
+        shelf.back_to(1, 1.0);
+        assert_eq!(played(&shelf), [100.0], "with nothing older the first one there is");
+        shelf.back_to(7, 1.0);
+        assert_eq!(played(&shelf), [100.0]);
+    }
+
+    #[test]
+    fn two_windows_never_use_the_same_number() {
+        let place = folder("windows");
+        let (mut one, mut two) = (Shelf::open(Some(place.clone())), Shelf::open(Some(place.clone())));
+        for seconds in [10.0, 100.0] {
+            save(&mut one, 1, seconds);
+            save(&mut two, 2, seconds);
+        }
+        let again = Shelf::open(Some(place.clone()));
+        assert_eq!(again.known.iter().map(|(_, head)| (head.run, head.played)).collect::<Vec<_>>(), [(2, 100.0), (1, 100.0), (2, 10.0), (1, 10.0)]);
+        let _ = fs::remove_dir_all(place);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_state_another_program_holds_is_waited_for() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let place = folder("held");
+        let mut shelf = Shelf::open(Some(place.clone()));
+        let old = save(&mut shelf, 1, 10.0);
+        let new = save(&mut shelf, 1, 200.0);
+        let file = place.join("saved").join(name_of(new));
+        let hold = || fs::OpenOptions::new().read(true).share_mode(0).open(&file).unwrap();
+        // For a moment, as a virus scanner does: nobody notices.
+        let held = hold();
+        let lets_go = std::thread::spawn(move || { std::thread::sleep(std::time::Duration::from_millis(100)); drop(held); });
+        assert_eq!(Shelf::open(Some(place.clone())).newest().unwrap().0, new);
+        lets_go.join().unwrap();
+        // For longer: the one before it is there, and nothing is put aside.
+        let held = hold();
+        let mut again = Shelf::open(Some(place.clone()));
+        assert_eq!((again.newest().unwrap().0, again.held.clone(), again.broken, again.is_free_again()), (old, vec![new], false, false));
+        assert_eq!(shelf.read(new), Err(Trouble::Closed));
+        assert!(again.next_number() > new);
+        drop(held);
+        assert!(again.is_free_again() && shelf.read(new).is_ok());
+        let _ = fs::remove_dir_all(place);
+    }
+
+    #[test]
+    fn whatever_happens_to_the_newest_the_one_before_is_there() {
+        let place = folder("broken");
+        let mut shelf = Shelf::open(Some(place.clone()));
+        let old = save(&mut shelf, 1, 10.0);
+        let new = save(&mut shelf, 1, 200.0);
+        let file = place.join("saved").join(name_of(new));
+        let whole = fs::read(&file).unwrap();
+        // One letter is another one: only reading it all shows that.
+        let mut other = whole.clone();
+        *other.last_mut().unwrap() = b' ';
+        fs::write(&file, &other).unwrap();
+        let mut again = Shelf::open(Some(place.clone()));
+        assert_eq!((again.newest().unwrap().0, again.read(new), again.broken), (new, Err(Trouble::Broken), false));
+        again.put_aside(new, "damaged");
+        assert_eq!((again.newest().unwrap().0, again.read(old).unwrap()["played"].as_f64()), (old, Some(10.0)));
+        // Half of it, zeros, nothing at all: the first line or the length shows it.
+        for damage in [whole[..whole.len() - 3].to_vec(), vec![0; whole.len()], Vec::new()] {
+            fs::write(&file, damage).unwrap();
+            let again = Shelf::open(Some(place.clone()));
+            assert_eq!((again.newest().unwrap().0, again.broken), (old, true));
+            assert!(!file.exists() && place.join("saved").join(format!("damaged-{}", name_of(new))).exists());
+        }
+        // The power went while a new one was being written.
+        fs::write(place.join("saved").join("000009.new"), &whole[..20]).unwrap();
+        let mut again = Shelf::open(Some(place.clone()));
+        assert_eq!((again.newest().unwrap().0, again.broken, place.join("saved/000009.new").exists()), (old, false, false));
+        assert!(again.next_number() > new, "a number is never given twice");
+        // Nobody can write: the ones that are there stay.
+        fs::create_dir_all(place.join("saved").join(name_of(50)).join("full")).unwrap();
+        assert!(write(&place.join("saved"), 50, &head(1, 9.0), "{}", &[old]).is_err());
+        assert!(shelf.read(old).is_ok() && !place.join("saved/000050.new").exists());
+        let _ = fs::remove_dir_all(place);
+    }
+}

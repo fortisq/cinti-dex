@@ -1,0 +1,1362 @@
+//! What stands in a round, written down and put back. The game says nothing about it: what flow.rs would clear away before a
+//! new round is what a state holds, and with it every resource of the game. pack.rs turns the values into text.
+//!
+//! To go on, the round is built as always, by the `new_round` of the game, with the same dice. Whatever it built then and is
+//! still there finds itself again by its place at the beginning, its `Born`, and gets its state; so its shape, its children
+//! and whoever listens to it are there without a word. What the player has made since is made again, what he has cut down
+//! goes, and what a newer version of the game has more of stays.
+//!
+//! For the game everybody is new then. A system that gives a hat to every new guest gives one to those too who have theirs
+//! already, and one that fills the tank of every new car fills it again. So a few pictures later everything is laid back once
+//! more as it was left, and whoever came twice is there once (`come_to_rest`).
+
+use bevy::asset::{AssetEvent, AssetId, AssetServer};
+use bevy::audio::AudioPlayer;
+use bevy::ecs::archetype::ArchetypeId;
+use bevy::ecs::change_detection::Tick;
+use bevy::ecs::component::ComponentId;
+use bevy::ecs::entity::{EntityHashMap, EntityHashSet};
+use bevy::ecs::message::MessageCursor;
+use bevy::ecs::ptr::OwningPtr;
+use bevy::ecs::world::EntityWorldMut;
+use bevy::mesh::{Indices, PrimitiveTopology, VertexAttributeValues};
+use bevy::prelude::*;
+use bevy::reflect::{PartialReflect, Reflect, ReflectCloneError, ReflectFromPtr, TypeRegistry};
+use serde_json::{json, Map, Value};
+use std::any::TypeId;
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::ptr::NonNull;
+use std::sync::Arc;
+use std::time::Duration;
+
+use crate::actors::{place_model, DexAim, DexModelIndex, DexTint};
+use crate::census::DexGoal;
+use crate::dice::DexDice;
+use crate::flow::{owner_of, pieces_of_models, program, whose, Owner};
+use crate::fx::DexEmitter;
+use crate::land::Road;
+use crate::life::DexLife;
+use crate::look::{DexCamera, DexSky};
+use crate::moves::{DexAct, DexFall, Fallen};
+use crate::pack::{for_ever, quote, Reader, Writer};
+use crate::scene::{DexActor, DexGround, MODELS};
+use crate::sound::{DexLoop, DexQuiet};
+use crate::weather::DexWeather;
+
+/// A shape with more corners than this is not written down.
+const MOST_CORNERS: usize = 20_000;
+
+/// How something was when `new_round` had made it.
+#[derive(Component, Clone)]
+pub(crate) struct Born {
+    /// "house-2@-1200,0,350": what it is and where it stood, in centimetres.
+    key: Arc<str>,
+    at: Transform,
+    mesh: Option<AssetId<Mesh>>,
+    paint: Option<AssetId<StandardMaterial>>,
+    lights: Vec<ComponentId>,
+    /// When that was, as the engine counts.
+    since: Tick,
+}
+
+/// One type of the game's own.
+#[derive(Clone)]
+struct Own {
+    id: ComponentId,
+    kind: TypeId,
+    name: Arc<str>,
+    /// None: it does not say `Reflect`, so nobody can look into it.
+    reach: Option<ReflectFromPtr>,
+}
+
+/// What things of one kind consist of; it never changes, so it is found out once.
+#[derive(Clone, Default)]
+struct Sort {
+    taken: bool,
+    child: bool,
+    marks: bool,
+    own: Vec<Own>,
+    /// What a thing has that the player made and no `new_round` knows: a lamp shines.
+    lights: Vec<Own>,
+    /// A material of the game's own.
+    strange_look: bool,
+    /// Whatever else is on it, from the engine or a package: nobody writes it down, but a tester looks whether it is there again.
+    others: Vec<Arc<str>>,
+}
+
+/// Parts of the engine that say how one thing looks. The others come by themselves with these or belong to the host.
+fn lights() -> [TypeId; 5] {
+    [TypeId::of::<PointLight>(), TypeId::of::<SpotLight>(), TypeId::of::<DirectionalLight>(), TypeId::of::<Text2d>(), TypeId::of::<TextColor>()]
+}
+
+#[derive(Resource, Default)]
+pub(crate) struct Things {
+    /// `.forgets::<T>()`: the game says that this need not be kept.
+    pub forgets: HashSet<TypeId>,
+    /// Everything `new_round` has made, dead or alive.
+    births: Vec<(Entity, Arc<str>)>,
+    names: HashMap<TypeId, Arc<str>>,
+    types: HashMap<Arc<str>, TypeId>,
+    sorts: HashMap<ArchetypeId, Arc<Sort>>,
+    /// Shapes and paints somebody has changed where they lie, so that whoever has them looks different now.
+    reshaped: Touched<Mesh>,
+    repainted: Touched<StandardMaterial>,
+}
+
+struct Touched<A: Asset> {
+    all: HashSet<AssetId<A>>,
+    seen: MessageCursor<AssetEvent<A>>,
+}
+
+impl<A: Asset> Default for Touched<A> {
+    fn default() -> Self {
+        Touched { all: HashSet::new(), seen: MessageCursor::default() }
+    }
+}
+
+impl<A: Asset> Touched<A> {
+    fn look(&mut self, world: &World) {
+        let Some(events) = world.get_resource::<Messages<AssetEvent<A>>>() else { return; };
+        // What is changed in the same picture it was made in belongs to its making.
+        let (mut new, mut changed) = (HashSet::new(), Vec::new());
+        for event in self.seen.read(events) {
+            match event {
+                AssetEvent::Added { id } => { new.insert(*id); }
+                AssetEvent::Modified { id } => changed.push(*id),
+                AssetEvent::Removed { id } => { self.all.remove(id); }
+                _ => {}
+            }
+        }
+        self.all.extend(changed.into_iter().filter(|id| !new.contains(id)));
+    }
+}
+
+/// Every picture: whose shape or paint was changed where it lies?
+pub(crate) fn look(world: &mut World) {
+    world.resource_scope(|world, mut things: Mut<Things>| {
+        things.reshaped.look(world);
+        things.repainted.look(world);
+    });
+}
+
+/// `my_game::game::plants::Bed` is a type of the game; `Handle<my_game::game::Water>` only speaks of one.
+fn is_own(name: &str) -> bool {
+    let Some(inside) = name.strip_prefix(program()).and_then(|rest| rest.strip_prefix("::")) else { return false; };
+    whose(name, program()).0 && !inside.split('<').next().unwrap_or("").is_empty()
+}
+
+impl Things {
+    /// Every type of the game that says `Reflect`, under a short name: "Bed", or "plants::Bed" when there are two.
+    pub fn learn(&mut self, types: &TypeRegistry) {
+        let own: Vec<_> = types.iter().map(|one| one.type_info()).filter(|info| is_own(info.type_path())).collect();
+        let mut often: HashMap<&str, usize> = HashMap::new();
+        own.iter().for_each(|info| *often.entry(info.type_path_table().short_path()).or_default() += 1);
+        for info in own {
+            let short = info.type_path_table().short_path();
+            let name: Arc<str> = if often[short] < 2 { short.into() } else { path_of(info.type_path()).into() };
+            self.names.insert(info.type_id(), name.clone());
+            self.types.insert(name, info.type_id());
+        }
+        // "~" is in no name of a type, so these never meet one of the game's.
+        for info in lights().into_iter().filter_map(|kind| types.get(kind)).map(|one| one.type_info()) {
+            let name: Arc<str> = format!("~{}", info.type_path_table().short_path()).into();
+            self.names.insert(info.type_id(), name.clone());
+            self.types.insert(name, info.type_id());
+        }
+    }
+
+    fn name_of(&self, kind: TypeId, whole: &str) -> Arc<str> {
+        self.names.get(&kind).cloned().unwrap_or_else(|| path_of(whole).rsplit("::").next().unwrap_or(whole).into())
+    }
+}
+
+/// The name of a type without that of the program, which may be another one tomorrow.
+fn path_of(name: &str) -> &str {
+    let inside = name.strip_prefix(program()).and_then(|rest| rest.strip_prefix("::")).unwrap_or(name);
+    inside.strip_prefix("game::").unwrap_or(inside)
+}
+
+fn is(id: Option<TypeId>, list: &[TypeId]) -> bool {
+    id.is_some_and(|id| list.contains(&id))
+}
+
+/// What the things of this kind consist of, from the shelf or found out now.
+fn sort_of(world: &World, things: &mut Things, id: ArchetypeId, types: &TypeRegistry) -> Arc<Sort> {
+    if let Some(known) = things.sorts.get(&id) {
+        return known.clone();
+    }
+    let kind = world.archetypes().get(id).unwrap();
+    // The house is built anew, the lamp of the host too; who falls is dead, and a sound is over tomorrow.
+    let never = [TypeId::of::<Node>(), TypeId::of::<AudioPlayer>(), TypeId::of::<DexGround>(), TypeId::of::<Road>(), TypeId::of::<DexLife>(),
+                 TypeId::of::<DexFall>(), TypeId::of::<Fallen>(), TypeId::of::<Observer>(), TypeId::of::<bevy::ecs::resource::IsResource>()];
+    let marks = [TypeId::of::<DexTint>(), TypeId::of::<DexAct>(), TypeId::of::<DexQuiet>(), TypeId::of::<DexEmitter>(),
+                 TypeId::of::<DexLoop>(), TypeId::of::<DexGoal>(), TypeId::of::<DexAim>()];
+    let owner = owner_of(world, kind, true);
+    let mut sort = Sort { taken: matches!(owner, Owner::Round | Owner::Child), child: owner == Owner::Child, ..Sort::default() };
+    for part in kind.iter_components() {
+        let Some(info) = world.components().get_info(part) else { continue; };
+        let (of, name) = (info.type_id(), info.name().to_string());
+        sort.taken &= !is(of, &never);
+        sort.marks |= is(of, &marks);
+        sort.strange_look |= name.contains("MeshMaterial") && whose(&name, program()).0;
+        let Some(of) = of else { continue; };
+        let reach = || types.get(of).and_then(|one| one.data::<ReflectFromPtr>()).cloned();
+        if is_own(&name) {
+            if !things.forgets.contains(&of) {
+                sort.own.push(Own { id: part, kind: of, name: things.name_of(of, &name), reach: reach() });
+            }
+        } else if lights().contains(&of) {
+            sort.lights.push(Own { id: part, kind: of, name: things.name_of(of, &name), reach: reach() });
+        } else if !name.starts_with(program()) && !["bevy_picking::", "bevy_render::", "bevy_animation::"].iter().any(|start| name.starts_with(start)) {
+            sort.others.push(name.into());
+        }
+    }
+    sort.own.sort_by(|a, b| a.name.cmp(&b.name));
+    sort.lights.sort_by(|a, b| a.name.cmp(&b.name));
+    let sort = Arc::new(sort);
+    things.sorts.insert(id, sort.clone());
+    sort
+}
+
+/// Everybody who belongs into a state, with what he consists of. What the game had made before its first round counts too when
+/// it carries something of the game's own; `standing`: nothing but that.
+fn all(world: &mut World, things: &mut Things, types: &TypeRegistry, standing: bool) -> Vec<(Entity, Arc<Sort>)> {
+    let mut pieces = None;
+    let ids: Vec<ArchetypeId> = world.archetypes().iter().filter(|kind| !kind.is_empty()).map(|kind| kind.id()).collect();
+    let mut found = Vec::new();
+    for id in ids {
+        let sort = sort_of(world, things, id, types);
+        if !sort.taken {
+            continue;
+        }
+        let some: Vec<Entity> = world.archetypes().get(id).unwrap().entities().iter().map(|one| one.id()).collect();
+        // The parts a model comes in are the model's.
+        let pieces = sort.child.then(|| &*pieces.get_or_insert_with(|| pieces_of_models(world)));
+        let there = |one: &Entity| if crate::flow::is_of_a_round(world, *one) { !standing } else { !sort.own.is_empty() };
+        found.extend(some.into_iter().filter(|one| pieces.is_none_or(|pieces| !pieces.contains(one)) && there(one)).map(|one| (one, sort.clone())));
+    }
+    found
+}
+
+/// Whatever stands there now gets its name: before the first round what stays for ever, and after each what it has built.
+pub(crate) fn name_the_born(world: &mut World) {
+    let types = world.resource::<AppTypeRegistry>().clone();
+    let types = types.read();
+    world.resource_scope(|world, mut things: Mut<Things>| {
+        let things = &mut *things;
+        if things.names.is_empty() {
+            things.learn(&types);
+        }
+        // Those from before the first round are named already.
+        things.births.retain(|(one, _)| !crate::flow::is_of_a_round(world, *one));
+        let since = world.increment_change_tick();
+        let mut often: HashMap<String, usize> = HashMap::new();
+        for (one, sort) in all(world, things, &types, false) {
+            let is = world.entity(one);
+            if is.contains::<Born>() {
+                continue;
+            }
+            let at = is.get::<Transform>().copied().unwrap_or_default();
+            let what = match is.get::<DexModelIndex>() {
+                Some(index) => MODELS[index.0].role.to_string(),
+                None => sort.own.first().map_or("thing".into(), |own| own.name.to_string()),
+            };
+            let place = (at.translation * 100.0).round().as_ivec3();
+            let start = format!("{what}@{},{},{}", place.x, place.y, place.z);
+            let number = often.entry(start.clone()).or_default();
+            *number += 1;
+            let key: Arc<str> = if *number == 1 { start.into() } else { format!("{start}#{number}").into() };
+            let (mesh, paint) = (is.get::<Mesh3d>().map(|one| one.id()), is.get::<MeshMaterial3d<StandardMaterial>>().map(|one| one.id()));
+            things.births.push((one, key.clone()));
+            let lights = sort.lights.iter().map(|light| light.id).collect();
+            world.entity_mut(one).insert(Born { key, at, mesh, paint, lights, since });
+        }
+    });
+}
+
+/// Was this part of it changed after that moment?
+fn is_newer(is: &EntityRef, id: ComponentId, since: Tick, now: Tick) -> bool {
+    is.get_change_ticks_by_id(id).is_some_and(|ticks| ticks.changed.is_newer_than(since, now))
+}
+
+/// Somebody has turned on a lamp that was built, or has put another word on a sign.
+fn is_lit(is: &EntityRef, born: &Born, sort: &Sort, now: Tick) -> bool {
+    !sort.lights.iter().map(|light| light.id).eq(born.lights.iter().copied()) || sort.lights.iter().any(|light| is_newer(is, light.id, born.since, now))
+}
+
+fn is_called_anew(world: &World, is: &EntityRef, born: &Born, now: Tick) -> bool {
+    world.components().component_id::<Name>().is_some_and(|id| is_newer(is, id, born.since, now))
+}
+
+// ---------------------------------------------------------------------------
+// Written down
+// ---------------------------------------------------------------------------
+
+type Held = Box<dyn PartialReflect>;
+
+/// One thing as it is now.
+struct Thing {
+    born: Option<Arc<str>>,
+    /// The model it shows, by its role, and who it is.
+    look: Option<&'static str>,
+    actor: Option<(String, String)>,
+    at: Option<Transform>,
+    inside: Option<Entity>,
+    parts: Vec<(Arc<str>, Held)>,
+    marks: Map<String, Value>,
+    /// A number among the shapes and the paints, or the file it comes from.
+    shape: Option<Value>,
+    paint: Option<Value>,
+    /// The shape or the paint `new_round` gave it is another one now where it lies, and the lamps that were built with it.
+    reshaped: bool,
+    repainted: bool,
+    lit: bool,
+    called: Option<String>,
+    seen: Option<bool>,
+    /// Its place among `kinds`, for one the player has made.
+    kind: Option<usize>,
+}
+
+/// A copy of everything, taken between two pictures. Another thread makes the text of it.
+pub(crate) struct Shot {
+    resources: Vec<(Arc<str>, Held)>,
+    things: Vec<Thing>,
+    gone: Vec<Arc<str>>,
+    kinds: Vec<Arc<Sort>>,
+    shapes: Vec<Mesh>,
+    paints: Vec<Held>,
+    host: Map<String, Value>,
+    light: Vec<(&'static str, Held)>,
+    numbers: EntityHashMap<usize>,
+    types: AppTypeRegistry,
+    server: Option<AssetServer>,
+    /// What nobody can keep: a type without `Reflect`, a look of the game's own.
+    left: BTreeSet<String>,
+    much: Much,
+}
+
+/// How much of the game is taken.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum Much {
+    All,
+    /// The round is over, and the next one is built from nothing: what outlives a round.
+    Between,
+    /// Only the resources of it.
+    Resources,
+}
+
+fn copy(value: &dyn Reflect) -> Held {
+    copied(value).0
+}
+
+/// A copy, and the field nobody can copy. One that says `reflect(ignore)` is not in the state: the others are.
+fn copied(value: &dyn Reflect) -> (Held, Option<String>) {
+    match value.reflect_clone() {
+        Ok(copy) => (copy.into_partial_reflect(), None),
+        Err(error) => {
+            let field = match error {
+                ReflectCloneError::FieldNotCloneable { field, container_type_path, .. } => {
+                    format!("{}.{field}", path_of(&container_type_path).rsplit("::").next().unwrap_or(""))
+                }
+                _ => "a field of it".into(),
+            };
+            (value.to_dynamic().unwrap_or_else(|_| Box::new(())), Some(field))
+        }
+    }
+}
+
+/// `numbers`: under which numbers the things were written down before, to compare the two.
+pub(crate) fn take(world: &mut World, much: Much, numbers: Option<&EntityHashMap<usize>>) -> Shot {
+    let types = world.resource::<AppTypeRegistry>().clone();
+    let mut shot = Shot {
+        resources: Vec::new(), things: Vec::new(), gone: Vec::new(), kinds: Vec::new(), shapes: Vec::new(), paints: Vec::new(), host: Map::new(),
+        light: Vec::new(), numbers: EntityHashMap::default(), types: types.clone(), server: world.get_resource::<AssetServer>().cloned(),
+        left: BTreeSet::new(), much,
+    };
+    let types = types.read();
+    world.resource_scope(|world, mut things: Mut<Things>| {
+        shot.take_resources(world, &things, &types);
+        shot.host.insert("clock".into(), world.resource::<Time<Virtual>>().elapsed_secs_f64().into());
+        if let Some(dice) = world.get_resource::<DexDice>() {
+            shot.host.insert("dice".into(), dice.write_down());
+        }
+        if much != Much::Resources {
+            shot.take_things(world, &mut things, &types, numbers);
+        }
+    });
+    drop(types);
+    shot
+}
+
+impl Shot {
+    fn take_resources(&mut self, world: &World, things: &Things, types: &TypeRegistry) {
+        for (_, info, value) in world.iter_resources() {
+            let (Some(kind), name) = (info.type_id(), info.name().to_string()) else { continue; };
+            if !is_own(&name) {
+                if name.contains("::State<") && whose(&name, program()).0 {
+                    self.left.insert(format!("{} (a state of the engine: keep it in a resource)", path_of(&name).rsplit("::").next().unwrap_or("")));
+                }
+                continue;
+            }
+            if things.forgets.contains(&kind) || self.much != Much::All && crate::flow::is_fresh(world, kind) {
+                continue;
+            }
+            let name = things.name_of(kind, &name);
+            match types.get(kind).and_then(|one| one.data::<ReflectFromPtr>()) {
+                // SAFETY: the pointer comes from the component of exactly this type.
+                Some(reach) => {
+                    let (copy, passed_over) = copied(unsafe { reach.ptr_as_reflect(value) });
+                    self.passed_over(passed_over);
+                    self.resources.push((name, copy));
+                }
+                None => { self.left.insert(format!("{name} (without Reflect)")); }
+            }
+        }
+        self.resources.sort_by(|a, b| a.0.cmp(&b.0));
+        if let (Much::All, Some(sky)) = (self.much, world.get_resource::<DexSky>()) {
+            self.light.push(("sky", copy(sky)));
+        }
+        if let (Much::All, Some(weather)) = (self.much, world.get_resource::<DexWeather>()) {
+            self.light.push(("weather", copy(weather)));
+        }
+    }
+
+    fn passed_over(&mut self, field: Option<String>) {
+        self.left.extend(field.map(|field| format!("{field} (reflect(ignore))")));
+    }
+
+    fn take_things(&mut self, world: &mut World, things: &mut Things, types: &TypeRegistry, numbers: Option<&EntityHashMap<usize>>) {
+        let mut all = all(world, things, types, self.much != Much::All);
+        things.reshaped.look(world);
+        things.repainted.look(world);
+        let now = world.change_tick();
+        // Scenery that stands as it was built need not be written down: the round builds it again.
+        all.retain(|(one, sort)| {
+            let is = world.entity(*one);
+            let changed = |born: &Born| {
+                let (mesh, paint) = (is.get::<Mesh3d>().map(|one| one.id()), is.get::<MeshMaterial3d<StandardMaterial>>().map(|one| one.id()));
+                is.get::<Transform>().is_some_and(|at| *at != born.at) || mesh != born.mesh || paint != born.paint
+                    || is.get::<Visibility>().is_some_and(|seen| *seen != Visibility::Inherited)
+                    || mesh.is_some_and(|id| things.reshaped.all.contains(&id)) || paint.is_some_and(|id| things.repainted.all.contains(&id))
+                    || is_lit(&is, born, sort, now) || is_called_anew(world, &is, born, now)
+            };
+            !sort.own.is_empty() || is.get::<Born>().is_none_or(changed)
+        });
+        if let Some(numbers) = numbers {
+            all.sort_by_key(|(one, _)| numbers.get(one).copied().unwrap_or(usize::MAX));
+        }
+        self.numbers = all.iter().enumerate().map(|(number, (one, _))| (*one, number)).collect();
+        let fallen = |one: Entity| world.get_entity(one).is_ok_and(|one| !one.contains::<Fallen>() && !one.contains::<DexFall>());
+        let counts = |one: Entity| self.much == Much::All || !crate::flow::is_of_a_round(world, one);
+        self.gone = things.births.iter().filter(|(one, _)| counts(*one) && !fallen(*one)).map(|(_, key)| key.clone()).collect();
+        let (mut shapes, mut paints) = (HashMap::new(), HashMap::new());
+        for (one, sort) in &all {
+            let is = world.entity(*one);
+            let born = is.get::<Born>();
+            let mut parts = Vec::with_capacity(sort.own.len());
+            let kind = born.is_none().then(|| self.kinds.iter().position(|known| Arc::ptr_eq(known, sort)).unwrap_or_else(|| {
+                self.kinds.push(sort.clone());
+                self.kinds.len() - 1
+            }));
+            let lit = born.is_some_and(|born| is_lit(&is, born, sort, now));
+            for own in sort.own.iter().chain(sort.lights.iter().filter(|_| born.is_none() || lit)) {
+                match (&own.reach, is.get_by_id(own.id)) {
+                    // SAFETY: as above.
+                    (Some(reach), Ok(value)) => {
+                        let (copy, passed_over) = copied(unsafe { reach.ptr_as_reflect(value) });
+                        self.passed_over(passed_over);
+                        parts.push((own.name.clone(), copy));
+                    }
+                    _ => { self.left.insert(format!("{} (without Reflect)", own.name)); }
+                }
+            }
+            let look = is.get::<DexModelIndex>().map(|index| MODELS[index.0].role);
+            let who = || sort.own.first().map_or("a thing", |own| &*own.name).to_string();
+            // A shape made while playing, or changed: the round does not make it again, so it is written down too. One from a file
+            // that is as it came is known by its file.
+            let (mut shape, mut reshaped) = (None, false);
+            if let Some(mesh) = is.get::<Mesh3d>().map(|one| &one.0).filter(|_| look.is_none()) {
+                let touched = things.reshaped.all.contains(&mesh.id());
+                let is_born = born.is_some_and(|born| born.mesh == Some(mesh.id()));
+                let whole = || world.get_resource::<Assets<Mesh>>().and_then(|all| all.get(mesh)).filter(|mesh| can_be_written(mesh));
+                match (mesh.path(), touched) {
+                    (_, false) if is_born => {}
+                    (Some(file), false) => shape = Some(file.to_string().into()),
+                    // What was bought lies closed in the game (closed.rs) and never open on somebody's disk: it has its first shape again.
+                    (Some(file), true) => {
+                        self.left.insert(format!("{} (its shape, which comes from a file and was changed)", who()));
+                        shape = Some(file.to_string().into()).filter(|_| !is_born);
+                    }
+                    _ => match whole() {
+                        Some(whole) => {
+                            shape = Some((*shapes.entry(mesh.id()).or_insert_with(|| {
+                                self.shapes.push(whole.clone());
+                                self.shapes.len() - 1
+                            })).into());
+                            reshaped = is_born;
+                        }
+                        None => { self.left.insert(format!("{} (its shape)", who())); }
+                    }
+                }
+            }
+            let (mut paint, mut repainted) = (None, false);
+            if let Some(own) = is.get::<MeshMaterial3d<StandardMaterial>>().map(|one| &one.0).filter(|_| look.is_none()) {
+                let touched = things.repainted.all.contains(&own.id());
+                let is_born = born.is_some_and(|born| born.paint == Some(own.id()));
+                match (own.path(), touched) {
+                    (_, false) if is_born => {}
+                    (Some(file), false) => paint = Some(file.to_string().into()),
+                    _ => if let Some(whole) = world.get_resource::<Assets<StandardMaterial>>().and_then(|all| all.get(own)) {
+                        paint = Some((*paints.entry(own.id()).or_insert_with(|| {
+                            self.paints.push(copy(whole));
+                            self.paints.len() - 1
+                        })).into());
+                        repainted = is_born;
+                    }
+                }
+            }
+            if sort.strange_look && born.is_none() {
+                self.left.insert(format!("{} (its material)", who()));
+            }
+            self.things.push(Thing {
+                born: born.map(|born| born.key.clone()),
+                look,
+                actor: is.get::<DexActor>().map(|actor| (actor.role.clone(), actor.name.clone())),
+                at: is.get::<Transform>().copied(),
+                inside: self.parent_of(world, *one),
+                parts,
+                marks: if sort.marks { marks_of(&is) } else { Map::new() },
+                shape,
+                paint,
+                reshaped,
+                repainted,
+                lit,
+                called: is.get::<Name>().filter(|_| born.is_none_or(|born| is_called_anew(world, &is, born, now))).map(|name| name.to_string()),
+                seen: is.get::<Visibility>().and_then(|seen| match seen {
+                    Visibility::Inherited => None,
+                    seen => Some(*seen == Visibility::Visible),
+                }),
+                kind,
+            });
+        }
+        let mut camera = world.query_filtered::<&Transform, With<DexCamera>>();
+        if let Some(at) = camera.iter(world).next().filter(|_| numbers.is_none() && self.much == Much::All) {
+            self.host.insert("camera".into(), json!(ten(at)));
+        }
+    }
+
+    /// The next one above it that is written down too, or will stand there anyway.
+    fn parent_of(&self, world: &World, one: Entity) -> Option<Entity> {
+        let mut above = world.get::<ChildOf>(one)?.parent();
+        loop {
+            if self.numbers.contains_key(&above) {
+                return Some(above);
+            }
+            above = world.get::<ChildOf>(above)?.parent();
+        }
+    }
+
+    /// Something more to keep beside it.
+    pub fn with(&mut self, name: &str, value: Value) {
+        self.host.insert(name.into(), value);
+    }
+
+    pub fn count(&self) -> (usize, usize) {
+        (self.things.len(), self.resources.len())
+    }
+
+    /// The whole of it as text, and what is not in it. It takes a while, so nobody waits for it.
+    pub fn write(self) -> (String, BTreeSet<String>) {
+        let types = self.types.read();
+        let mut writer = Writer {
+            types: &types, server: self.server.as_ref(), numbers: &self.numbers, text: String::with_capacity(256 * (self.things.len() + 16)),
+            left: self.left, way: String::new(),
+        };
+        let part = |writer: &mut Writer, name: &str, value: &dyn PartialReflect, first: bool| {
+            if !first {
+                writer.text.push(',');
+            }
+            quote(&mut writer.text, name);
+            writer.text.push(':');
+            writer.way = name.to_string();
+            writer.value(value);
+        };
+        writer.text.push_str("{\"host\":");
+        writer.text.push_str(&Value::Object(self.host).to_string());
+        if self.much == Much::Between {
+            writer.text.push_str(",\"between\":true");
+        }
+        writer.text.push_str(",\"resources\":{");
+        for (number, (name, value)) in self.resources.iter().enumerate() {
+            part(&mut writer, name, &**value, number == 0);
+        }
+        writer.text.push_str("},\"light\":{");
+        for (number, (name, value)) in self.light.iter().enumerate() {
+            part(&mut writer, name, &**value, number == 0);
+        }
+        writer.text.push_str("},\"gone\":");
+        writer.text.push_str(&json!(self.gone.iter().map(|key| &**key).collect::<Vec<_>>()).to_string());
+        writer.text.push_str(",\"things\":[");
+        for (number, thing) in self.things.iter().enumerate() {
+            writer.text.push_str(if number == 0 { "{\"parts\":{" } else { ",{\"parts\":{" });
+            for (number, (name, value)) in thing.parts.iter().enumerate() {
+                part(&mut writer, name, &**value, number == 0);
+            }
+            writer.text.push('}');
+            let mut say = |name: &str, value: Value| {
+                writer.text.push_str(&format!(",\"{name}\":{value}"));
+            };
+            thing.born.iter().for_each(|key| say("born", (**key).into()));
+            thing.look.iter().for_each(|look| say("look", (*look).into()));
+            thing.actor.iter().for_each(|(role, name)| say("actor", json!([role, name])));
+            thing.at.iter().for_each(|at| say("at", json!(ten(at))));
+            thing.inside.iter().for_each(|one| say("in", self.numbers[one].into()));
+            thing.shape.iter().for_each(|shape| say("shape", shape.clone()));
+            thing.paint.iter().for_each(|paint| say("paint", paint.clone()));
+            for (name, _) in [("reshaped", thing.reshaped), ("repainted", thing.repainted), ("lit", thing.lit)].into_iter().filter(|(_, is)| *is) {
+                say(name, true.into());
+            }
+            thing.called.iter().for_each(|name| say("called", name.as_str().into()));
+            thing.seen.iter().for_each(|seen| say("seen", (*seen).into()));
+            thing.kind.iter().for_each(|kind| say("kind", (*kind).into()));
+            if !thing.marks.is_empty() {
+                say("marks", Value::Object(thing.marks.clone()));
+            }
+            writer.text.push('}');
+        }
+        writer.text.push_str("],\"kinds\":");
+        writer.text.push_str(&json!(self.kinds.iter().map(|kind| kind.others.iter().map(|name| &**name).collect::<Vec<_>>()).collect::<Vec<_>>()).to_string());
+        writer.text.push_str(",\"shapes\":");
+        writer.text.push_str(&Value::Array(self.shapes.iter().map(write_shape).collect()).to_string());
+        writer.text.push_str(",\"paints\":[");
+        writer.way = "a paint".into();
+        for (number, paint) in self.paints.iter().enumerate() {
+            if number > 0 {
+                writer.text.push(',');
+            }
+            writer.value(&**paint);
+        }
+        writer.text.push_str("]}");
+        (writer.text, writer.left)
+    }
+}
+
+/// Place, turn and size as ten numbers that come back exactly.
+fn ten(at: &Transform) -> [f32; 10] {
+    let (place, turn, size) = (at.translation, at.rotation, at.scale);
+    [place.x, place.y, place.z, turn.x, turn.y, turn.z, turn.w, size.x, size.y, size.z]
+}
+
+fn from_ten(value: &Value) -> Option<Transform> {
+    let all: Vec<f32> = value.as_array()?.iter().map(|one| one.as_f64().unwrap_or(0.0) as f32).collect();
+    let [x, y, z, a, b, c, d, wide, high, deep] = all[..] else { return None; };
+    Some(Transform { translation: Vec3::new(x, y, z), rotation: Quat::from_xyzw(a, b, c, d), scale: Vec3::new(wide, high, deep) })
+}
+
+const ACTS: [DexAct; 9] = [DexAct::Duck, DexAct::Look, DexAct::Talk, DexAct::Wave, DexAct::Work, DexAct::Cheer, DexAct::Eat, DexAct::Sit, DexAct::Down];
+
+/// What the game has put on it that belongs to the host.
+fn marks_of(is: &EntityRef) -> Map<String, Value> {
+    let mut all = Map::new();
+    let mut say = |name: &str, value: Option<Value>| value.into_iter().for_each(|value| { all.insert(name.into(), value); });
+    say("tint", is.get::<DexTint>().map(|tint| json!(tint.0.to_srgba().to_f32_array())));
+    say("act", is.get::<DexAct>().map(|act| format!("{act:?}").into()));
+    say("quiet", is.get::<DexQuiet>().map(|_| true.into()));
+    say("gives_off", is.get::<DexEmitter>().map(|one| json!([one.name, one.size])));
+    say("sounds", is.get::<DexLoop>().map(|one| one.0.into()));
+    say("goal", is.get::<DexGoal>().map(|one| json!(one.0.to_array())));
+    say("aim", is.get::<DexAim>().map(|one| json!(one.0.to_array())));
+    all
+}
+
+fn put_marks(is: &mut EntityWorldMut, marks: &Value) {
+    fn numbers<const N: usize>(value: &Value) -> Option<[f32; N]> {
+        value.as_array()?.iter().map(|one| Some(one.as_f64()? as f32)).collect::<Option<Vec<f32>>>()?.try_into().ok()
+    }
+    fn put<T: Component>(is: &mut EntityWorldMut, new: Option<T>) {
+        match new {
+            Some(new) => { is.insert(new); }
+            None if is.contains::<T>() => { is.remove::<T>(); }
+            None => {}
+        }
+    }
+    put(is, numbers::<4>(&marks["tint"]).map(|tint| DexTint(Color::Srgba(Srgba::from_f32_array(tint)))));
+    put(is, ACTS.iter().copied().find(|act| marks["act"] == format!("{act:?}")));
+    put(is, marks["quiet"].as_bool().map(|_| DexQuiet));
+    put(is, numbers::<3>(&marks["goal"]).map(|at| DexGoal(at.into())));
+    put(is, numbers::<3>(&marks["aim"]).map(|at| DexAim(at.into())));
+    // These two run already on what was built: they begin anew only when they are something else.
+    let sounds = marks["sounds"].as_str();
+    if is.get::<DexLoop>().map(|one| one.0) != sounds {
+        put(is, sounds.map(|name| DexLoop(for_ever(name))));
+    }
+    let gives = marks["gives_off"][0].as_str().zip(marks["gives_off"][1].as_f64()).map(|(name, size)| (name.to_string(), size as f32));
+    if is.get::<DexEmitter>().map(|one| (one.name.clone(), one.size)) != gives {
+        put(is, gives.map(|(name, size)| DexEmitter::new(&name, size)));
+    }
+}
+
+fn can_be_written(mesh: &Mesh) -> bool {
+    mesh.primitive_topology() == PrimitiveTopology::TriangleList && mesh.count_vertices() <= MOST_CORNERS
+        && matches!(mesh.try_attribute(Mesh::ATTRIBUTE_POSITION), Ok(VertexAttributeValues::Float32x3(_)))
+}
+
+fn write_shape(mesh: &Mesh) -> Value {
+    let list = |name| match mesh.try_attribute(name) {
+        Ok(VertexAttributeValues::Float32x2(all)) => json!(all),
+        Ok(VertexAttributeValues::Float32x3(all)) => json!(all),
+        Ok(VertexAttributeValues::Float32x4(all)) => json!(all),
+        _ => Value::Null,
+    };
+    let order: Value = mesh.try_indices().map_or(Value::Null, |order| order.iter().collect::<Vec<_>>().into());
+    json!({ "corners": list(Mesh::ATTRIBUTE_POSITION), "ways": list(Mesh::ATTRIBUTE_NORMAL), "picture": list(Mesh::ATTRIBUTE_UV_0),
+            "colors": list(Mesh::ATTRIBUTE_COLOR), "order": order })
+}
+
+fn read_shape(value: &Value) -> Mesh {
+    fn list<const N: usize>(value: &Value) -> Option<Vec<[f32; N]>> {
+        let row = |one: &Value| one.as_array()?.iter().map(|part| Some(part.as_f64()? as f32)).collect::<Option<Vec<f32>>>()?.try_into().ok();
+        value.as_array()?.iter().map(row).collect()
+    }
+    let mut mesh = Mesh::new(PrimitiveTopology::TriangleList, bevy::asset::RenderAssetUsages::default());
+    list::<3>(&value["corners"]).into_iter().for_each(|all| mesh.insert_attribute(Mesh::ATTRIBUTE_POSITION, all));
+    list::<3>(&value["ways"]).into_iter().for_each(|all| mesh.insert_attribute(Mesh::ATTRIBUTE_NORMAL, all));
+    list::<2>(&value["picture"]).into_iter().for_each(|all| mesh.insert_attribute(Mesh::ATTRIBUTE_UV_0, all));
+    list::<4>(&value["colors"]).into_iter().for_each(|all| mesh.insert_attribute(Mesh::ATTRIBUTE_COLOR, all));
+    if let Some(order) = value["order"].as_array() {
+        mesh.insert_indices(Indices::U32(order.iter().map(|one| one.as_u64().unwrap_or(0) as u32).collect()));
+    }
+    mesh
+}
+
+// ---------------------------------------------------------------------------
+// Put back
+// ---------------------------------------------------------------------------
+
+/// How it went.
+#[derive(Default, Debug)]
+pub(crate) struct Restored {
+    /// What did not fit any more and has its usual value now: "Farm.mood".
+    pub odd: BTreeSet<String>,
+    /// How many things found themselves, were made again, and went.
+    pub found: usize,
+    pub made: usize,
+    pub went: usize,
+    pub numbers: EntityHashMap<usize>,
+    /// Those that were made again, with what else had been on them.
+    pub again: Vec<(Entity, usize)>,
+    /// Everybody in the order of the state, and the shapes and paints that came with it.
+    who: Vec<Option<Entity>>,
+    shapes: Vec<Handle<Mesh>>,
+    paints: Vec<Handle<StandardMaterial>>,
+}
+
+/// A type or a field of the game was called `before` when this was saved: "House", "Farm.bag". With "" it was taken out.
+pub(crate) fn rename(state: &mut Value, before: &str, now: &str) {
+    let way: Vec<&str> = before.split('.').collect();
+    let new = now.rsplit('.').next().unwrap_or("");
+    let mut table = |table: &mut Value| {
+        let Some(all) = table.as_object_mut() else { return; };
+        match way.len() {
+            1 => if let Some(value) = all.remove(way[0]).filter(|_| !new.is_empty()) {
+                all.entry(new).or_insert(value);
+            }
+            _ => all.get_mut(way[0]).into_iter().for_each(|value| rename_in(value, &way[1..], new, true)),
+        }
+    };
+    table(&mut state["resources"]);
+    state["host"]["chapters"].as_object_mut().into_iter().flat_map(|all| all.values_mut()).for_each(&mut table);
+    for thing in state["things"].as_array_mut().into_iter().flatten() {
+        table(&mut thing["parts"]);
+    }
+    if way.len() > 1 || new.is_empty() {
+        return;
+    }
+    // Who is who is written with the name of the type: "House@-1200,0,350".
+    let key = |value: &mut Value| {
+        if let Some(place) = value.as_str().and_then(|key| key.strip_prefix(way[0])).filter(|rest| rest.starts_with('@')) {
+            *value = format!("{new}{place}").into();
+        }
+    };
+    state["gone"].as_array_mut().into_iter().flatten().for_each(key);
+    state["things"].as_array_mut().into_iter().flatten().filter_map(|thing| thing.get_mut("born")).for_each(key);
+}
+
+/// `first`: directly in the type. Deeper there may be rows and tables on the way: "Farm.beds.crop".
+fn rename_in(value: &mut Value, way: &[&str], new: &str, first: bool) {
+    match value {
+        Value::Array(all) => all.iter_mut().for_each(|one| rename_in(one, way, new, first)),
+        Value::Object(all) => match way {
+            [last] if all.contains_key(*last) => {
+                let value = all.remove(*last).filter(|_| !new.is_empty());
+                value.into_iter().for_each(|value| { all.entry(new).or_insert(value); });
+            }
+            [next, rest @ ..] if !rest.is_empty() && all.contains_key(*next) => rename_in(&mut all[*next], rest, new, false),
+            _ if !first && !all.contains_key(new) => all.values_mut().for_each(|one| rename_in(one, way, new, false)),
+            _ => {}
+        },
+        _ => {}
+    }
+}
+
+/// The dice fall for this round as they did when it was built first, and the clock goes on where it was: a game that has
+/// noted "ripe at second 4000" waits no hour for it. Before the round is built.
+pub(crate) fn set_the_clock(world: &mut World, state: &Value) {
+    if let Some(mut dice) = world.get_resource_mut::<DexDice>() {
+        dice.take_up(&state["host"]["dice"], state["between"] == true);
+    }
+    let then = Duration::from_secs_f64(state["host"]["clock"].as_f64().unwrap_or(0.0).clamp(0.0, 1e9));
+    let mut clock = world.resource_mut::<Time<Virtual>>();
+    // It never goes back: others look at it too.
+    if clock.elapsed() < then {
+        clock.advance_to(then);
+        clock.advance_by(Duration::ZERO); // and nobody takes the way there for a step
+    }
+}
+
+/// After the round is built its dice go on where they were.
+pub(crate) fn set_the_dice(world: &mut World, state: &Value) {
+    if let Some(mut dice) = world.get_resource_mut::<DexDice>() {
+        dice.go_on(&state["host"]["dice"]);
+    }
+}
+
+/// Moves a value into the world as the part with this number.
+fn insert(is: &mut EntityWorldMut, id: ComponentId, value: Box<dyn Reflect>) {
+    let layout = std::alloc::Layout::for_value(&*value);
+    let raw = Box::into_raw(value) as *mut u8;
+    // SAFETY: `id` is the number of exactly the type in the box (`Things` found both by its `TypeId`). The world takes the value,
+    // and what is left is the empty box, whose room goes back.
+    unsafe {
+        is.insert_by_id(id, OwningPtr::new(NonNull::new_unchecked(raw)));
+        if layout.size() > 0 {
+            std::alloc::dealloc(raw, layout);
+        }
+    }
+}
+
+/// Every resource of the game as it was. `things`: who is who. `since`: only what was changed after that.
+pub(crate) fn put_resources(world: &mut World, all: &Value, light: &Value, things: &[Option<Entity>], since: Option<Tick>) -> BTreeSet<String> {
+    let (types, server) = (world.resource::<AppTypeRegistry>().clone(), world.get_resource::<AssetServer>().cloned());
+    let types = types.read();
+    let mut reader = Reader { types: &types, server: server.as_ref(), things, odd: BTreeSet::new(), way: String::new() };
+    let known: Vec<(Arc<str>, TypeId)> = world.resource::<Things>().types.iter().map(|(name, kind)| (name.clone(), *kind)).collect();
+    let now = world.change_tick();
+    let newer = |ticks: Option<bevy::ecs::change_detection::ComponentTicks>| {
+        since.is_none_or(|since| ticks.is_none_or(|ticks| ticks.changed.is_newer_than(since, now)))
+    };
+    let lost = all.as_object().into_iter().flat_map(|all| all.keys()).filter(|name| !known.iter().any(|(known, _)| **known == ***name));
+    reader.odd.extend(lost.cloned());
+    for (name, kind) in known {
+        let Some(value) = all.get(&*name) else { continue; };
+        let (Some(id), Some(one)) = (world.components().get_id(kind), types.get(kind)) else {
+            reader.odd.insert(format!("{name} (nothing in the game looks at it)"));
+            continue;
+        };
+        if !newer(world.get_resource_change_ticks_by_id(id)) {
+            continue;
+        }
+        let Some(reach) = one.data::<ReflectFromPtr>() else { continue; };
+        reader.way = name.to_string();
+        if let Some(there) = world.get_resource_mut_by_id(id) {
+            // SAFETY: the pointer comes from the component of exactly this type.
+            let there = unsafe { reach.ptr_as_reflect_mut(there.into_inner()) };
+            reader.fill(there.as_partial_reflect_mut(), value);
+        } else if let Some(new) = reader.whole(one.type_info(), value) {
+            let mut empty = world.spawn_empty();
+            insert(&mut empty, id, new);
+        }
+    }
+    let odd = std::mem::take(&mut reader.odd);
+    // These are the host's: a player need not hear when it has changed something about them.
+    if let (Some(value), true) = (light.get("sky"), newer(world.get_resource_change_ticks::<DexSky>())) {
+        world.get_resource_mut::<DexSky>().into_iter().for_each(|mut sky| reader.fill(&mut *sky, value));
+    }
+    if let (Some(value), true) = (light.get("weather"), newer(world.get_resource_change_ticks::<DexWeather>())) {
+        world.get_resource_mut::<DexWeather>().into_iter().for_each(|mut weather| reader.fill(&mut *weather, value));
+    }
+    odd
+}
+
+/// The model with this role, or one of its family when an update has taken exactly this one away.
+fn model_of(look: &str, actor: &Value) -> Option<usize> {
+    let family = |role: &str| MODELS.iter().position(|model| model.role == role).or_else(|| MODELS.iter().position(|model| model.look_of == role));
+    family(look).or_else(|| family(actor[0].as_str()?))
+}
+
+/// Everybody in his place. `same`: this very version of the game has written it.
+pub(crate) fn put_things(world: &mut World, state: &Value, same: bool) -> Restored {
+    let mut done = Restored::default();
+    let empty = Vec::new();
+    let written = state["things"].as_array().unwrap_or(&empty);
+    let gone: HashSet<&str> = state["gone"].as_array().unwrap_or(&empty).iter().filter_map(Value::as_str).collect();
+    let births = world.resource::<Things>().births.clone();
+    // Who was cut down, eaten or sold.
+    let (dead, mut built): (Vec<_>, Vec<_>) = births.into_iter().partition(|(_, key)| gone.contains(&**key));
+    for (one, _) in dead {
+        if let Ok(one) = world.get_entity_mut(one) {
+            one.despawn();
+            done.went += 1;
+        }
+    }
+    world.flush();
+    built.retain(|(one, _)| world.get_entity(*one).is_ok());
+    let mut by_key: HashMap<Arc<str>, Entity> = built.iter().map(|(one, key)| (key.clone(), *one)).collect();
+    let mut who: Vec<Option<Entity>> = written.iter().map(|thing| by_key.remove(thing["born"].as_str()?)).collect();
+    // The round may build things elsewhere than last time, or from what a resource holds: then the nearest one of its kind.
+    let kind_of = |key: &str| key.split('@').next().unwrap_or("").to_string();
+    let mut free: HashMap<String, Vec<Entity>> = HashMap::new();
+    let types = world.resource::<AppTypeRegistry>().clone();
+    let sorts: HashMap<Entity, Arc<Sort>> = world.resource_scope(|world, mut things: Mut<Things>| {
+        let types = types.read();
+        by_key.values().map(|one| (*one, sort_of(world, &mut things, world.entity(*one).archetype().id(), &types))).collect()
+    });
+    for (key, one) in by_key.into_iter().filter(|(_, one)| !sorts[one].own.is_empty()) {
+        free.entry(kind_of(&key)).or_default().push(one);
+    }
+    for (thing, who) in written.iter().zip(who.iter_mut()).filter(|(_, who)| who.is_none()) {
+        let first = || thing["parts"].as_object()?.keys().min().cloned();
+        let kind = thing["born"].as_str().map(kind_of).or_else(|| thing["look"].as_str().map(str::to_string)).or_else(first).unwrap_or_default();
+        let (Some(at), Some(there)) = (from_ten(&thing["at"]), free.get_mut(&kind)) else { continue; };
+        let far = |one: Entity| world.get::<Transform>(one).map_or(f32::MAX, |place| place.translation.distance_squared(at.translation));
+        let nearest = (0..there.len()).min_by(|a, b| far(there[*a]).total_cmp(&far(there[*b])));
+        // What the player has made and what a new version has laid out for everybody are two things.
+        if let Some(nearest) = nearest.filter(|one| same || thing["born"].is_string() || far(there[*one]) < 1.0) {
+            *who = Some(there.swap_remove(nearest));
+        }
+    }
+    // Built by the very same game and in no state: the player's game does not have it.
+    for one in free.into_values().flatten().filter(|_| same) {
+        if let Ok(one) = world.get_entity_mut(one) {
+            one.despawn();
+            done.went += 1;
+        }
+    }
+    world.flush();
+    let shapes: Vec<Handle<Mesh>> = match world.get_resource_mut::<Assets<Mesh>>() {
+        Some(mut all) => state["shapes"].as_array().unwrap_or(&empty).iter().map(|one| all.add(read_shape(one))).collect(),
+        None => Vec::new(),
+    };
+    let paints = read_paints(world, state["paints"].as_array().unwrap_or(&empty));
+    // First everybody is there, then everybody gets what he had: one may know the other.
+    for (thing, who) in written.iter().zip(who.iter_mut()) {
+        let look = thing["look"].as_str().and_then(|look| model_of(look, &thing["actor"]));
+        if let Some(one) = who.filter(|one| world.get_entity(*one).is_err() || look.is_some() && world.get::<DexModelIndex>(*one).map(|index| index.0) != look) {
+            // It has another shape by now, a sprout has become a plant.
+            world.get_entity_mut(one).into_iter().for_each(|one| one.despawn());
+            *who = None;
+        }
+        done.found += who.is_some() as usize;
+        done.made += who.is_none() as usize;
+        let one = who.unwrap_or_else(|| match look {
+            Some(look) => place_model(&mut world.commands(), look, from_ten(&thing["at"]).unwrap_or_default()),
+            None => world.spawn_empty().id(),
+        });
+        if let (None, Some(kind)) = (*who, thing["kind"].as_u64()) {
+            done.again.push((one, kind as usize));
+        }
+        *who = Some(one);
+        world.flush();
+        show(world, one, thing, &shapes, &paints);
+    }
+    hang_together(world, written, &who, &|_| true);
+    done.odd.extend(put_parts(world, written, &who, &|_| true));
+    world.flush();
+    done.odd.extend(put_resources(world, &state["resources"], &state["light"], &who, None));
+    if let Some(at) = from_ten(&state["host"]["camera"]) {
+        for mut place in world.query_filtered::<&mut Transform, With<DexCamera>>().iter_mut(world) {
+            *place = at;
+        }
+    }
+    done.numbers = numbers_of(&who);
+    (done.who, done.shapes, done.paints) = (who, shapes, paints);
+    done
+}
+
+fn numbers_of(who: &[Option<Entity>]) -> EntityHashMap<usize> {
+    who.iter().enumerate().filter_map(|(number, one)| Some(((*one)?, number))).collect()
+}
+
+/// Its place, how it looks and what the game has put on it that is the host's.
+fn show(world: &mut World, one: Entity, thing: &Value, shapes: &[Handle<Mesh>], paints: &[Handle<StandardMaterial>]) {
+    let server = world.get_resource::<AssetServer>().cloned();
+    let shape = match &thing["shape"] {
+        Value::String(file) => server.as_ref().map(|server| server.load(file.clone())),
+        number => number.as_u64().and_then(|number| shapes.get(number as usize)).cloned(),
+    };
+    let paint = match &thing["paint"] {
+        Value::String(file) => server.as_ref().map(|server| server.load(file.clone())),
+        number => number.as_u64().and_then(|number| paints.get(number as usize)).cloned(),
+    };
+    // It was changed where it lies: whoever else has the same shape or paint looks like that too.
+    let there = world.get::<Mesh3d>(one).map(|one| one.id()).filter(|_| thing["reshaped"] == true);
+    if let (Some(there), Some(new)) = (there, shape.as_ref()) {
+        if let Some(new) = lay_over(world, there, new) { world.resource_mut::<Things>().reshaped.all.insert(new); }
+    }
+    let there_too = world.get::<MeshMaterial3d<StandardMaterial>>(one).map(|one| one.id()).filter(|_| thing["repainted"] == true);
+    if let (Some(there), Some(new)) = (there_too, paint.as_ref()) {
+        if let Some(new) = lay_over(world, there, new) { world.resource_mut::<Things>().repainted.all.insert(new); }
+    }
+    let mut is = world.entity_mut(one);
+    if let Some(at) = from_ten(&thing["at"]) {
+        is.insert(at);
+    }
+    if let (Some(role), Some(name)) = (thing["actor"][0].as_str(), thing["actor"][1].as_str()) {
+        is.insert(DexActor { role: role.into(), name: name.into() });
+    }
+    if let Some(shape) = shape.filter(|_| there.is_none()) {
+        is.insert(Mesh3d(shape));
+    }
+    if let Some(paint) = paint.filter(|_| there_too.is_none()) {
+        is.insert(MeshMaterial3d(paint));
+    }
+    if let Some(name) = thing["called"].as_str() {
+        is.insert(Name::new(name.to_string()));
+    }
+    let seen = thing["seen"].as_bool().map_or(Visibility::Inherited, |seen| if seen { Visibility::Visible } else { Visibility::Hidden });
+    if thing["at"].is_array() && is.get::<Visibility>() != Some(&seen) {
+        is.insert(seen);
+    }
+    put_marks(&mut is, &thing["marks"]);
+}
+
+/// What lies there is as this one from now on.
+fn lay_over<A: Asset + Clone>(world: &mut World, there: AssetId<A>, new: &Handle<A>) -> Option<AssetId<A>> {
+    let mut all = world.get_resource_mut::<Assets<A>>()?;
+    let new = all.get(new)?.clone();
+    *all.get_mut(there)? = new;
+    Some(there)
+}
+
+/// Whoever stood on or in somebody stands there again. `which`: only those with these numbers.
+fn hang_together(world: &mut World, written: &[Value], who: &[Option<Entity>], which: &dyn Fn(usize) -> bool) {
+    for (_, (thing, one)) in written.iter().zip(who).enumerate().filter(|(number, _)| which(*number)) {
+        let above = thing["in"].as_u64().and_then(|number| who.get(number as usize).copied().flatten());
+        let now = one.and_then(|one| world.get::<ChildOf>(one)).map(|above| above.parent());
+        if let (Some(one), Some(above)) = (one, above.filter(|above| Some(*above) != now)) {
+            // It hangs on a part of the other one, a sword in a hand: there it stays.
+            let deeper = now.is_some_and(|mut now| loop {
+                if now == above { break true; }
+                let Some(next) = world.get::<ChildOf>(now) else { break false; };
+                now = next.parent();
+            });
+            if !deeper {
+                world.entity_mut(*one).insert(ChildOf(above));
+            }
+        }
+    }
+}
+
+fn read_paints(world: &mut World, all: &[Value]) -> Vec<Handle<StandardMaterial>> {
+    let (types, server) = (world.resource::<AppTypeRegistry>().clone(), world.get_resource::<AssetServer>().cloned());
+    let types = types.read();
+    let mut reader = Reader { types: &types, server: server.as_ref(), things: &[], odd: BTreeSet::new(), way: String::new() };
+    let made: Vec<StandardMaterial> = all.iter().map(|one| {
+        let mut paint = StandardMaterial::default();
+        reader.fill(&mut paint, one);
+        paint
+    }).collect();
+    match world.get_resource_mut::<Assets<StandardMaterial>>() {
+        Some(mut paints) => made.into_iter().map(|paint| paints.add(paint)).collect(),
+        None => Vec::new(),
+    }
+}
+
+fn put_parts(world: &mut World, written: &[Value], who: &[Option<Entity>], which: &dyn Fn(usize) -> bool) -> BTreeSet<String> {
+    let (types, server) = (world.resource::<AppTypeRegistry>().clone(), world.get_resource::<AssetServer>().cloned());
+    let types = types.read();
+    let mut reader = Reader { types: &types, server: server.as_ref(), things: who, odd: BTreeSet::new(), way: String::new() };
+    let known = world.resource::<Things>().types.clone();
+    // Something of this kind that `new_round` has just built: a field that is new in this version has its usual value there.
+    let mut usual: HashMap<TypeId, Option<Box<dyn Reflect>>> = HashMap::new();
+    for (_, (thing, one)) in written.iter().zip(who).enumerate().filter(|(number, _)| which(*number)) {
+        let (Some(one), Some(parts)) = (one.filter(|one| world.get_entity(*one).is_ok()), thing["parts"].as_object()) else { continue; };
+        let mut kept: Vec<TypeId> = Vec::with_capacity(parts.len());
+        for (name, value) in parts {
+            let Some((kind, info)) = known.get(name.as_str()).and_then(|kind| Some((*kind, types.get(*kind)?))) else {
+                reader.odd.insert(name.clone()); // the game has no such thing any more
+                continue;
+            };
+            // A kind of light that nobody has yet is not known to the world.
+            let known = world.components().get_id(kind).or_else(|| info.data::<ReflectComponent>().map(|new| new.register_component(world)));
+            let (Some(id), Some(reach)) = (known, info.data::<ReflectFromPtr>()) else {
+                reader.odd.insert(format!("{name} (nothing in the game looks at it)"));
+                continue;
+            };
+            kept.push(kind);
+            reader.way = name.clone();
+            if let Some(there) = world.get_mut_by_id(one, id) {
+                // SAFETY: the pointer comes from the component of exactly this type.
+                let there = unsafe { reach.ptr_as_reflect_mut(there.into_inner()) };
+                reader.fill(there.as_partial_reflect_mut(), value);
+                continue;
+            }
+            let like = usual.entry(kind).or_insert_with(|| {
+                let kind = world.archetypes().iter().find(|kind| kind.contains(id) && !kind.is_empty())?;
+                let value = world.get_by_id(kind.entities()[0].id(), id)?;
+                // SAFETY: as above.
+                unsafe { reach.ptr_as_reflect(value) }.reflect_clone().ok()
+            });
+            let new = match like.as_ref().and_then(|like| like.reflect_clone().ok()) {
+                Some(mut new) => {
+                    reader.fill(new.as_partial_reflect_mut(), value);
+                    Some(new)
+                }
+                None => reader.whole(info.type_info(), value),
+            };
+            match new {
+                Some(new) => insert(&mut world.entity_mut(one), id, new),
+                None => { reader.odd.insert(name.clone()); }
+            }
+        }
+        // What it had at the beginning and has lost since: a plant that is dry no more.
+        let sort = world.resource_scope(|world, mut things: Mut<Things>| sort_of(world, &mut things, world.entity(one).archetype().id(), &types));
+        let lit = sort.lights.iter().filter(|_| thing["lit"] == true);
+        for own in sort.own.iter().chain(lit).filter(|own| own.reach.is_some() && !kept.contains(&own.kind)) {
+            world.entity_mut(one).remove_by_id(own.id);
+        }
+    }
+    reader.odd
+}
+
+// ---------------------------------------------------------------------------
+// Once more, when the game has seen them
+// ---------------------------------------------------------------------------
+
+/// A state that was put back a moment ago, until the systems of the game have seen everybody.
+pub(crate) struct Back {
+    pub state: Value,
+    pub done: Restored,
+    same: bool,
+    /// Everybody who stood there, and when that was.
+    there: EntityHashSet,
+    since: Tick,
+    /// Pictures on the title, pictures of play, and the seconds of those.
+    pub shown: u32,
+    pub played: u32,
+    pub seconds: f32,
+}
+
+impl Back {
+    pub fn new(world: &mut World, state: Value, done: Restored, same: bool) -> Back {
+        let there = everybody(world).into_iter().map(|(one, _)| one).collect();
+        Back { state, done, same, there, since: world.increment_change_tick(), shown: 0, played: 0, seconds: 0.0 }
+    }
+}
+
+fn everybody(world: &mut World) -> Vec<(Entity, Arc<Sort>)> {
+    let types = world.resource::<AppTypeRegistry>().clone();
+    let types = types.read();
+    world.resource_scope(|world, mut things: Mut<Things>| all(world, &mut things, &types, false))
+}
+
+/// What it is, as far as two of them can be taken for each other: the model it shows and the types of the game on it.
+fn kind_of(world: &World, one: Entity, sort: &Sort) -> String {
+    let look = world.get::<DexModelIndex>(one).map_or("", |index| MODELS[index.0].role);
+    sort.own.iter().chain(&sort.lights).fold(look.to_string(), |kind, own| kind + "|" + &own.name)
+}
+
+fn kind_in(thing: &Value) -> String {
+    let mut names: Vec<&String> = thing["parts"].as_object().into_iter().flat_map(|all| all.keys()).collect();
+    // As above: first the types of the game, then the lamps.
+    names.sort_by_key(|name| (name.starts_with('~'), *name));
+    names.into_iter().fold(thing["look"].as_str().unwrap_or("").to_string(), |kind, name| kind + "|" + name)
+}
+
+/// Who stands above it that is in the state too.
+fn above(world: &World, one: Entity, numbers: &EntityHashMap<usize>) -> Option<usize> {
+    let mut above = world.get::<ChildOf>(one)?.parent();
+    loop {
+        if let Some(number) = numbers.get(&above) {
+            return Some(*number);
+        }
+        above = world.get::<ChildOf>(above)?.parent();
+    }
+}
+
+fn depth(world: &World, mut one: Entity) -> usize {
+    let mut depth = 0;
+    while let Some(above) = world.get::<ChildOf>(one) {
+        (one, depth) = (above.parent(), depth + 1);
+    }
+    depth
+}
+
+/// How little one looks like the other: how far away it stands, and whether it has another shape.
+fn apart(world: &World, one: Entity, thing: &Value, shapes: &[Handle<Mesh>]) -> f32 {
+    let corners = |mesh: &Handle<Mesh>| world.get_resource::<Assets<Mesh>>().and_then(|all| all.get(mesh)).map(|mesh| mesh.count_vertices());
+    let has = world.get::<Mesh3d>(one);
+    let shape = thing["shape"].as_u64().and_then(|number| shapes.get(number as usize));
+    let other = match (has, shape) {
+        (Some(has), Some(shape)) => corners(&has.0) != corners(shape),
+        (None, Some(_)) => true,
+        _ => false,
+    };
+    let far = match (world.get::<Transform>(one), from_ten(&thing["at"])) {
+        (Some(at), Some(then)) => at.translation.distance(then.translation),
+        _ => 0.0,
+    };
+    far + if other { 1000.0 } else { 0.0 }
+}
+
+/// The systems of the game have seen everybody. What they have made a second time takes the place of the one that was made again
+/// from the state, so that whoever knows it still does, and everything that is not as it was left is laid back once more.
+pub(crate) fn come_to_rest(world: &mut World, back: &mut Back) {
+    let empty = Vec::new();
+    let written = back.state["things"].as_array().unwrap_or(&empty);
+    let done = &mut back.done;
+    let mut new: Vec<(usize, Entity, String)> = everybody(world).into_iter().filter(|(one, _)| !back.there.contains(one))
+        .map(|(one, sort)| (depth(world, one), one, kind_of(world, one, &sort))).collect();
+    new.sort_by_key(|one| one.0);
+    let mut again: HashMap<(Option<usize>, String), Vec<usize>> = HashMap::new();
+    if !new.is_empty() {
+        for (number, thing) in written.iter().enumerate().filter(|(_, thing)| !thing["born"].is_string()) {
+            again.entry((thing["in"].as_u64().map(|number| number as usize), kind_in(thing))).or_default().push(number);
+        }
+    }
+    let mut touched: HashSet<usize> = HashSet::new();
+    for (_, one, kind) in new {
+        if world.get_entity(one).is_err() {
+            continue; // it went with the one it stood on
+        }
+        let above = above(world, one, &done.numbers);
+        let nearest = again.get(&(above, kind.clone())).and_then(|free| {
+            free.iter().copied().min_by(|a, b| apart(world, one, &written[*a], &done.shapes).total_cmp(&apart(world, one, &written[*b], &done.shapes)))
+        });
+        let Some(number) = nearest else {
+            // The player's guest had no such thing on him when he left.
+            if above.is_some() && back.same {
+                world.entity_mut(one).despawn();
+            } else {
+                back.there.insert(one);
+            }
+            continue;
+        };
+        again.get_mut(&(above, kind)).unwrap().retain(|free| *free != number);
+        if let Some(copy) = done.who[number].replace(one).filter(|copy| world.get_entity(*copy).is_ok()) {
+            // Whoever stands on the copy stands on this one now.
+            let on_it: Vec<Entity> = world.get::<Children>(copy).into_iter().flatten().copied().filter(|child| done.numbers.contains_key(child)).collect();
+            on_it.into_iter().for_each(|child| { world.entity_mut(child).insert(ChildOf(one)); });
+            world.entity_mut(copy).despawn();
+            done.numbers.remove(&copy);
+        }
+        done.numbers.insert(one, number);
+        back.there.insert(one);
+        touched.insert(number);
+    }
+    world.flush();
+    let now = world.change_tick();
+    let watched: HashSet<ComponentId> = [
+        world.components().component_id::<Transform>(), world.components().component_id::<Visibility>(), world.components().component_id::<Name>(),
+        world.components().component_id::<Mesh3d>(), world.components().component_id::<MeshMaterial3d<StandardMaterial>>(),
+        world.components().component_id::<DexTint>(), world.components().component_id::<DexAct>(), world.components().component_id::<DexGoal>(),
+        world.components().component_id::<DexAim>(), world.components().component_id::<DexEmitter>(), world.components().component_id::<DexLoop>(),
+    ].into_iter().flatten().collect();
+    let types = world.resource::<AppTypeRegistry>().clone();
+    world.resource_scope(|world, mut things: Mut<Things>| {
+        let types = types.read();
+        for (number, one) in done.who.iter().enumerate() {
+            let Some(is) = one.and_then(|one| world.get_entity(one).ok()) else { continue; };
+            let sort = sort_of(world, &mut things, is.archetype().id(), &types);
+            let own = written[number]["parts"].as_object().map_or(0, |parts| parts.keys().filter(|name| !name.starts_with('~')).count());
+            let changed = |id: ComponentId| is_newer(&is, id, back.since, now);
+            if own != sort.own.len() || sort.own.iter().any(|own| changed(own.id)) || is.archetype().iter_components().any(|id| watched.contains(&id) && changed(id)) {
+                touched.insert(number);
+            }
+        }
+    });
+    let which = |number: usize| touched.contains(&number);
+    for number in touched.iter().copied() {
+        if let Some(one) = done.who[number].filter(|one| world.get_entity(*one).is_ok()) {
+            show(world, one, &written[number], &done.shapes, &done.paints);
+        }
+    }
+    hang_together(world, written, &done.who, &which);
+    put_parts(world, written, &done.who, &which);
+    world.flush();
+    put_resources(world, &back.state["resources"], &back.state["light"], &done.who, Some(back.since));
+    set_the_dice(world, &back.state);
+    done.again = written.iter().zip(&done.who).filter_map(|(thing, one)| Some(((*one)?, thing["kind"].as_u64()? as usize))).collect();
+    back.since = world.increment_change_tick();
+}
+
+/// Who stands there twice, for a tester: somebody new just where one of the same kind stands that was there already.
+pub(crate) fn twice(world: &mut World, back: &Back) -> Vec<String> {
+    let empty = Vec::new();
+    let written = back.state["things"].as_array().unwrap_or(&empty);
+    let mut found = BTreeSet::new();
+    for (one, sort) in everybody(world).into_iter().filter(|(one, _)| !back.there.contains(one)) {
+        let (kind, above) = (kind_of(world, one, &sort), above(world, one, &back.done.numbers));
+        let on = |thing: &Value| thing["in"].as_u64().map(|number| number as usize) == above;
+        if written.iter().any(|thing| on(thing) && kind_in(thing) == kind && apart(world, one, thing, &back.done.shapes) < 0.05) {
+            let whose = above.and_then(|number| written[number]["parts"].as_object()?.keys().next().cloned());
+            let what = sort.own.first().map_or("a thing".to_string(), |own| own.name.to_string());
+            found.insert(whose.map_or(what.clone(), |whose| format!("{what} on {whose}")));
+        }
+    }
+    found.into_iter().collect()
+}
+
+/// The state is there again: is it what was written? What differs by name, for a tester.
+pub(crate) fn differs(world: &mut World, state: &Value, done: &Restored) -> Vec<String> {
+    let (text, _) = take(world, Much::All, Some(&done.numbers)).write();
+    let Ok(whole) = serde_json::from_str::<Value>(&text) else { return vec!["everything".into()]; };
+    let (mut found, mut found_too) = (BTreeSet::new(), BTreeSet::new());
+    let mut compare = |name: &str, then: &Value, now: &Value| {
+        let (Some(fields), Some(others)) = (then.as_object(), now.as_object()) else {
+            if then != now {
+                found.insert(name.to_string());
+            }
+            return;
+        };
+        found.extend(fields.iter().filter(|(field, value)| others.get(*field) != Some(value)).map(|(field, _)| format!("{name}.{field}")));
+        found.extend(others.keys().filter(|field| !fields.contains_key(*field)).map(|field| format!("{name}.{field}")));
+    };
+    for (name, value) in state["resources"].as_object().into_iter().flatten() {
+        compare(name, value, &whole["resources"][name]);
+    }
+    let empty = Vec::new();
+    let (then, now) = (state["things"].as_array().unwrap_or(&empty), whole["things"].as_array().unwrap_or(&empty));
+    for (one, other) in then.iter().zip(now) {
+        for (name, value) in one["parts"].as_object().into_iter().flatten() {
+            compare(name, value, &other["parts"][name]);
+        }
+        for name in ["look", "actor", "at", "in", "marks", "seen", "called", "lit"] {
+            compare(name, &one[name], &other[name]);
+        }
+        // The numbers may be other ones, what lies under them is the same.
+        for (name, all) in [("shape", "shapes"), ("paint", "paints")] {
+            let under = |state: &Value, thing: &Value| thing[name].as_u64().map_or(thing[name].clone(), |number| state[all][number as usize].clone());
+            if one[name] != other[name] && under(state, one) != under(&whole, other) || one[name].is_null() != other[name].is_null() {
+                found_too.insert(format!("the {name} of {}", one["parts"].as_object().and_then(|parts| parts.keys().next()).map_or("a thing", |name| name)));
+            }
+        }
+    }
+    if then.len() != now.len() {
+        found.insert(format!("{} things instead of {}", now.len(), then.len()));
+    }
+    found.extend(found_too);
+    found.into_iter().collect()
+}
+
+/// Some moments later, when the systems of the game have seen them: what is still not on the things that were made again, though it was
+/// on them before. Only a system of the game can give them a part of a package, or somebody who listens to them.
+pub(crate) fn lacks(world: &World, again: &[(Entity, usize)], state_kinds: &Value) -> Vec<String> {
+    let mut found = BTreeSet::new();
+    for (one, kind) in again {
+        let (Ok(is), Some(had)) = (world.get_entity(*one), state_kinds[*kind].as_array()) else { continue; };
+        let now: HashSet<String> = is.archetype().iter_components().filter_map(|part| world.components().get_info(part)).map(|info| info.name().to_string()).collect();
+        let own = is.archetype().iter_components().filter_map(|part| world.components().get_info(part)).map(|info| info.name().to_string()).find(|name| is_own(name));
+        let who = own.as_deref().map_or("a thing", |name| path_of(name).rsplit("::").next().unwrap_or(name)).to_string();
+        for name in had.iter().filter_map(Value::as_str).filter(|name| !now.contains(*name)) {
+            found.insert(format!("{who} without {}", if name.contains("ObservedBy") { "its observer" } else { name.rsplit("::").next().unwrap_or(name) }));
+        }
+    }
+    found.into_iter().collect()
+}
+
+/// Everything of the game's own that outlives a round, as text: what a game is before anybody has played.
+pub(crate) fn resources(world: &mut World) -> Value {
+    let (text, _) = take(world, Much::Resources, None).write();
+    serde_json::from_str::<Value>(&text).map(|mut all| all["resources"].take()).unwrap_or(Value::Null)
+}

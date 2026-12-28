@@ -1,0 +1,180 @@
+//! The pointer of the mouse, and a player who turns to another window.
+//!
+//! While a page is open the pointer is there and free, whatever the game has made of it. While a round goes on it is as the
+//! game wants it; when the mouse turns the view (hud.json says so) the host catches and hides it, unless one looks at the
+//! world from above. Whoever goes to another window finds the round in its pause.
+//!
+//! All this is only for a game that hands its rounds over (flow.rs). A test never catches the mouse of whoever works at this
+//! computer, and plays on in a window nobody looks at; GET /state says under "pointer" what a player would have.
+
+use bevy::prelude::*;
+use bevy::window::{CursorGrabMode, CursorOptions, PrimaryWindow, WindowFocused};
+
+use crate::flow::{settle, DexFlow};
+use crate::hud::Hud;
+use crate::hud_spec::Spec;
+
+/// Who looks down more steeply than this when the round begins plays from above, and points at things.
+const FROM_ABOVE: f32 = -0.6;
+
+#[derive(Resource)]
+struct Manners {
+    /// The mouse turns the view of this game.
+    catches: bool,
+    /// It is a player who looks away, or a test that wants to see what a player sees.
+    waits: bool,
+    test: bool,
+}
+
+/// After the game has said whether the host does this. `as_made`: a film or a photo.
+pub fn plugin(app: &mut App, nobody_plays: bool, as_made: bool) {
+    if as_made || !app.world().resource::<DexFlow>().handed_over() {
+        return;
+    }
+    let catches = app.world().resource::<Hud>().spec.as_ref().is_some_and(turns_the_view);
+    app.insert_resource(Manners { catches, waits: !nobody_plays || crate::program::seen_by_a_player(), test: nobody_plays })
+        .add_systems(PostUpdate, (look_away.before(settle), hold.after(settle)));
+}
+
+/// The mouse alone turns the view, without a button held down: then no pointer is needed in play.
+fn turns_the_view(spec: &Spec) -> bool {
+    const BUTTONS: [&str; 18] = ["hold", "drag", "button", "click", "wheel", "left", "right", "middle", "edge", "halt", "zieh",
+                                 "gedr\u{fc}ckt", "taste", "rad", "link", "recht", "mitt", "rand"];
+    spec.settings.is_some_and(|(view, _)| view) && spec.controls.iter().any(|(key, _)| {
+        let key = key.to_lowercase();
+        (key.contains("mouse") || key.contains("maus")) && !BUTTONS.iter().any(|word| key.contains(word))
+    })
+}
+
+/// The phone rings: the round waits.
+fn look_away(
+    manners: Res<Manners>,
+    mut looks: MessageReader<WindowFocused>,
+    windows: Query<(), With<PrimaryWindow>>,
+    mut flow: ResMut<DexFlow>,
+    mut hud: ResMut<Hud>,
+) {
+    let away = looks.read().filter(|look| windows.contains(look.window)).last().is_some_and(|look| !look.focused);
+    if away && manners.waits {
+        flow.pause(&mut hud);
+    }
+}
+
+fn hold(
+    manners: Res<Manners>,
+    mut flow: ResMut<DexFlow>,
+    mut hud: ResMut<Hud>,
+    mut pointers: Query<&mut CursorOptions, With<PrimaryWindow>>,
+    cameras: Query<&GlobalTransform, With<Camera3d>>,
+    mut own: Local<Option<(bool, CursorGrabMode)>>,
+) {
+    // A conversation in the middle of a round has answers one can click.
+    let asked = hud.hots.iter().any(|hot| hot.place.is_some());
+    let ahead = hud.caught || cameras.iter().any(|camera| camera.forward().y > FROM_ABOVE);
+    let caught = manners.catches && !flow.waits() && !asked && ahead;
+    let Ok(mut pointer) = pointers.single_mut() else { return; };
+    let now = (pointer.visible, pointer.grab_mode);
+    let wanted = match (manners.catches, flow.waits()) {
+        (true, _) if caught => (false, if manners.test { CursorGrabMode::None } else { CursorGrabMode::Locked }),
+        (true, _) => (true, CursorGrabMode::None),
+        (false, true) => {
+            own.get_or_insert(now);
+            (true, CursorGrabMode::None)
+        }
+        // As the game had it before the page.
+        (false, false) => own.take().unwrap_or(now),
+    };
+    if wanted != now {
+        (pointer.visible, pointer.grab_mode) = wanted;
+    }
+    if hud.caught != caught {
+        hud.caught = caught;
+    }
+    let told = if caught { "caught" } else if wanted.0 { "free" } else { "hidden" };
+    if flow.pointer != told {
+        flow.pointer = told;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const PAGES: &str = r#"{"settings":{"view":true},"controls":[["WASD","Walk"],["KEY","Look around"]],"screens":{
+        "main_menu":{"title":"T","items":[{"id":"start","type":"button","text":"Start"}]},
+        "pause":{"title":"P","items":[{"id":"resume","type":"button","text":"Resume","back":true}]}}}"#;
+
+    /// A round goes on in a game whose view turns with `key`.
+    fn game(key: &str, test: bool) -> App {
+        seen_from(Vec3::new(0.0, 2.0, 5.0), key, test)
+    }
+
+    fn seen_from(eye: Vec3, key: &str, test: bool) -> App {
+        let spec = Spec::parse(&PAGES.replace("KEY", key)).unwrap();
+        let mut app = App::new();
+        app.world_mut().spawn((Camera3d::default(), GlobalTransform::from(Transform::from_translation(eye).looking_at(Vec3::ZERO, Vec3::X))));
+        app.add_message::<WindowFocused>().init_resource::<DexFlow>().init_resource::<Hud>()
+            .insert_resource(Manners { catches: turns_the_view(&spec), waits: !test, test })
+            .add_systems(Update, (look_away, hold).chain());
+        app.world_mut().spawn((Window::default(), CursorOptions::default(), PrimaryWindow));
+        app.world_mut().resource_mut::<Hud>().begin(spec);
+        turn(&mut app, DexFlow::play);
+        app
+    }
+
+    fn turn(app: &mut App, work: fn(&mut DexFlow, &mut Hud)) {
+        app.world_mut().resource_scope(|world, mut flow: Mut<DexFlow>| work(&mut flow, &mut world.resource_mut::<Hud>()));
+        app.update();
+    }
+
+    fn pointer(app: &mut App) -> (bool, CursorGrabMode) {
+        let pointer = app.world_mut().query::<&CursorOptions>().single(app.world()).unwrap();
+        (pointer.visible, pointer.grab_mode)
+    }
+
+    #[test]
+    fn the_pointer_is_caught_in_play_and_free_on_a_page() {
+        let mut app = game("Mouse", false);
+        assert_eq!((pointer(&mut app), app.world().resource::<Hud>().caught), ((false, CursorGrabMode::Locked), true));
+        turn(&mut app, DexFlow::pause);
+        assert_eq!((pointer(&mut app), app.world().resource::<Hud>().caught), ((true, CursorGrabMode::None), false));
+        turn(&mut app, DexFlow::play);
+        assert_eq!(pointer(&mut app).1, CursorGrabMode::Locked);
+        // A test must not take the mouse away from whoever works here.
+        assert_eq!(pointer(&mut game("Mouse", true)).1, CursorGrabMode::None);
+        // Who holds a button to turn the view needs the pointer for everything else.
+        for key in ["Hold right mouse and drag", "Rechte Maustaste halten", "Q/E"] {
+            assert_eq!(pointer(&mut game(key, false)), (true, CursorGrabMode::None), "{key}");
+        }
+        // From above the pointer shows where something is to happen, whatever the list of keys says.
+        assert_eq!(pointer(&mut seen_from(Vec3::Y * 20.0, "Mouse", false)), (true, CursorGrabMode::None));
+    }
+
+    #[test]
+    fn a_pointer_the_game_hides_itself_is_there_on_every_page() {
+        let mut app = game("Q/E", false);
+        app.world_mut().query::<&mut CursorOptions>().single_mut(app.world_mut()).unwrap().visible = false;
+        app.update();
+        assert!(!pointer(&mut app).0, "in play it is as the game wants it");
+        turn(&mut app, DexFlow::pause);
+        assert!(pointer(&mut app).0, "a menu nobody can point at");
+        turn(&mut app, DexFlow::play);
+        assert!(!pointer(&mut app).0);
+    }
+
+    #[test]
+    fn whoever_looks_away_finds_the_round_in_its_pause() {
+        let mut app = game("Mouse", false);
+        let window = app.world_mut().query_filtered::<Entity, With<PrimaryWindow>>().single(app.world()).unwrap();
+        for (test, waits) in [(false, true), (true, false)] {
+            app.world_mut().resource_mut::<Manners>().waits = !test;
+            turn(&mut app, DexFlow::play);
+            app.world_mut().write_message(WindowFocused { window, focused: true });
+            app.update();
+            assert!(!app.world().resource::<DexFlow>().waits());
+            app.world_mut().write_message(WindowFocused { window, focused: false });
+            app.update();
+            assert_eq!(app.world().resource::<DexFlow>().waits(), waits);
+        }
+    }
+}

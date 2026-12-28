@@ -1,0 +1,19 @@
+[package]
+name = "{{package_name}}"
+version = "0.1.0"
+edition = "2021"
+
+[[bin]]
+name = "{{crate_name}}"
+path = "src/main.rs"
+
+[profile.release]
+incremental = true
+
+[dependencies]
+bevy = { version = "{{bevy_version}}", default-features = false, features = [
+    "3d", "ui", "png", "jpeg", "bevy_audio", "mp3", "wav", "vorbis", "debug",
+] }
+# In the engine already (its pictures need it): opens the pieces of the closed file.
+flate2 = { version = "1.1", default-features = false }
+serde_json = "1"

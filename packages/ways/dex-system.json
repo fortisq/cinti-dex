@@ -1,0 +1,12 @@
+{
+  "name": "ways",
+  "called": {
+    "en": "finding the way for people and vehicles",
+    "de": "den Weg finden für Leute und Fahrzeuge"
+  },
+  "what": "Movement on the ground for tanks, cars, soldiers, townspeople, animals, zombies, companions: finds ways round obstacles, gives a group places at its goal, queues at bridges and doors, steps aside, follows, avoids, wanders, patrols, and says why when somebody is stuck.",
+  "crate": "dex_ways",
+  "crate_path": "crates/dex_ways",
+  "licence": "Own work",
+  "look": "any"
+}

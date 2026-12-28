@@ -1,0 +1,314 @@
+//! What one sees of the first minute: the lettering of the name, the page of the loading, and how the title arrives.
+//! `game_title.py` has made the lettering and the picture (assets/title); title.rs says when what is shown.
+
+use bevy::asset::RenderAssetUsages;
+use bevy::image::{CompressedImageFormats, ImageAddressMode, ImageSampler, ImageSamplerDescriptor, ImageType};
+use bevy::prelude::*;
+use serde_json::Value;
+use std::path::{Path, PathBuf};
+
+use crate::closed;
+use crate::hud::Hud;
+use crate::hud_paint::{boxed, Pen, Sheet, SMALL};
+use crate::hud_spec::Anchor;
+
+/// After so long all of the title is there. Any key ends it sooner.
+pub(crate) const OPENING_SECONDS: f32 = 1.5;
+
+// ---------------------------------------------------------------------------
+// The pictures
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug)]
+pub struct Piece {
+    file: PathBuf,
+    pub image: Handle<Image>,
+    /// Design pixels.
+    pub size: Vec2,
+}
+
+/// What lies in assets/title. All of it may be missing.
+#[derive(Clone, Debug, Default)]
+pub struct Art {
+    /// What the lettering says: a game that gives its title page another name gets plain letters.
+    says: String,
+    name: Option<Piece>,
+    /// Where the letters stand in that picture; around them is their shade.
+    ink: Rect,
+    picture: Option<Piece>,
+    ground: Option<Srgba>,
+    maker: String,
+}
+
+impl Art {
+    /// `hud`: the folder assets/hud; the other one lies beside it.
+    pub fn read(hud: &Path) -> Art {
+        let folder = hud.with_file_name("title");
+        let told: Value = closed::read_text(&folder.join("title.json")).ok()
+            .and_then(|text| serde_json::from_str(&text).ok()).unwrap_or_default();
+        let numbers = |key: &str| -> Vec<f32> {
+            told[key].as_array().into_iter().flatten().filter_map(|number| Some(number.as_f64()? as f32)).collect()
+        };
+        let piece = |key: &str, size: Vec2| {
+            let file = folder.join(Path::new(told[key].as_str()?).file_name()?);
+            (closed::is_file(&file) && size.min_element() >= 1.0).then(|| Piece { file, image: Handle::default(), size })
+        };
+        let word = |key: &str| told[key].as_str().unwrap_or_default().to_string();
+        let (size, ink) = (numbers("size"), numbers("ink"));
+        let name = match (&size[..], &ink[..]) {
+            (&[wide, high], &[_, _, across, down]) if across >= 1.0 && down >= 1.0 => piece("name_file", Vec2::new(wide, high)),
+            _ => None,
+        };
+        Art {
+            says: word("name"),
+            ink: if name.is_some() { boxed(ink[0], ink[1], ink[2], ink[3]) } else { Rect::default() },
+            name,
+            picture: piece("picture_file", Vec2::new(1920.0, 1080.0)),
+            ground: Srgba::hex(word("ground")).ok(),
+            maker: word("maker"),
+        }
+    }
+
+    pub fn load(&mut self, images: &mut Assets<Image>) {
+        if let Some(name) = self.name.as_mut() {
+            match crate::hud_skin::picture(&name.file, false) {
+                Some(image) => name.image = images.add(image),
+                None => self.name = None,
+            }
+        }
+        if let Some(picture) = self.picture.as_mut() {
+            match whole(&picture.file) {
+                Some(image) => {
+                    picture.size = image.size_f32();
+                    picture.image = images.add(image);
+                }
+                None => self.picture = None,
+            }
+        }
+    }
+}
+
+/// Read at once and not through the asset server: it has to be there in the very first picture.
+fn whole(file: &Path) -> Option<Image> {
+    let kind = file.extension()?.to_str()?;
+    let sampler = ImageSampler::Descriptor(ImageSamplerDescriptor {
+        address_mode_u: ImageAddressMode::ClampToEdge, address_mode_v: ImageAddressMode::ClampToEdge,
+        ..ImageSamplerDescriptor::linear()
+    });
+    Image::from_buffer(&closed::read(file).ok()?, ImageType::Extension(kind), CompressedImageFormats::NONE, true, sampler,
+                       RenderAssetUsages::RENDER_WORLD).ok()
+}
+
+/// The name of the game as lettering, no larger than this room. `None`: there is none that says this.
+pub(crate) struct Lettering {
+    image: Handle<Image>,
+    size: Vec2,
+    ink: Rect,
+    fit: f32,
+}
+
+impl Lettering {
+    pub(crate) fn of(sheet: &Sheet, hud: &Hud, title: &str, room: Vec2) -> Option<Lettering> {
+        let art = &sheet.skin.title;
+        let same = title.split_whitespace().map(str::to_lowercase).eq(art.says.split_whitespace().map(str::to_lowercase));
+        let name = art.name.as_ref().filter(|_| same && hud.has_lettering())?;
+        let fit = (room / art.ink.size()).min_element().min(1.0);
+        Some(Lettering { image: name.image.clone(), size: name.size, ink: art.ink, fit })
+    }
+
+    pub(crate) fn high(&self) -> f32 {
+        self.ink.height() * self.fit
+    }
+
+    /// The letters begin at x and y; `swell`: so much larger, around their middle.
+    pub(crate) fn paint(&self, sheet: &mut Sheet, x: f32, y: f32, swell: f32) {
+        let place = boxed(x - self.ink.min.x * self.fit, y - self.ink.min.y * self.fit, self.size.x * self.fit, self.size.y * self.fit);
+        let middle = Vec2::new(x, y) + self.ink.size() * self.fit / 2.0;
+        let place = Rect { min: middle + (place.min - middle) * swell, max: middle + (place.max - middle) * swell };
+        sheet.whole_picture(&self.image, place, 1.0);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The page of the loading
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug, Default)]
+pub struct Loading {
+    /// How much is there, 0 to 1, as the line shows it: it never goes back.
+    pub part: f32,
+    /// 1: nothing of the game is seen. Then it melts away.
+    pub solid: f32,
+    pub age: f32,
+    /// Which of the keys of the game it tells about.
+    pub tip: usize,
+}
+
+impl Loading {
+    pub(crate) fn begin() -> Loading {
+        let tip = std::time::UNIX_EPOCH.elapsed().map_or(0, |time| time.as_secs() as usize / 5);
+        Loading { solid: 1.0, tip, ..default() }
+    }
+}
+
+/// The picture alone, over the whole screen.
+pub(crate) fn paint_picture(sheet: &mut Sheet, solid: f32) {
+    let size = sheet.size;
+    let ground = sheet.skin.title.ground.unwrap_or_else(|| sheet.dark());
+    sheet.fill(boxed(0.0, 0.0, size.x, size.y), ground.with_alpha(solid), 0.0);
+    if let Some(Piece { image, size: own, .. }) = sheet.skin.title.picture.clone() {
+        let covers = own * (size / own).max_element();
+        sheet.whole_picture(&image, Rect::from_center_size(size / 2.0, covers), solid);
+    }
+}
+
+/// What is worth reading while one waits: how to play. "Esc Pause" everybody knows, and one word alone explains little.
+fn tips(controls: &[(String, String)]) -> Vec<&(String, String)> {
+    let useful: Vec<_> = controls.iter().filter(|(key, _)| !key.to_lowercase().starts_with("esc")).collect();
+    let told: Vec<_> = useful.iter().copied().filter(|(_, what)| what.trim().contains(' ')).collect();
+    if told.is_empty() { useful } else { told }
+}
+
+pub(crate) fn paint_loading(sheet: &mut Sheet, hud: &Hud, loading: &Loading) {
+    paint_picture(sheet, 1.0);
+    let (left, foot) = (crate::hud_menu::left_edge(sheet), sheet.size.y - 66.0);
+    let wide = sheet.size.x - 2.0 * left;
+    sheet.fade = (loading.age / 0.35).clamp(0.0, 1.0);
+    crate::hud_menu::name_on_title(sheet, hud);
+    sheet.begin("loading", "loading", Anchor::new(-1, 1), boxed(left, foot - 70.0, wide, 74.0));
+    let (bright, y) = (sheet.on_world("text"), foot - 44.0);
+    let maker = sheet.skin.title.maker.clone();
+    let pen = Pen::new(SMALL, bright.with_alpha(0.75)).right().room(wide * 0.35);
+    sheet.write(left + wide, y, &maker, pen);
+    let keys = tips(hud.spec.as_ref().map(|spec| &spec.controls[..]).unwrap_or_default());
+    if let Some((key, what)) = keys.get(loading.tip % keys.len().max(1)) {
+        let used = sheet.key(left, y, key);
+        sheet.write(left + used + 14.0, y, what, Pen::new(24.0, bright).room(wide * 0.6 - used));
+    }
+    sheet.fill(boxed(left, foot, wide, 4.0), bright.with_alpha(0.22), 2.0);
+    let there = sheet.glowing("accent");
+    sheet.fill(boxed(left, foot, wide * loading.part.clamp(0.0, 1.0), 4.0), there, 2.0);
+    sheet.fade = 1.0;
+}
+
+// ---------------------------------------------------------------------------
+// The arrival
+// ---------------------------------------------------------------------------
+
+/// How far a part of the title has arrived, 0 to 1: the name first, then line after line.
+pub(crate) fn arrived(hud: &Hud, line: usize) -> f32 {
+    let Some(time) = hud.opening else { return 1.0; };
+    let part = ((time - 0.45 - 0.09 * line as f32) / 0.30).clamp(0.0, 1.0);
+    1.0 - (1.0 - part).powi(3)
+}
+
+/// The name breathes in once when the picture melts away.
+pub(crate) fn swell(hud: &Hud) -> f32 {
+    let part = (hud.opening.unwrap_or(9.0) / 0.8).clamp(0.0, 1.0);
+    1.0 + 0.035 * (part * std::f32::consts::PI).sin()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use crate::hud_skin::Skin;
+    use crate::hud_spec::Spec;
+    use serde_json::json;
+
+    fn hud(controls: Value) -> Hud {
+        let spec = json!({"schema": "dex-hud/1", "play": [], "controls": controls, "screens": {"main_menu": {"title": "Über den Wolken",
+            "line": "Fly", "items": [{"id": "start", "type": "button", "text": "Start"}, {"id": "quit", "type": "button", "text": "Quit"}]}}});
+        let mut hud = Hud::default();
+        hud.begin(Spec::parse(&spec.to_string()).unwrap());
+        hud.guided = true;
+        hud.screen("main_menu");
+        hud.settle();
+        hud
+    }
+
+    #[test]
+    fn the_tip_says_how_to_play() {
+        let all = |rows: &[(&str, &str)]| rows.iter().map(|(key, what)| (key.to_string(), what.to_string())).collect::<Vec<_>>();
+        let rows = all(&[("Right click", "Drive there"), ("X", "Stop"), ("Esc", "Open the menu"), ("Wheel", "Come closer")]);
+        assert_eq!(tips(&rows).iter().map(|(key, _)| key.as_str()).collect::<Vec<_>>(), ["Right click", "Wheel"]);
+        assert_eq!(tips(&all(&[("X", "Stop"), ("Esc", "Pause")])).len(), 1);
+        assert!(tips(&all(&[("Esc", "Pause")])).is_empty());
+    }
+
+    fn skin() -> Skin {
+        let mut skin = Skin::read(Path::new("nowhere/hud"), &default());
+        let piece = |wide: f32, high: f32| Some(Piece { file: default(), image: Handle::default(), size: Vec2::new(wide, high) });
+        skin.title = Art { says: "über  den WOLKEN".into(), name: piece(900.0, 300.0), ink: boxed(20.0, 15.0, 850.0, 250.0), picture: piece(1920.0, 1080.0),
+                           ground: None, maker: "Somebody".into() };
+        skin
+    }
+
+    fn painted(hud: &Hud, skin: &Skin, size: Vec2) -> (Vec<String>, Vec<Rect>, usize) {
+        let sheet = crate::hud_draw::paint(hud, skin, size, 1.0, &[], &[]);
+        let pictures = sheet.drawings.iter().filter(|one| matches!(one.ink, crate::hud_paint::Ink::Picture { .. })).map(|one| one.rect).collect();
+        (sheet.seen.texts.iter().map(|text| text.shown.clone()).collect(), pictures, sheet.hots.len())
+    }
+
+    #[test]
+    fn the_name_is_lettering_only_where_the_host_has_the_title() {
+        let (skin, size, mut hud) = (skin(), Vec2::new(1920.0, 1080.0), hud(json!([])));
+        let (words, pictures, hots) = painted(&hud, &skin, size);
+        assert!(!words.iter().any(|word| word.to_lowercase().contains("wolken")) && words.contains(&"Fly".to_string()), "{words:?}");
+        assert_eq!((pictures.len(), hots), (1, 2));
+        // The game has written another title: plain letters say what it is.
+        hud.title("main_menu", "Something else");
+        assert!(painted(&hud, &skin, size).0.iter().any(|word| word.eq_ignore_ascii_case("something else")));
+        // A game that draws its rounds itself keeps the title it had.
+        hud.title("main_menu", "Über den Wolken");
+        hud.guided = false;
+        let (words, pictures, _) = painted(&hud, &skin, size);
+        assert!(words.iter().any(|word| word.to_lowercase() == "über den wolken") && pictures.is_empty(), "{words:?}");
+    }
+
+    #[test]
+    fn the_name_stands_on_the_page_of_the_loading_where_the_title_has_it() {
+        let (skin, mut hud) = (skin(), hud(json!([["WASD", "Fly"], ["Space", "Land"]])));
+        for size in [Vec2::new(1920.0, 1080.0), Vec2::new(2520.0, 1080.0), Vec2::new(1920.0, 1440.0)] {
+            hud.loading = None;
+            let title = painted(&hud, &skin, size).1[0];
+            hud.loading = Some(Loading { solid: 1.0, part: 0.5, age: 1.0, tip: 3 });
+            let (words, pictures, hots) = painted(&hud, &skin, size);
+            assert_eq!(pictures[1], title, "it must not jump when the page melts away");
+            assert!(pictures[0].min.cmple(Vec2::splat(0.01)).all() && pictures[0].max.cmpge(size - 0.01).all(), "the picture covers all: {:?}", pictures[0]);
+            assert!(words.contains(&"Land".to_string()) && words.contains(&"Somebody".to_string()), "{words:?}");
+            assert_eq!(hots, 0, "nothing can be clicked that is not seen");
+        }
+    }
+
+    #[test]
+    fn the_buttons_arrive_one_after_the_other_and_then_all_of_them_are_there() {
+        let mut hud = hud(json!([]));
+        assert_eq!((arrived(&hud, 0), arrived(&hud, 7), swell(&hud)), (1.0, 1.0, 1.0));
+        hud.opening = Some(0.0);
+        assert_eq!((arrived(&hud, 0), swell(&hud)), (0.0, 1.0));
+        assert!(hud.comes_as_a_surprise(), "Enter must not press what nobody has seen");
+        hud.opening = Some(0.6);
+        assert!(arrived(&hud, 0) > arrived(&hud, 1) && arrived(&hud, 3) == 0.0);
+        hud.opening = Some(OPENING_SECONDS);
+        assert!((0..8).all(|line| arrived(&hud, line) == 1.0));
+    }
+
+    #[test]
+    fn files_that_are_missing_or_broken_are_no_problem() {
+        let home = std::env::temp_dir().join(format!("dex-title-{}", std::process::id()));
+        fs::create_dir_all(home.join("title")).unwrap();
+        let read = || Art::read(&home.join("hud"));
+        assert!(read().name.is_none() && read().picture.is_none());
+        for text in ["{oops", "[1]", r#"{"name_file": "name.png", "size": [1], "ink": "x"}"#, r#"{"name_file": "name.png", "size": [9, 9], "ink": [0, 0, 9, 9]}"#] {
+            fs::write(home.join("title/title.json"), text).unwrap();
+            assert!(read().name.is_none(), "{text}");
+        }
+        fs::write(home.join("title/name.png"), b"no picture").unwrap();
+        let mut art = read();
+        assert!(art.name.is_some());
+        art.load(&mut Assets::default());
+        assert!(art.name.is_none(), "a broken file: plain letters");
+        fs::remove_dir_all(&home).unwrap();
+    }
+}

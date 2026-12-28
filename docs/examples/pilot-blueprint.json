@@ -1,0 +1,1729 @@
+{
+  "schema": "cinti-dex.game-blueprint/1",
+  "revision": 1,
+  "parent_revision": null,
+  "status": "approved",
+  "created_at": "2026-11-21T02:00:00Z",
+  "updated_at": "2026-11-21T04:10:00Z",
+  "approved_at": "2026-11-21T04:15:00Z",
+  "approved_by": "Studio Owner",
+  "ownership": {
+    "identity": "Studio Owner",
+    "engine": "Technical Director",
+    "game": "Game Designer",
+    "art": "Art Director",
+    "assets": "Technical Artist",
+    "production": "Producer",
+    "custom": "Studio Owner",
+    "generated_assets": "Technical Artist",
+    "releases": "Producer",
+    "reports": "Producer"
+  },
+  "identity": {
+    "name": "Outpost 7",
+    "working_title": "Courtyard Outpost",
+    "studio": "Cinti Labs",
+    "brand": {
+      "name": "Cinti Labs",
+      "logo_ref": "docs/references/REF-006-studio-mark.png"
+    },
+    "logline": "A lone ranger reopens a forest outpost, proving the full production chain in one compact third-person RPG slice.",
+    "pitch": "A small, authored third-person RPG slice used as the first full-chain reference for Cinti DEX: DEX casting, generated assets, Blender normalisation, a Unity kit, an autonomous harness, milestone reports, and a packaged release.",
+    "audience": "Action-RPG players who enjoy compact, readable combat spaces.",
+    "pillars": [
+      {
+        "id": "P-01",
+        "title": "Readable combat",
+        "description": "Every attack, hit, and death is legible at a glance with strong silhouettes and clear timing."
+      },
+      {
+        "id": "P-02",
+        "title": "Authored world",
+        "description": "No untextured primitives or raw AI geometry reach the build; every asset passes normalisation and review."
+      },
+      {
+        "id": "P-03",
+        "title": "Honest production",
+        "description": "Target versus current, placeholders, spend, and gaps are always visible in the project HQ."
+      }
+    ]
+  },
+  "engine": {
+    "name": "unity",
+    "version": "6000.0.32f1",
+    "render_pipeline": "URP",
+    "language": "C#",
+    "server_stack": "none",
+    "adapter_version": "0.1.0",
+    "mcp_profile": "unity-mcp-local",
+    "toolchain": {
+      "unity": "6000.0.32f1",
+      "dotnet": "8.0.404",
+      "blender": "4.3.2",
+      "node": "22.11.0",
+      "python": "3.12.7"
+    }
+  },
+  "game": {
+    "genres": [
+      "action_rpg",
+      "third_person"
+    ],
+    "perspective": "third_person",
+    "players": {
+      "mode": "single",
+      "scale": "1 player",
+      "min_players": 1,
+      "max_players": 1
+    },
+    "loops": [
+      {
+        "id": "L-01",
+        "name": "Explore",
+        "description": "Move through the outpost courtyard and forest edge, reading the space and finding interactables.",
+        "core": true
+      },
+      {
+        "id": "L-02",
+        "name": "Fight",
+        "description": "Engage one enemy type with a light attack, hit reaction, and death loop.",
+        "core": true
+      },
+      {
+        "id": "L-03",
+        "name": "Resolve",
+        "description": "Complete a single objective and see the world acknowledge it.",
+        "core": false
+      }
+    ],
+    "features": [
+      {
+        "id": "F-001",
+        "name": "Player locomotion and camera",
+        "description": "Third-person movement with a follow camera, walk/run, and turn-in-place.",
+        "design_note": "Character controller uses a capsule and camera boom; input via Unity Input System. Target speed 3.2 m/s walk, 6.0 m/s run.",
+        "owner": "Gameplay",
+        "priority": "must",
+        "status": "verified",
+        "milestone_id": "M-01",
+        "acceptance_test_ids": [
+          "T-001",
+          "T-002"
+        ],
+        "asset_ids": [
+          "AST-char-ranger",
+          "AST-anim-locomotion"
+        ],
+        "reference_ids": [
+          "REF-001"
+        ],
+        "level_ids": [
+          "LVL-outpost"
+        ],
+        "design_brief_id": "BRIEF-F-001",
+        "design_brief_revision": 1,
+        "design_skills": [
+          "unity-csharp-scripting",
+          "camera-systems"
+        ],
+        "design_brief_source": "manual"
+      },
+      {
+        "id": "F-002",
+        "name": "Melee attack",
+        "description": "One light attack with wind-up, hit window, recovery, and hit-stop.",
+        "design_note": "Attack is a 0.55 s clip with a 0.18-0.30 s hit window. Damage is applied once per swing using an overlap sphere.",
+        "owner": "Gameplay",
+        "priority": "must",
+        "status": "verified",
+        "milestone_id": "M-02",
+        "acceptance_test_ids": [
+          "T-003"
+        ],
+        "asset_ids": [
+          "AST-weapon-sword",
+          "AST-anim-attack",
+          "AST-audio-hit"
+        ],
+        "reference_ids": [
+          "REF-002"
+        ],
+        "level_ids": [
+          "LVL-outpost"
+        ],
+        "design_brief_id": "BRIEF-F-002",
+        "design_brief_revision": 1,
+        "design_skills": [
+          "unity-csharp-scripting",
+          "game-feel"
+        ],
+        "design_brief_source": "manual"
+      },
+      {
+        "id": "F-003",
+        "name": "Interact",
+        "description": "Context prompt and interaction with the supply crate and outpost banner.",
+        "design_note": "A trigger volume shows a prompt; E interacts once. Interaction raises the quest state to 'supplies found'.",
+        "owner": "Gameplay",
+        "priority": "must",
+        "status": "verified",
+        "milestone_id": "M-01",
+        "acceptance_test_ids": [
+          "T-004"
+        ],
+        "asset_ids": [
+          "AST-env-crate",
+          "AST-ui-quest-marker"
+        ],
+        "reference_ids": [
+          "REF-003"
+        ],
+        "level_ids": [
+          "LVL-outpost"
+        ],
+        "design_brief_id": "BRIEF-F-003",
+        "design_brief_revision": 1,
+        "design_skills": [
+          "unity-csharp-scripting",
+          "game-ui-ux"
+        ],
+        "design_brief_source": "manual"
+      },
+      {
+        "id": "F-004",
+        "name": "Enemy damage and death",
+        "description": "One wolf enemy with health, hit reaction, aggro, attack, and death.",
+        "design_note": "Wolf has 60 HP, 10 damage bite, 6 m aggro radius, and a 1.4 s attack cooldown. Death plays a 1.2 s clip and disables the controller.",
+        "owner": "Gameplay",
+        "priority": "must",
+        "status": "verified",
+        "milestone_id": "M-02",
+        "acceptance_test_ids": [
+          "T-005"
+        ],
+        "asset_ids": [
+          "AST-enemy-wolf",
+          "AST-audio-hit"
+        ],
+        "reference_ids": [
+          "REF-004"
+        ],
+        "level_ids": [
+          "LVL-outpost"
+        ],
+        "design_brief_id": "BRIEF-F-004",
+        "design_brief_revision": 1,
+        "design_skills": [
+          "unity-csharp-scripting",
+          "game-ai"
+        ],
+        "design_brief_source": "manual"
+      },
+      {
+        "id": "F-005",
+        "name": "Quest objective",
+        "description": "A single objective: recover the outpost supplies and return to the banner.",
+        "design_note": "Two-state quest: 'Find the supplies' -> 'Return to the banner'. Completion updates the HUD and writes the save state.",
+        "owner": "Design",
+        "priority": "must",
+        "status": "verified",
+        "milestone_id": "M-02",
+        "acceptance_test_ids": [
+          "T-006"
+        ],
+        "asset_ids": [
+          "AST-ui-quest-marker"
+        ],
+        "reference_ids": [
+          "REF-003"
+        ],
+        "level_ids": [
+          "LVL-outpost"
+        ],
+        "design_brief_id": "BRIEF-F-005",
+        "design_brief_revision": 1,
+        "design_skills": [
+          "unity-scriptableobjects",
+          "rpg"
+        ],
+        "design_brief_source": "manual"
+      },
+      {
+        "id": "F-006",
+        "name": "HUD",
+        "description": "Health, quest objective, and interaction prompt.",
+        "design_note": "HUD is diegetic-adjacent: thin framed bars, no numbers, strong contrast against forest backgrounds. Must respect 16:9 and 16:10.",
+        "owner": "UI",
+        "priority": "must",
+        "status": "verified",
+        "milestone_id": "M-01",
+        "acceptance_test_ids": [
+          "T-007"
+        ],
+        "asset_ids": [
+          "AST-ui-hud-frame"
+        ],
+        "reference_ids": [
+          "REF-005"
+        ],
+        "level_ids": [
+          "LVL-outpost"
+        ],
+        "design_brief_id": "BRIEF-F-006",
+        "design_brief_revision": 1,
+        "design_skills": [
+          "game-ui-ux"
+        ],
+        "design_brief_source": "manual"
+      },
+      {
+        "id": "F-007",
+        "name": "Pause and menu panel",
+        "description": "Pause, resume, and quit-to-desktop panel.",
+        "design_note": "Pause uses unscaled time; the panel traps focus and restores the previous selection on resume.",
+        "owner": "UI",
+        "priority": "should",
+        "status": "implemented",
+        "milestone_id": "M-02",
+        "acceptance_test_ids": [
+          "T-008"
+        ],
+        "asset_ids": [
+          "AST-ui-panel"
+        ],
+        "reference_ids": [
+          "REF-005"
+        ],
+        "level_ids": [
+          "LVL-outpost"
+        ],
+        "design_brief_id": "BRIEF-F-007",
+        "design_brief_revision": 1,
+        "design_skills": [
+          "game-ui-ux",
+          "input-systems"
+        ],
+        "design_brief_source": "manual"
+      },
+      {
+        "id": "F-008",
+        "name": "Save and load",
+        "description": "One save slot that persists position, health, and quest state.",
+        "design_note": "JSON save in Application.persistentDataPath, versioned with a schema field. Load restores the last checkpoint at the outpost gate.",
+        "owner": "Systems",
+        "priority": "must",
+        "status": "verified",
+        "milestone_id": "M-03",
+        "acceptance_test_ids": [
+          "T-009"
+        ],
+        "asset_ids": [
+          "AST-ui-panel"
+        ],
+        "reference_ids": [
+          "REF-005"
+        ],
+        "level_ids": [
+          "LVL-outpost"
+        ],
+        "design_brief_id": "BRIEF-F-008",
+        "design_brief_revision": 1,
+        "design_skills": [
+          "save-systems",
+          "unity-csharp-scripting"
+        ],
+        "design_brief_source": "manual"
+      }
+    ],
+    "content_matrix": [
+      {
+        "area": "Outpost courtyard",
+        "content_type": "Environment props",
+        "target_count": 12,
+        "notes": "Crates, banner, fences, lanterns, ground clutter."
+      },
+      {
+        "area": "Forest edge",
+        "content_type": "Trees and rocks",
+        "target_count": 8,
+        "notes": "Silhouette variety without adding navigation complexity."
+      },
+      {
+        "area": "Combat",
+        "content_type": "Enemies",
+        "target_count": 1,
+        "notes": "One wolf archetype with a full hit/death loop."
+      },
+      {
+        "area": "UI",
+        "content_type": "Screens",
+        "target_count": 2,
+        "notes": "HUD and pause panel."
+      },
+      {
+        "area": "Audio",
+        "content_type": "SFX and ambience",
+        "target_count": 6,
+        "notes": "Footsteps, swing, hit, wolf bark, wind loop, UI click."
+      }
+    ],
+    "world": {
+      "setting": "A abandoned forest outpost at the edge of a stylized pine wood.",
+      "tone": "Quiet, grounded, late-afternoon overcast with warm lantern accents.",
+      "biomes": [
+        "temperate forest",
+        "cleared courtyard"
+      ],
+      "levels": [
+        {
+          "id": "LVL-outpost",
+          "name": "Courtyard Outpost",
+          "kind": "outdoor",
+          "brief": "A single connected space: gate, courtyard, supply shed, banner, and a short forest path that closes the loop. Sightlines teach the quest without a minimap.",
+          "feature_ids": [
+            "F-001",
+            "F-002",
+            "F-003",
+            "F-004",
+            "F-005",
+            "F-006",
+            "F-007",
+            "F-008"
+          ],
+          "asset_ids": [
+            "AST-env-crate",
+            "AST-env-pine",
+            "AST-char-ranger",
+            "AST-enemy-wolf",
+            "AST-weapon-sword",
+            "AST-gen-outpost-sign",
+            "AST-tex-ground"
+          ],
+          "milestone_id": "M-02",
+          "target_render": "docs/concepts/ART-002-vertical-slice.png",
+          "notes": "Playable bounds are fenced; the forest path loops back to the gate."
+        }
+      ]
+    },
+    "economy": {
+      "currencies": [],
+      "sinks": [],
+      "sources": [],
+      "progression": "No economy in the pilot. Progression is a single quest state."
+    },
+    "ui": {
+      "screens": [
+        {
+          "id": "UI-01",
+          "name": "Pause panel",
+          "purpose": "Pause, resume, and quit.",
+          "milestone_id": "M-02"
+        }
+      ],
+      "hud": [
+        {
+          "id": "UI-02",
+          "name": "Combat and quest HUD",
+          "purpose": "Health, current objective, and interaction prompt.",
+          "milestone_id": "M-01"
+        }
+      ],
+      "style_target_ref": "ART-003"
+    },
+    "audio": {
+      "music": [
+        "outpost_theme"
+      ],
+      "sfx": [
+        "footstep_grass",
+        "sword_swing",
+        "sword_hit",
+        "wolf_bark",
+        "ui_click",
+        "wind_loop"
+      ],
+      "vo": [],
+      "mix_notes": "Music ducks 6 dB during combat; wind loop sits at -18 LUFS."
+    }
+  },
+  "art": {
+    "style": "Stylized naturalism: hand-painted textures, chunky readable silhouettes, soft overcast lighting, warm lantern accents.",
+    "targets": [
+      {
+        "id": "ART-001",
+        "name": "First playable target - courtyard",
+        "path": "docs/concepts/ART-001-first-playable.png",
+        "milestone_id": "M-01",
+        "feature_ids": [
+          "F-001",
+          "F-003",
+          "F-006"
+        ],
+        "level_ids": [
+          "LVL-outpost"
+        ],
+        "approved": true,
+        "approved_by": "Art Director",
+        "approved_at": "2026-11-20T18:00:00Z",
+        "rights_note": "Generated concept used as a style target only.",
+        "comparison_mode": "slider"
+      },
+      {
+        "id": "ART-002",
+        "name": "Vertical slice target - combat",
+        "path": "docs/concepts/ART-002-vertical-slice.png",
+        "milestone_id": "M-02",
+        "feature_ids": [
+          "F-002",
+          "F-004",
+          "F-005"
+        ],
+        "level_ids": [
+          "LVL-outpost"
+        ],
+        "approved": true,
+        "approved_by": "Art Director",
+        "approved_at": "2026-11-20T22:30:00Z",
+        "rights_note": "Generated concept used as a style target only.",
+        "comparison_mode": "side_by_side"
+      },
+      {
+        "id": "ART-003",
+        "name": "Release target - outpost at dusk",
+        "path": "docs/concepts/ART-003-release.png",
+        "milestone_id": "M-03",
+        "feature_ids": [
+          "F-001",
+          "F-006",
+          "F-007",
+          "F-008"
+        ],
+        "level_ids": [
+          "LVL-outpost"
+        ],
+        "approved": true,
+        "approved_by": "Art Director",
+        "approved_at": "2026-11-21T02:45:00Z",
+        "rights_note": "Generated concept used as a style target only.",
+        "comparison_mode": "video"
+      }
+    ],
+    "palette": [
+      {
+        "name": "Pine shadow",
+        "hex": "#1F2A24",
+        "usage": "Forest depth"
+      },
+      {
+        "name": "Moss",
+        "hex": "#5F7A4A",
+        "usage": "Ground cover"
+      },
+      {
+        "name": "Weathered timber",
+        "hex": "#7A5B3A",
+        "usage": "Outpost structures"
+      },
+      {
+        "name": "Lantern amber",
+        "hex": "#F2A33A",
+        "usage": "Warm accent and UI highlights"
+      },
+      {
+        "name": "Overcast sky",
+        "hex": "#B9C4C9",
+        "usage": "Sky and fog"
+      }
+    ],
+    "references": [
+      {
+        "id": "REF-001",
+        "title": "Ranger silhouette and palette",
+        "path": "docs/references/REF-001-ranger.png",
+        "kind": "concept",
+        "source": "FLUX concept generated in DEX",
+        "rights_note": "Style-only reference; never used as a texture or geometry source.",
+        "usage": "style_only",
+        "used_for": "Player character"
+      },
+      {
+        "id": "REF-002",
+        "title": "Weapon shape language",
+        "path": "docs/references/REF-002-sword.png",
+        "kind": "concept",
+        "source": "FLUX concept generated in DEX",
+        "rights_note": "Style-only reference; never used as a texture or geometry source.",
+        "usage": "style_only",
+        "used_for": "Sword and hit VFX"
+      },
+      {
+        "id": "REF-003",
+        "title": "Outpost composition and props",
+        "path": "docs/references/REF-003-outpost.png",
+        "kind": "concept",
+        "source": "FLUX concept generated in DEX",
+        "rights_note": "Style-only reference; never used as a texture or geometry source.",
+        "usage": "style_only",
+        "used_for": "Level composition"
+      },
+      {
+        "id": "REF-004",
+        "title": "Wolf enemy anatomy and pose",
+        "path": "docs/references/REF-004-wolf.png",
+        "kind": "concept",
+        "source": "FLUX concept generated in DEX",
+        "rights_note": "Style-only reference; never used as a texture or geometry source.",
+        "usage": "style_only",
+        "used_for": "Enemy character"
+      },
+      {
+        "id": "REF-005",
+        "title": "HUD and panel frame language",
+        "path": "docs/references/REF-005-ui.png",
+        "kind": "concept",
+        "source": "FLUX concept generated in DEX",
+        "rights_note": "Style-only reference; never used as a texture or geometry source.",
+        "usage": "style_only",
+        "used_for": "HUD and pause panel"
+      },
+      {
+        "id": "REF-006",
+        "title": "Studio mark",
+        "path": "docs/references/REF-006-studio-mark.png",
+        "kind": "other",
+        "source": "Authored",
+        "rights_note": "Owned by Cinti Labs.",
+        "usage": "approved_source",
+        "used_for": "Branding"
+      }
+    ],
+    "approved_concepts": [
+      {
+        "reference_id": "REF-001",
+        "approved_by": "Art Director",
+        "approved_at": "2026-11-20T18:05:00Z"
+      },
+      {
+        "reference_id": "REF-002",
+        "approved_by": "Art Director",
+        "approved_at": "2026-11-20T18:06:00Z"
+      },
+      {
+        "reference_id": "REF-003",
+        "approved_by": "Art Director",
+        "approved_at": "2026-11-20T18:07:00Z"
+      },
+      {
+        "reference_id": "REF-004",
+        "approved_by": "Art Director",
+        "approved_at": "2026-11-20T22:35:00Z"
+      },
+      {
+        "reference_id": "REF-005",
+        "approved_by": "Art Director",
+        "approved_at": "2026-11-20T22:36:00Z"
+      }
+    ]
+  },
+  "assets": {
+    "selected": [
+      {
+        "id": "AST-char-ranger",
+        "name": "Ranger character",
+        "type": "model",
+        "source": "dex",
+        "dex": {
+          "pack_id": "PACK-fantasy-characters",
+          "member_path": "Ranger/Ranger.fbx",
+          "asset_id": "dex-ranger-001"
+        },
+        "licence_id": "LIC-dex-ccby",
+        "engine_import": {
+          "scale": 1,
+          "units": "m",
+          "forward": "+z",
+          "up": "+y",
+          "pivot": "base",
+          "collision": "mesh",
+          "lods": 3,
+          "materials": 2,
+          "texture_max": 2048,
+          "compression": "ASTC 6x6",
+          "import_preset": "unity-humanoid"
+        },
+        "status": "approved",
+        "placeholder": false,
+        "milestone_id": "M-02",
+        "feature_ids": [
+          "F-001"
+        ],
+        "hash": "sha256:5d41402abc4b2a76b9719d911017c592",
+        "preview_path": "docs/assets/previews/AST-char-ranger.png"
+      },
+      {
+        "id": "AST-enemy-wolf",
+        "name": "Forest wolf",
+        "type": "model",
+        "source": "dex",
+        "dex": {
+          "pack_id": "PACK-creatures",
+          "member_path": "Wolf/Wolf.fbx",
+          "asset_id": "dex-wolf-004"
+        },
+        "licence_id": "LIC-dex-cc0",
+        "engine_import": {
+          "scale": 1,
+          "units": "m",
+          "forward": "+z",
+          "up": "+y",
+          "pivot": "base",
+          "collision": "convex",
+          "lods": 2,
+          "materials": 1,
+          "texture_max": 2048,
+          "compression": "ASTC 6x6",
+          "import_preset": "unity-creature"
+        },
+        "status": "approved",
+        "placeholder": false,
+        "milestone_id": "M-02",
+        "feature_ids": [
+          "F-004"
+        ],
+        "hash": "sha256:7d793037a0760186574b0282f2f435e7",
+        "preview_path": "docs/assets/previews/AST-enemy-wolf.png"
+      },
+      {
+        "id": "AST-weapon-sword",
+        "name": "Short sword",
+        "type": "model",
+        "source": "dex",
+        "dex": {
+          "pack_id": "PACK-weapons",
+          "member_path": "Sword/Sword.fbx",
+          "asset_id": "dex-sword-012"
+        },
+        "licence_id": "LIC-dex-cc0",
+        "engine_import": {
+          "scale": 1,
+          "units": "m",
+          "forward": "+z",
+          "up": "+y",
+          "pivot": "base",
+          "collision": "none",
+          "lods": 1,
+          "materials": 1,
+          "texture_max": 1024,
+          "compression": "ASTC 6x6",
+          "import_preset": "unity-prop"
+        },
+        "status": "approved",
+        "placeholder": false,
+        "milestone_id": "M-02",
+        "feature_ids": [
+          "F-002"
+        ],
+        "hash": "sha256:8e296a067a37563370ded05f5a3bf3ec",
+        "preview_path": "docs/assets/previews/AST-weapon-sword.png"
+      },
+      {
+        "id": "AST-env-crate",
+        "name": "Weathered supply crate",
+        "type": "model",
+        "source": "dex",
+        "dex": {
+          "pack_id": "PACK-environment",
+          "member_path": "Props/Crate_Wood.fbx",
+          "asset_id": "dex-crate-021"
+        },
+        "licence_id": "LIC-dex-ccby",
+        "engine_import": {
+          "scale": 1,
+          "units": "m",
+          "forward": "+z",
+          "up": "+y",
+          "pivot": "base",
+          "collision": "box",
+          "lods": 2,
+          "materials": 1,
+          "texture_max": 2048,
+          "compression": "ASTC 6x6",
+          "import_preset": "unity-prop"
+        },
+        "status": "approved",
+        "placeholder": false,
+        "milestone_id": "M-01",
+        "feature_ids": [
+          "F-003"
+        ],
+        "hash": "sha256:9e6b2b6c8f0e4a1d7c3b5a2e1f4d6c8b",
+        "preview_path": "docs/assets/previews/AST-env-crate.png"
+      },
+      {
+        "id": "AST-env-pine",
+        "name": "Stylized pine tree",
+        "type": "model",
+        "source": "dex",
+        "dex": {
+          "pack_id": "PACK-environment",
+          "member_path": "Foliage/Pine_A.fbx",
+          "asset_id": "dex-pine-003"
+        },
+        "licence_id": "LIC-dex-cc0",
+        "engine_import": {
+          "scale": 1,
+          "units": "m",
+          "forward": "+z",
+          "up": "+y",
+          "pivot": "base",
+          "collision": "convex",
+          "lods": 3,
+          "materials": 1,
+          "texture_max": 2048,
+          "compression": "ASTC 6x6",
+          "import_preset": "unity-foliage"
+        },
+        "status": "approved",
+        "placeholder": false,
+        "milestone_id": "M-02",
+        "feature_ids": [
+          "F-001"
+        ],
+        "hash": "sha256:1b2c3d4e5f60718293a4b5c6d7e8f901",
+        "preview_path": "docs/assets/previews/AST-env-pine.png"
+      },
+      {
+        "id": "AST-ui-hud-frame",
+        "name": "HUD frame atlas",
+        "type": "ui",
+        "source": "dex",
+        "dex": {
+          "pack_id": "PACK-ui",
+          "member_path": "Frames/HUD_Frame.png",
+          "asset_id": "dex-ui-101"
+        },
+        "licence_id": "LIC-dex-cc0",
+        "engine_import": {
+          "scale": 1,
+          "units": "m",
+          "forward": "+z",
+          "up": "+y",
+          "pivot": "center",
+          "collision": "none",
+          "lods": 0,
+          "materials": 1,
+          "texture_max": 1024,
+          "compression": "ASTC 6x6",
+          "import_preset": "unity-ui-sprite"
+        },
+        "status": "approved",
+        "placeholder": false,
+        "milestone_id": "M-01",
+        "feature_ids": [
+          "F-006"
+        ],
+        "hash": "sha256:2c3d4e5f60718293a4b5c6d7e8f90123",
+        "preview_path": "docs/assets/previews/AST-ui-hud-frame.png"
+      },
+      {
+        "id": "AST-ui-panel",
+        "name": "Panel frame",
+        "type": "ui",
+        "source": "authored",
+        "path": "docs/assets/authored/UI_Panel.png",
+        "licence_id": "LIC-authored",
+        "engine_import": {
+          "scale": 1,
+          "units": "m",
+          "forward": "+z",
+          "up": "+y",
+          "pivot": "center",
+          "collision": "none",
+          "lods": 0,
+          "materials": 1,
+          "texture_max": 1024,
+          "compression": "ASTC 6x6",
+          "import_preset": "unity-ui-sprite"
+        },
+        "status": "approved",
+        "placeholder": false,
+        "milestone_id": "M-02",
+        "feature_ids": [
+          "F-007",
+          "F-008"
+        ],
+        "hash": "sha256:3d4e5f60718293a4b5c6d7e8f9012345",
+        "preview_path": "docs/assets/previews/AST-ui-panel.png"
+      },
+      {
+        "id": "AST-ui-quest-marker",
+        "name": "Quest marker",
+        "type": "ui",
+        "source": "authored",
+        "path": "docs/assets/authored/UI_QuestMarker.png",
+        "licence_id": "LIC-authored",
+        "engine_import": {
+          "scale": 1,
+          "units": "m",
+          "forward": "+z",
+          "up": "+y",
+          "pivot": "center",
+          "collision": "none",
+          "lods": 0,
+          "materials": 1,
+          "texture_max": 512,
+          "compression": "ASTC 6x6",
+          "import_preset": "unity-ui-sprite"
+        },
+        "status": "approved",
+        "placeholder": false,
+        "milestone_id": "M-02",
+        "feature_ids": [
+          "F-003",
+          "F-005"
+        ],
+        "hash": "sha256:4e5f60718293a4b5c6d7e8f901234567",
+        "preview_path": "docs/assets/previews/AST-ui-quest-marker.png"
+      },
+      {
+        "id": "AST-anim-locomotion",
+        "name": "Ranger locomotion set",
+        "type": "animation",
+        "source": "dex",
+        "dex": {
+          "pack_id": "PACK-animations",
+          "member_path": "Locomotion/RangerSet.fbx",
+          "asset_id": "dex-anim-044"
+        },
+        "licence_id": "LIC-dex-cc0",
+        "engine_import": {
+          "scale": 1,
+          "units": "m",
+          "forward": "+z",
+          "up": "+y",
+          "pivot": "origin",
+          "collision": "none",
+          "lods": 0,
+          "materials": 0,
+          "texture_max": 0,
+          "compression": "none",
+          "import_preset": "unity-humanoid-anim"
+        },
+        "status": "approved",
+        "placeholder": false,
+        "milestone_id": "M-01",
+        "feature_ids": [
+          "F-001"
+        ],
+        "hash": "sha256:5f60718293a4b5c6d7e8f90123456789",
+        "preview_path": "docs/assets/previews/AST-anim-locomotion.png"
+      },
+      {
+        "id": "AST-anim-attack",
+        "name": "Ranger light attack",
+        "type": "animation",
+        "source": "dex",
+        "dex": {
+          "pack_id": "PACK-animations",
+          "member_path": "Combat/RangerLightAttack.fbx",
+          "asset_id": "dex-anim-045"
+        },
+        "licence_id": "LIC-dex-cc0",
+        "engine_import": {
+          "scale": 1,
+          "units": "m",
+          "forward": "+z",
+          "up": "+y",
+          "pivot": "origin",
+          "collision": "none",
+          "lods": 0,
+          "materials": 0,
+          "texture_max": 0,
+          "compression": "none",
+          "import_preset": "unity-humanoid-anim"
+        },
+        "status": "approved",
+        "placeholder": false,
+        "milestone_id": "M-02",
+        "feature_ids": [
+          "F-002"
+        ],
+        "hash": "sha256:60718293a4b5c6d7e8f90123456789ab",
+        "preview_path": "docs/assets/previews/AST-anim-attack.png"
+      },
+      {
+        "id": "AST-audio-hit",
+        "name": "Sword hit SFX",
+        "type": "audio",
+        "source": "dex",
+        "dex": {
+          "pack_id": "PACK-audio",
+          "member_path": "Combat/SwordHit_03.wav",
+          "asset_id": "dex-audio-033"
+        },
+        "licence_id": "LIC-dex-cc0",
+        "engine_import": {
+          "scale": 1,
+          "units": "m",
+          "forward": "+z",
+          "up": "+y",
+          "pivot": "origin",
+          "compression": "Vorbis",
+          "import_preset": "unity-sfx"
+        },
+        "status": "approved",
+        "placeholder": false,
+        "milestone_id": "M-02",
+        "feature_ids": [
+          "F-002",
+          "F-004"
+        ],
+        "hash": "sha256:718293a4b5c6d7e8f90123456789abcd",
+        "preview_path": "docs/assets/previews/AST-audio-hit.wav"
+      },
+      {
+        "id": "AST-tex-ground",
+        "name": "Mossy ground texture",
+        "type": "texture",
+        "source": "dex",
+        "dex": {
+          "pack_id": "PACK-textures",
+          "member_path": "Ground/Moss_02.png",
+          "asset_id": "dex-tex-077"
+        },
+        "licence_id": "LIC-dex-ccby",
+        "engine_import": {
+          "scale": 1,
+          "units": "m",
+          "forward": "+z",
+          "up": "+y",
+          "pivot": "center",
+          "compression": "ASTC 6x6",
+          "import_preset": "unity-terrain-texture"
+        },
+        "status": "approved",
+        "placeholder": false,
+        "milestone_id": "M-02",
+        "feature_ids": [
+          "F-001"
+        ],
+        "hash": "sha256:8293a4b5c6d7e8f90123456789abcdef",
+        "preview_path": "docs/assets/previews/AST-tex-ground.png"
+      }
+    ],
+    "generated": [
+      "AST-gen-outpost-sign",
+      "AST-gen-tex-moss",
+      "AST-gen-audio-wind"
+    ],
+    "gaps": [
+      {
+        "id": "GAP-001",
+        "description": "No suitable weathered outpost sign in the DEX packs.",
+        "feature_id": "F-005",
+        "level_id": "LVL-outpost",
+        "resolution": "generate",
+        "notes": "Generated via TRELLIS, then normalised in Blender."
+      },
+      {
+        "id": "GAP-002",
+        "description": "No seamless moss albedo that matched the approved palette.",
+        "feature_id": "F-001",
+        "level_id": "LVL-outpost",
+        "resolution": "generate",
+        "notes": "Generated and tile-tested at 1 m and 2 m repeats."
+      },
+      {
+        "id": "GAP-003",
+        "description": "No wind ambience loop with the right forest character.",
+        "feature_id": "F-005",
+        "level_id": "LVL-outpost",
+        "resolution": "generate",
+        "notes": "Generated locally, trimmed and looped."
+      }
+    ],
+    "licences": [
+      {
+        "id": "LIC-dex-cc0",
+        "name": "CC0 1.0",
+        "spdx": "CC0-1.0",
+        "source_url": "https://creativecommons.org/publicdomain/zero/1.0/",
+        "redistribution": true,
+        "commercial_use": true,
+        "attribution_required": false,
+        "text_path": "LICENSES/CC0-1.0.txt"
+      },
+      {
+        "id": "LIC-dex-ccby",
+        "name": "CC BY 4.0",
+        "spdx": "CC-BY-4.0",
+        "source_url": "https://creativecommons.org/licenses/by/4.0/",
+        "redistribution": true,
+        "commercial_use": true,
+        "attribution_required": true,
+        "text_path": "LICENSES/CC-BY-4.0.txt"
+      },
+      {
+        "id": "LIC-authored",
+        "name": "Cinti Labs authored asset licence",
+        "source_url": "https://cinti.local/licenses/authored",
+        "redistribution": true,
+        "commercial_use": true,
+        "attribution_required": false,
+        "text_path": "LICENSES/AUTHORED.txt"
+      },
+      {
+        "id": "LIC-nvidia-preview",
+        "name": "NVIDIA preview model terms (example)",
+        "source_url": "https://build.nvidia.com/",
+        "redistribution": true,
+        "commercial_use": true,
+        "attribution_required": false,
+        "text_path": "LICENSES/NVIDIA-PREVIEW.txt",
+        "notes": "Example only. Re-check provider terms at generation time; record the accepted terms version."
+      }
+    ]
+  },
+  "production": {
+    "milestones": [
+      {
+        "id": "M-01",
+        "name": "Kit and first playable",
+        "order": 1,
+        "objective": "Generate the Unity kit, stand up the harness, and move a cast character through the courtyard.",
+        "status": "verified",
+        "target_render": "docs/concepts/ART-001-first-playable.png",
+        "definition_of_done": [
+          "Unity project builds and runs from a clean clone",
+          "Player moves and camera follows",
+          "Crate interaction works",
+          "HUD renders at 16:9 and 16:10",
+          "Milestone report captures target vs current"
+        ],
+        "feature_ids": [
+          "F-001",
+          "F-003",
+          "F-006"
+        ],
+        "acceptance_test_ids": [
+          "T-001",
+          "T-004",
+          "T-007"
+        ],
+        "report_path": "reports/milestones/M-01/REPORT.html",
+        "planned_start": "2026-11-19",
+        "planned_end": "2026-11-19"
+      },
+      {
+        "id": "M-02",
+        "name": "Vertical slice",
+        "order": 2,
+        "objective": "Complete the combat, enemy, quest, and pause loop with approved art.",
+        "status": "verified",
+        "target_render": "docs/concepts/ART-002-vertical-slice.png",
+        "definition_of_done": [
+          "Attack, hit, and death loop works",
+          "Quest completes and updates the HUD",
+          "Pause panel traps and restores focus",
+          "All milestone assets approved and placeholder-free"
+        ],
+        "feature_ids": [
+          "F-002",
+          "F-004",
+          "F-005",
+          "F-007"
+        ],
+        "acceptance_test_ids": [
+          "T-003",
+          "T-005",
+          "T-006",
+          "T-008",
+          "T-010"
+        ],
+        "report_path": "reports/milestones/M-02/REPORT.html",
+        "planned_start": "2026-11-20",
+        "planned_end": "2026-11-20"
+      },
+      {
+        "id": "M-03",
+        "name": "Release candidate",
+        "order": 3,
+        "objective": "Add save/load, package Windows and WebGL builds, and prove the release gate.",
+        "status": "verified",
+        "target_render": "docs/concepts/ART-003-release.png",
+        "definition_of_done": [
+          "Save and load round-trips position, health, and quest state",
+          "Windows and WebGL builds pass on a clean machine",
+          "Release gate reports zero raw AI geometry and zero placeholders",
+          "Final report and checksums published"
+        ],
+        "feature_ids": [
+          "F-008"
+        ],
+        "acceptance_test_ids": [
+          "T-009",
+          "T-011"
+        ],
+        "report_path": "reports/milestones/M-03/REPORT.html",
+        "planned_start": "2026-11-21",
+        "planned_end": "2026-11-21"
+      }
+    ],
+    "budget": {
+      "currency": "USD",
+      "paid_jobs_enabled": false,
+      "project": {
+        "soft_cap": 0,
+        "hard_cap": 0
+      },
+      "providers": {
+        "nvidia": {
+          "soft_cap": 0,
+          "hard_cap": 0
+        },
+        "local": {
+          "soft_cap": 0,
+          "hard_cap": 0
+        }
+      },
+      "categories": {
+        "text": {
+          "soft_cap": 0,
+          "hard_cap": 0
+        },
+        "image": {
+          "soft_cap": 0,
+          "hard_cap": 0
+        },
+        "model3d": {
+          "soft_cap": 0,
+          "hard_cap": 0
+        },
+        "audio": {
+          "soft_cap": 0,
+          "hard_cap": 0
+        },
+        "code": {
+          "soft_cap": 0,
+          "hard_cap": 0
+        }
+      },
+      "alert_threshold_pct": 80,
+      "ledger_path": "COSTS.md",
+      "notes": "Pilot runs on NVIDIA free preview and local models only. Any paid job requires the user to set soft and hard caps first."
+    },
+    "providers": {
+      "roles": {
+        "planner": {
+          "provider": "nvidia",
+          "model": "meta/llama-3.3-70b-instruct",
+          "mode": "free_preview",
+          "approved": true,
+          "capabilities": [
+            "text",
+            "reasoning"
+          ],
+          "fallback": [
+            {
+              "provider": "local",
+              "model": "qwen2.5-32b-instruct",
+              "mode": "local"
+            }
+          ]
+        },
+        "designer": {
+          "provider": "nvidia",
+          "model": "meta/llama-3.3-70b-instruct",
+          "mode": "free_preview",
+          "approved": true,
+          "capabilities": [
+            "text",
+            "reasoning"
+          ]
+        },
+        "vision_critic": {
+          "provider": "nvidia",
+          "model": "meta/llama-3.2-90b-vision-instruct",
+          "mode": "free_preview",
+          "approved": true,
+          "capabilities": [
+            "vision",
+            "text"
+          ]
+        },
+        "coder": {
+          "provider": "nvidia",
+          "model": "qwen/qwen2.5-coder-32b-instruct",
+          "mode": "free_preview",
+          "approved": true,
+          "capabilities": [
+            "code",
+            "text"
+          ]
+        },
+        "image_generator": {
+          "provider": "nvidia",
+          "model": "black-forest-labs/flux.1-dev",
+          "mode": "free_preview",
+          "approved": true,
+          "capabilities": [
+            "image"
+          ]
+        },
+        "model_3d": {
+          "provider": "nvidia",
+          "model": "microsoft/trellis",
+          "mode": "free_preview",
+          "approved": true,
+          "capabilities": [
+            "model3d"
+          ]
+        },
+        "audio": {
+          "provider": "local",
+          "model": "stable-audio-open-1.0",
+          "mode": "local",
+          "approved": true,
+          "capabilities": [
+            "audio"
+          ]
+        }
+      }
+    },
+    "risks": [
+      {
+        "id": "R-001",
+        "title": "Preview model availability",
+        "likelihood": "high",
+        "impact": "medium",
+        "mitigation": "Local fallbacks configured for planning and audio; generation jobs retry with AtlasCloud only after caps are set.",
+        "owner": "Technical Director",
+        "status": "open"
+      },
+      {
+        "id": "R-002",
+        "title": "Unity headless build drift",
+        "likelihood": "medium",
+        "impact": "high",
+        "mitigation": "Pin the exact Unity patch, run the build on a clean machine, and record the editor log hash.",
+        "owner": "Build",
+        "status": "mitigated"
+      },
+      {
+        "id": "R-003",
+        "title": "AI geometry leaking into release",
+        "likelihood": "medium",
+        "impact": "high",
+        "mitigation": "Source-only quarantine, normalisation evidence, and a release-gate scanner that blocks raw/procedural primitives.",
+        "owner": "Technical Artist",
+        "status": "mitigated"
+      }
+    ],
+    "decisions": [
+      {
+        "id": "DEC-001",
+        "title": "Pilot engine",
+        "decision": "Unity 6 LTS with URP.",
+        "rationale": "First adapter, strongest kit reference, and the planned first template.",
+        "alternatives": [
+          "Godot 4",
+          "Unreal 5"
+        ],
+        "status": "decided",
+        "date": "2026-11-20",
+        "owner": "Studio Owner"
+      },
+      {
+        "id": "DEC-002",
+        "title": "Pilot scope",
+        "decision": "Thin full-chain reference: one courtyard, one ranger, one wolf, one quest, one save slot.",
+        "rationale": "Exercises the whole production chain without shrinking the template ambition.",
+        "status": "decided",
+        "date": "2026-11-20",
+        "owner": "Producer"
+      },
+      {
+        "id": "DEC-003",
+        "title": "Pilot spend policy",
+        "decision": "NVIDIA free preview and local models only; paid jobs disabled.",
+        "rationale": "Proves the pipeline at zero spend and matches the default budget policy.",
+        "status": "decided",
+        "date": "2026-11-20",
+        "owner": "Studio Owner"
+      },
+      {
+        "id": "DEC-004",
+        "title": "Pilot release platforms",
+        "decision": "Windows and WebGL.",
+        "rationale": "Covers the desktop build and the browser-shareable build for reviewers.",
+        "status": "decided",
+        "date": "2026-11-21",
+        "owner": "Producer"
+      }
+    ],
+    "tests": [
+      {
+        "id": "T-001",
+        "name": "Player moves and camera follows",
+        "type": "play",
+        "command": "tools/test --suite pilot --case locomotion",
+        "expected": "Player traverses the courtyard without clipping; camera stays inside bounds.",
+        "status": "passing",
+        "evidence": "reports/milestones/M-01/evidence/T-001.mp4"
+      },
+      {
+        "id": "T-002",
+        "name": "Input map contract",
+        "type": "unit",
+        "command": "dotnet test --filter InputMap",
+        "expected": "Move, look, attack, interact, pause, and save actions are bound exactly once.",
+        "status": "passing",
+        "evidence": "reports/milestones/M-01/evidence/T-002.log"
+      },
+      {
+        "id": "T-003",
+        "name": "Attack hits once per swing",
+        "type": "play",
+        "command": "tools/test --suite pilot --case attack",
+        "expected": "One damage event per swing; enemy health drops from 60 to 50.",
+        "status": "passing",
+        "evidence": "reports/milestones/M-02/evidence/T-003.mp4"
+      },
+      {
+        "id": "T-004",
+        "name": "Crate interaction",
+        "type": "play",
+        "command": "tools/test --suite pilot --case interact",
+        "expected": "Prompt appears in range, E advances the quest once, prompt disappears.",
+        "status": "passing",
+        "evidence": "reports/milestones/M-01/evidence/T-004.mp4"
+      },
+      {
+        "id": "T-005",
+        "name": "Wolf death loop",
+        "type": "play",
+        "command": "tools/test --suite pilot --case enemy",
+        "expected": "Wolf aggros at 6 m, bites for 10, dies at 0 HP, and stops acting.",
+        "status": "passing",
+        "evidence": "reports/milestones/M-02/evidence/T-005.mp4"
+      },
+      {
+        "id": "T-006",
+        "name": "Quest completion",
+        "type": "integration",
+        "command": "tools/test --suite pilot --case quest",
+        "expected": "Objective changes after crate interaction and completes at the banner.",
+        "status": "passing",
+        "evidence": "reports/milestones/M-02/evidence/T-006.log"
+      },
+      {
+        "id": "T-007",
+        "name": "HUD layout at target resolutions",
+        "type": "visual",
+        "command": "tools/capture --scene outpost --resolutions 1920x1080,1680x1050",
+        "expected": "No clipping or overlap at either aspect ratio.",
+        "status": "passing",
+        "evidence": "reports/milestones/M-01/evidence/T-007/"
+      },
+      {
+        "id": "T-008",
+        "name": "Pause focus contract",
+        "type": "integration",
+        "command": "tools/test --suite pilot --case pause",
+        "expected": "Time scale is 0 while paused; focus returns to the prior control on resume.",
+        "status": "passing",
+        "evidence": "reports/milestones/M-02/evidence/T-008.log"
+      },
+      {
+        "id": "T-009",
+        "name": "Save and load round-trip",
+        "type": "integration",
+        "command": "tools/test --suite pilot --case save-load",
+        "expected": "Position, health, and quest state match after quit and relaunch.",
+        "status": "passing",
+        "evidence": "reports/milestones/M-03/evidence/T-009.log"
+      },
+      {
+        "id": "T-010",
+        "name": "Clean-machine Unity build",
+        "type": "build",
+        "command": "tools/build --target windows,webgl --clean",
+        "expected": "Both builds succeed with the pinned editor version and no editor errors.",
+        "status": "passing",
+        "evidence": "reports/milestones/M-02/evidence/T-010.log"
+      },
+      {
+        "id": "T-011",
+        "name": "Release gate",
+        "type": "release_gate",
+        "command": "tools/release-gate --project outpost-7 --version 0.1.0",
+        "expected": "Zero raw AI geometry, zero untextured primitives, zero placeholders, all licences present.",
+        "status": "passing",
+        "evidence": "releases/0.1.0/RELEASE_GATE.json"
+      }
+    ],
+    "completeness": {
+      "audit_id": "AUD-2026-11-21-01",
+      "status": "green",
+      "accepted_gap_ids": []
+    }
+  },
+  "custom": {
+    "tools": [
+      {
+        "name": "Blender",
+        "purpose": "Mandatory normalisation hub: scale, topology, UVs, materials, collision, LODs, export.",
+        "required": true,
+        "available": true,
+        "version": "4.3.2",
+        "licence": "GPL-3.0-or-later",
+        "install_notes": "Already present on the build workstation; pinned per project."
+      },
+      {
+        "name": "Unity Hub",
+        "purpose": "Install and pin the Unity 6 LTS editor and modules.",
+        "required": true,
+        "available": true,
+        "version": "3.12.0",
+        "licence": "Proprietary",
+        "install_notes": "Install Windows Build Support and WebGL Build Support."
+      },
+      {
+        "name": "ffmpeg",
+        "purpose": "Capture compression and audio loop trimming.",
+        "required": true,
+        "available": true,
+        "version": "7.1",
+        "licence": "LGPL-2.1-or-later",
+        "install_notes": "Available on PATH for the capture and report tools."
+      },
+      {
+        "name": "MakeHuman",
+        "purpose": "Optional base-character source for later projects.",
+        "required": false,
+        "available": false,
+        "licence": "CC0",
+        "install_notes": "Not used in the pilot; recorded for future templates."
+      }
+    ],
+    "user_requirements": [
+      {
+        "requirement": "Use Blender as the mandatory normalisation hub for every generated or imported 3D asset.",
+        "captured_from": "Wizard intake",
+        "decision_id": "DEC-002",
+        "status": "implemented"
+      },
+      {
+        "requirement": "Do not ship raw AI-generated geometry or untextured procedural primitives.",
+        "captured_from": "Wizard intake",
+        "decision_id": "DEC-002",
+        "status": "implemented"
+      },
+      {
+        "requirement": "Keep the pilot on free preview and local models only.",
+        "captured_from": "Wizard intake",
+        "decision_id": "DEC-003",
+        "status": "implemented"
+      }
+    ],
+    "pipeline_notes": [
+      "Generated 3D assets enter source-only quarantine, then move through Blender normalisation and validation before approval.",
+      "Reference images are style-only and never used as textures or geometry.",
+      "The release gate scans for primitive stand-ins, missing textures, and placeholder flags."
+    ]
+  },
+  "template": {
+    "template_id": "TPL-unity-tps-rpg",
+    "version": "0.1.0",
+    "status": "published",
+    "source_project_id": "outpost-7"
+  },
+  "generated_assets": [
+    {
+      "id": "AST-gen-outpost-sign",
+      "project_id": "outpost-7",
+      "milestone_id": "M-02",
+      "feature_id": "F-005",
+      "name": "Weathered outpost sign",
+      "description": "Hand-painted wooden sign for the courtyard gate.",
+      "category": "model",
+      "kind": "prop",
+      "ext": "fbx",
+      "source_path": "projects/outpost-7/generated/AST-gen-outpost-sign/source/sign.glb",
+      "final_path": "G:/Assets/Generated/outpost-7/models/AST-gen-outpost-sign_sign.fbx",
+      "preview_path": "docs/assets/previews/AST-gen-outpost-sign.png",
+      "provider": "nvidia",
+      "model": "microsoft/trellis",
+      "prompt": "Weathered wooden outpost sign, stylized naturalism, chunky readable silhouette, painted lettering area left blank",
+      "seed": 42,
+      "pipeline": "trellis -> blender-normalize -> validate -> approve",
+      "tool": "blender",
+      "licence_id": "LIC-nvidia-preview",
+      "rights_note": "Generated from a DEX-owned prompt; no third-party reference geometry.",
+      "hash": "sha256:93a4b5c6d7e8f90123456789abcdef01",
+      "perceptual_hash": "phash:9f2c4d7a1b3e",
+      "version": "1",
+      "poly_count": 3800,
+      "status": "approved",
+      "tags": [
+        "outpost",
+        "sign",
+        "generated",
+        "normalised"
+      ],
+      "engine_import": {
+        "scale": 1,
+        "units": "m",
+        "forward": "+z",
+        "up": "+y",
+        "pivot": "base",
+        "collision": "box",
+        "lods": 2,
+        "materials": 1,
+        "texture_max": 2048,
+        "compression": "ASTC 6x6",
+        "import_preset": "unity-prop"
+      },
+      "created_at": "2026-11-20T12:10:00Z",
+      "approved_by": "Technical Artist",
+      "approved_at": "2026-11-20T15:40:00Z",
+      "placeholder": false
+    },
+    {
+      "id": "AST-gen-tex-moss",
+      "project_id": "outpost-7",
+      "milestone_id": "M-02",
+      "feature_id": "F-001",
+      "name": "Seamless moss albedo",
+      "description": "Tileable moss albedo derived from a generated image and validated in Blender.",
+      "category": "texture",
+      "kind": "albedo",
+      "ext": "png",
+      "source_path": "projects/outpost-7/generated/AST-gen-tex-moss/source/moss.png",
+      "final_path": "G:/Assets/Generated/outpost-7/textures/AST-gen-tex-moss_moss.png",
+      "preview_path": "docs/assets/previews/AST-gen-tex-moss.png",
+      "provider": "nvidia",
+      "model": "black-forest-labs/flux.1-dev",
+      "prompt": "Seamless tileable moss ground texture, stylized naturalism, soft overcast light, no objects",
+      "seed": 1337,
+      "pipeline": "flux -> seamless-tile-check -> blender-material -> approve",
+      "tool": "blender",
+      "licence_id": "LIC-nvidia-preview",
+      "rights_note": "Generated texture; no third-party source imagery.",
+      "hash": "sha256:a4b5c6d7e8f90123456789abcdef0123",
+      "perceptual_hash": "phash:1a2b3c4d5e6f",
+      "version": "1",
+      "width": 2048,
+      "height": 2048,
+      "status": "approved",
+      "tags": [
+        "ground",
+        "moss",
+        "seamless",
+        "generated"
+      ],
+      "engine_import": {
+        "scale": 1,
+        "units": "m",
+        "forward": "+z",
+        "up": "+y",
+        "pivot": "center",
+        "compression": "ASTC 6x6",
+        "import_preset": "unity-terrain-texture"
+      },
+      "created_at": "2026-11-20T13:25:00Z",
+      "approved_by": "Technical Artist",
+      "approved_at": "2026-11-20T15:45:00Z",
+      "placeholder": false
+    },
+    {
+      "id": "AST-gen-audio-wind",
+      "project_id": "outpost-7",
+      "milestone_id": "M-02",
+      "feature_id": "F-005",
+      "name": "Forest wind ambience loop",
+      "description": "Twelve-second seamless wind bed with light pine movement.",
+      "category": "audio",
+      "kind": "ambience",
+      "ext": "ogg",
+      "source_path": "projects/outpost-7/generated/AST-gen-audio-wind/source/wind.wav",
+      "final_path": "G:/Assets/Generated/outpost-7/audio/AST-gen-audio-wind_wind.ogg",
+      "preview_path": "docs/assets/previews/AST-gen-audio-wind.wav",
+      "provider": "local",
+      "model": "stable-audio-open-1.0",
+      "prompt": "Quiet forest wind through pines, no birds, no music, seamless loop",
+      "seed": 7,
+      "pipeline": "stable-audio -> trim-loop -> loudness-normalize -> approve",
+      "tool": "ffmpeg",
+      "licence_id": "LIC-nvidia-preview",
+      "rights_note": "Locally generated; example licence placeholder for the pilot.",
+      "hash": "sha256:b5c6d7e8f90123456789abcdef012345",
+      "perceptual_hash": "phash:fedcba987654",
+      "version": "1",
+      "duration": 12.5,
+      "status": "approved",
+      "tags": [
+        "ambience",
+        "wind",
+        "loop",
+        "generated"
+      ],
+      "engine_import": {
+        "scale": 1,
+        "units": "m",
+        "forward": "+z",
+        "up": "+y",
+        "pivot": "origin",
+        "compression": "Vorbis",
+        "import_preset": "unity-ambience"
+      },
+      "created_at": "2026-11-20T14:05:00Z",
+      "approved_by": "Audio Lead",
+      "approved_at": "2026-11-20T15:50:00Z",
+      "placeholder": false
+    }
+  ],
+  "releases": [
+    {
+      "id": "REL-0.1.0",
+      "version": "0.1.0",
+      "status": "published",
+      "platforms": [
+        "windows",
+        "webgl"
+      ],
+      "artifacts": [
+        {
+          "platform": "windows",
+          "path": "releases/0.1.0/windows/game.zip",
+          "bytes": 48234496,
+          "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        },
+        {
+          "platform": "webgl",
+          "path": "releases/0.1.0/web/game.zip",
+          "bytes": 31457280,
+          "sha256": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+        }
+      ],
+      "release_notes_path": "releases/0.1.0/README.md",
+      "report_id": "RPT-0.1.0",
+      "published_at": "2026-11-21T04:00:00Z",
+      "known_issues": [],
+      "system_requirements": "Windows 10 64-bit, 8 GB RAM, DX11 GPU; WebGL 2 browser with 4 GB RAM.",
+      "checksums_path": "releases/0.1.0/SHA256SUMS"
+    }
+  ],
+  "reports": [
+    {
+      "id": "RPT-0.1.0",
+      "release_id": "REL-0.1.0",
+      "version": "0.1.0",
+      "html_path": "reports/0.1.0/REPORT.html",
+      "pdf_path": "reports/0.1.0/REPORT.pdf",
+      "media_path": "reports/0.1.0/media/",
+      "stats_path": "reports/0.1.0/stats.json",
+      "generated_at": "2026-11-21T04:05:00Z"
+    }
+  ]
+}

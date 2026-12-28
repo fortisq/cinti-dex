@@ -1,0 +1,761 @@
+//! A value of the game's own as text, and the same value from the text again. The game says nothing about it but the word
+//! `Reflect` beside `Component` or `Resource`: with it the engine knows every field, so none can be forgotten.
+//!
+//! What a later version of the game has more of gets its usual value, what it has no more is passed over, and what does not
+//! fit any longer is counted as odd. long.rs says when this happens, things.rs what is written down, saves.rs where it lies.
+
+use bevy::asset::{AssetServer, ReflectHandle, UntypedHandle};
+use bevy::ecs::entity::EntityHashMap;
+use bevy::prelude::*;
+use bevy::reflect::enums::{DynamicEnum, DynamicVariant, Enum, VariantInfo, VariantType};
+use bevy::reflect::array::DynamicArray;
+use bevy::reflect::list::DynamicList;
+use bevy::reflect::map::DynamicMap;
+use bevy::reflect::set::DynamicSet;
+use bevy::reflect::std_traits::ReflectDefault;
+use bevy::reflect::structs::DynamicStruct;
+use bevy::reflect::tuple::DynamicTuple;
+use bevy::reflect::tuple_struct::DynamicTupleStruct;
+use bevy::reflect::{PartialReflect, Reflect, ReflectMut, ReflectRef, TypeInfo, TypeRegistry};
+use serde_json::Value;
+use std::any::TypeId;
+use std::borrow::Cow;
+use std::collections::BTreeSet;
+use std::fmt::Write;
+use std::sync::{LazyLock, Mutex};
+
+/// From the game to the text.
+pub(crate) struct Writer<'a> {
+    pub types: &'a TypeRegistry,
+    pub server: Option<&'a AssetServer>,
+    /// Under which number a thing of the world is written down.
+    pub numbers: &'a EntityHashMap<usize>,
+    pub text: String,
+    /// What cannot be written: "Farm.since (Instant)".
+    pub left: BTreeSet<String>,
+    /// Where in the value the writer is now.
+    pub way: String,
+}
+
+fn is_option(info: Option<&TypeInfo>) -> bool {
+    info.is_some_and(|info| info.type_path().starts_with("core::option::Option<"))
+}
+
+/// Text between two quotation marks, as JSON wants it.
+pub(crate) fn quote(text: &mut String, word: &str) {
+    text.push('"');
+    for letter in word.chars() {
+        match letter {
+            '"' => text.push_str("\\\""),
+            '\\' => text.push_str("\\\\"),
+            '\n' => text.push_str("\\n"),
+            '\t' => text.push_str("\\t"),
+            letter if (letter as u32) < 0x20 => { let _ = write!(text, "\\u{:04x}", letter as u32); }
+            letter => text.push(letter),
+        }
+    }
+    text.push('"');
+}
+
+impl Writer<'_> {
+    fn below(&mut self, name: &str, value: &dyn PartialReflect) {
+        let before = self.way.len();
+        self.way.push('.');
+        self.way.push_str(name);
+        self.value(value);
+        self.way.truncate(before);
+    }
+
+    fn row<'v>(&mut self, all: impl Iterator<Item = &'v dyn PartialReflect>) {
+        self.text.push('[');
+        for (number, one) in all.enumerate() {
+            if number > 0 {
+                self.text.push(',');
+            }
+            self.value(one);
+        }
+        self.text.push(']');
+    }
+
+    /// The text of one part by itself, for whatever has no order of its own.
+    fn apart(&mut self, value: &dyn PartialReflect) -> String {
+        let before = std::mem::take(&mut self.text);
+        self.value(value);
+        std::mem::replace(&mut self.text, before)
+    }
+
+    fn list(&mut self, all: &[String]) {
+        self.text.push('[');
+        self.text.push_str(&all.join(","));
+        self.text.push(']');
+    }
+
+    pub fn value(&mut self, value: &dyn PartialReflect) {
+        match value.reflect_ref() {
+            ReflectRef::Struct(all) => {
+                self.text.push('{');
+                for at in 0..all.field_len() {
+                    let (Some(name), Some(field)) = (all.name_at(at), all.field_at(at)) else { continue; };
+                    if at > 0 {
+                        self.text.push(',');
+                    }
+                    quote(&mut self.text, name);
+                    self.text.push(':');
+                    self.below(name, field);
+                }
+                self.text.push('}');
+            }
+            ReflectRef::TupleStruct(all) if all.field_len() == 1 => all.field(0).into_iter().for_each(|one| self.value(one)),
+            ReflectRef::TupleStruct(all) => self.row(all.iter_fields()),
+            ReflectRef::Tuple(all) => self.row(all.iter_fields()),
+            ReflectRef::List(all) => self.row(all.iter()),
+            ReflectRef::Array(all) => self.row(all.iter()),
+            ReflectRef::Set(all) => {
+                let mut texts: Vec<String> = all.iter().map(|one| self.apart(one)).collect();
+                texts.sort();
+                self.list(&texts);
+            }
+            ReflectRef::Map(all) => {
+                let mut pairs: Vec<(String, String)> = all.iter().map(|(key, one)| (self.apart(key), self.apart(one))).collect();
+                pairs.sort();
+                // Words as keys make a plain table, anything else a list of pairs.
+                if pairs.iter().all(|(key, _)| key.starts_with('"')) {
+                    let rows: Vec<String> = pairs.into_iter().map(|(key, one)| format!("{key}:{one}")).collect();
+                    self.text.push('{');
+                    self.text.push_str(&rows.join(","));
+                    self.text.push('}');
+                } else {
+                    let rows: Vec<String> = pairs.into_iter().map(|(key, one)| format!("[{key},{one}]")).collect();
+                    self.list(&rows);
+                }
+            }
+            ReflectRef::Enum(one) => self.choice(value, one),
+            _ => self.plain(value),
+        }
+    }
+
+    fn choice(&mut self, value: &dyn PartialReflect, one: &dyn Enum) {
+        let whole = value.try_as_reflect();
+        let handle = whole.and_then(|whole| self.types.get_type_data::<ReflectHandle>(whole.reflect_type_info().type_id()));
+        if let (Some(whole), Some(handle)) = (whole, handle) {
+            // A picture or a shape from a file is known by its file. One that was made while playing stays as the round makes it.
+            let path = handle.downcast_handle_untyped(whole.as_any()).and_then(|handle| handle.path().map(|path| path.to_string()));
+            return match path {
+                Some(path) => quote(&mut self.text, &path),
+                None => self.text.push_str("null"),
+            };
+        }
+        if is_option(value.get_represented_type_info()) {
+            let Some(inside) = one.field_at(0) else { return self.text.push_str("null"); };
+            let text = self.apart(inside);
+            return if text == "null" { self.text.push_str(r#"{"Some":null}"#) } else { self.text.push_str(&text) };
+        }
+        if one.variant_type() == VariantType::Unit {
+            return quote(&mut self.text, one.variant_name());
+        }
+        self.text.push('{');
+        quote(&mut self.text, one.variant_name());
+        self.text.push(':');
+        let named = one.variant_type() == VariantType::Struct;
+        match (one.field_len(), named) {
+            (1, false) => one.field_at(0).into_iter().for_each(|field| self.value(field)),
+            (many, false) => self.row((0..many).filter_map(|at| one.field_at(at))),
+            (many, true) => {
+                self.text.push('{');
+                for at in 0..many {
+                    let (Some(name), Some(field)) = (one.name_at(at), one.field_at(at)) else { continue; };
+                    if at > 0 {
+                        self.text.push(',');
+                    }
+                    quote(&mut self.text, name);
+                    self.text.push(':');
+                    self.below(name, field);
+                }
+                self.text.push('}');
+            }
+        }
+        self.text.push('}');
+    }
+
+    /// A number, a word, a thing of the world: whatever has no parts.
+    fn plain(&mut self, value: &dyn PartialReflect) {
+        let Some(whole) = value.try_as_reflect() else { return self.leave("unknown"); };
+        let any = whole.as_any();
+        macro_rules! number {
+            ($($kind:ty),*) => { $(if let Some(number) = any.downcast_ref::<$kind>() { let _ = write!(self.text, "{number}"); return; })* };
+        }
+        if let Some(number) = any.downcast_ref::<f32>() {
+            let _ = if number.is_finite() { write!(self.text, "{number:?}") } else { write!(self.text, "\"{number}\"") };
+            return;
+        }
+        number!(i32, u32, usize, bool, u8, i64, u64, isize, u16, i8, i16);
+        // These come back exactly only as words.
+        if let Some(number) = any.downcast_ref::<f64>() {
+            let _ = write!(self.text, "\"{number:?}\"");
+            return;
+        }
+        if let Some(word) = any.downcast_ref::<String>() {
+            return quote(&mut self.text, word);
+        }
+        if let Some(word) = any.downcast_ref::<&'static str>() {
+            return quote(&mut self.text, word);
+        }
+        if let Some(word) = any.downcast_ref::<Cow<'static, str>>() {
+            return quote(&mut self.text, word);
+        }
+        if let Some(one) = any.downcast_ref::<Entity>() {
+            return match self.numbers.get(one) {
+                Some(number) => { let _ = write!(self.text, "{number}"); }
+                None => self.text.push_str("null"),
+            };
+        }
+        let info = whole.reflect_type_info();
+        let mut bytes = Vec::new();
+        let written = self.types.get_type_data::<bevy::reflect::ReflectSerialize>(info.type_id())
+            .is_some_and(|how| how.serialize(whole, &mut serde_json::Serializer::new(&mut bytes)).is_ok());
+        match String::from_utf8(bytes) {
+            Ok(text) if written => self.text.push_str(&text),
+            _ => self.leave(info.type_path_table().short_path()),
+        }
+    }
+
+    fn leave(&mut self, kind: &str) {
+        self.left.insert(format!("{} ({kind})", self.way));
+        self.text.push_str("null");
+    }
+}
+
+/// From the text into the game.
+pub(crate) struct Reader<'a> {
+    pub types: &'a TypeRegistry,
+    pub server: Option<&'a AssetServer>,
+    /// The things of the world by the numbers of the text.
+    pub things: &'a [Option<Entity>],
+    /// What did not fit and got its usual value.
+    pub odd: BTreeSet<String>,
+    pub way: String,
+}
+
+/// A pair or a row of fixed length may still be a mere description: whatever it stands in makes it real.
+type Made = Option<Box<dyn PartialReflect>>;
+
+/// Words that live as long as the program, each only once.
+static WORDS: LazyLock<Mutex<BTreeSet<&'static str>>> = LazyLock::new(|| Mutex::new(BTreeSet::new()));
+
+pub fn for_ever(word: &str) -> &'static str {
+    let mut words = WORDS.lock().unwrap_or_else(|broken| broken.into_inner());
+    if let Some(known) = words.get(word) {
+        return known;
+    }
+    let word: &'static str = Box::leak(word.to_string().into_boxed_str());
+    words.insert(word);
+    word
+}
+
+/// A whole number, also from 3.0 and from "3".
+fn whole_number(value: &Value) -> Option<i128> {
+    match value {
+        Value::Number(number) => number.as_i64().map(i128::from).or(number.as_u64().map(i128::from))
+            .or(number.as_f64().filter(|part| part.fract() == 0.0 && part.abs() < 1e18).map(|part| part as i128)),
+        Value::String(text) => text.parse().ok(),
+        _ => None,
+    }
+}
+
+fn any_number(value: &Value) -> Option<f64> {
+    value.as_f64().or(value.as_str().and_then(|text| text.parse().ok()))
+}
+
+fn same(value: Option<&dyn PartialReflect>) -> Made {
+    let value = value?;
+    value.reflect_clone().map(|one| one.into_partial_reflect()).or_else(|_| value.to_dynamic()).ok()
+}
+
+fn plainly<T: Reflect>(value: T) -> Box<dyn PartialReflect> {
+    Box::new(value)
+}
+
+impl Reader<'_> {
+    fn below<T>(&mut self, name: &str, work: impl FnOnce(&mut Self) -> T) -> T {
+        let before = self.way.len();
+        self.way.push('.');
+        self.way.push_str(name);
+        let done = work(self);
+        self.way.truncate(before);
+        done
+    }
+
+    /// A whole value for the world, not only its description.
+    pub fn whole(&mut self, info: &'static TypeInfo, value: &Value) -> Option<Box<dyn Reflect>> {
+        self.make(info, value, None)?.try_into_reflect().ok()
+    }
+
+    fn strange(&mut self) {
+        self.odd.insert(self.way.clone());
+    }
+
+    /// Fields that are written and that the game does not have any more.
+    fn lost<'n>(&mut self, written: &serde_json::Map<String, Value>, known: impl Fn(&str) -> bool) {
+        for name in written.keys().filter(|name| !known(name.as_str())) {
+            self.odd.insert(format!("{}.{name}", self.way));
+        }
+    }
+
+    /// Puts what is written into what stands there. A field the text does not know keeps what it has.
+    pub fn fill(&mut self, target: &mut dyn PartialReflect, value: &Value) {
+        match (target.reflect_mut(), value) {
+            (ReflectMut::Struct(all), Value::Object(fields)) => {
+                self.lost(fields, |name| all.field(name).is_some());
+                for at in 0..all.field_len() {
+                    let Some(name) = all.name_at(at).map(str::to_string) else { continue; };
+                    if let (Some(value), Some(field)) = (fields.get(&name), all.field_at_mut(at)) {
+                        self.below(&name, |reader| reader.fill(field, value));
+                    }
+                }
+                return;
+            }
+            (ReflectMut::TupleStruct(all), value) if all.field_len() == 1 => {
+                return all.field_mut(0).into_iter().for_each(|field| self.fill(field, value));
+            }
+            (ReflectMut::TupleStruct(all), Value::Array(fields)) => {
+                for (at, value) in fields.iter().enumerate() {
+                    all.field_mut(at).into_iter().for_each(|field| self.fill(field, value));
+                }
+                return;
+            }
+            (ReflectMut::Tuple(all), Value::Array(fields)) => {
+                for (at, value) in fields.iter().enumerate() {
+                    all.field_mut(at).into_iter().for_each(|field| self.fill(field, value));
+                }
+                return;
+            }
+            (ReflectMut::Array(all), Value::Array(fields)) => {
+                for (at, value) in fields.iter().enumerate() {
+                    all.get_mut(at).into_iter().for_each(|field| self.fill(field, value));
+                }
+                return;
+            }
+            _ => {}
+        }
+        let Some(info) = target.get_represented_type_info() else { return; };
+        let Some(new) = self.make(info, value, Some(&*target)) else { return self.strange(); };
+        if target.try_as_reflect_mut().is_none_or(|target| new.try_into_reflect().map_or(true, |new| target.set(new).is_err())) {
+            self.strange();
+        }
+    }
+
+    /// A new value of this kind from what is written. `now` is what stands there now, or something like it.
+    fn make(&mut self, info: &'static TypeInfo, value: &Value, now: Option<&dyn PartialReflect>) -> Made {
+        let id = info.type_id();
+        if let Some(handle) = self.types.get_type_data::<ReflectHandle>(id) {
+            let file = value.as_str().zip(self.server);
+            return match file {
+                Some((path, server)) => {
+                    Some(handle.typed(server.load_builder().load_erased(handle.asset_type_id(), path.to_string())).into_partial_reflect())
+                }
+                None => same(now).or_else(|| self.usual(id)),
+            };
+        }
+        if is_option(Some(info)) {
+            return self.maybe(info, value, now);
+        }
+        // Whatever could not be written stays as it is.
+        if value.is_null() {
+            return same(now).or_else(|| self.usual(id));
+        }
+        let made: Box<dyn PartialReflect> = match info {
+            TypeInfo::Struct(all) => {
+                let Value::Object(fields) = value else { return None; };
+                // Not one field of it is known: that was something else.
+                if all.field_len() > 0 && !fields.is_empty() && !all.iter().any(|field| fields.contains_key(field.name())) {
+                    return None;
+                }
+                self.lost(fields, |name| all.field(name).is_some());
+                let mut new = DynamicStruct::default();
+                for field in all.iter() {
+                    let before = now.and_then(|now| now.reflect_ref().as_struct().ok()?.field(field.name()));
+                    let one = self.part(field.name(), field.type_id(), fields.get(field.name()), before)?;
+                    new.insert_boxed(field.name(), one);
+                }
+                Box::new(new)
+            }
+            TypeInfo::TupleStruct(all) => {
+                let mut new = DynamicTupleStruct::default();
+                for field in all.iter() {
+                    let before = now.and_then(|now| now.reflect_ref().as_tuple_struct().ok()?.field(field.index()));
+                    let written = if all.field_len() == 1 { Some(value) } else { value.get(field.index()) };
+                    new.insert_boxed(self.part("", field.type_id(), written, before)?);
+                }
+                Box::new(new)
+            }
+            TypeInfo::Tuple(all) => {
+                let mut new = DynamicTuple::default();
+                for field in all.iter() {
+                    let before = now.and_then(|now| now.reflect_ref().as_tuple().ok()?.field(field.index()));
+                    new.insert_boxed(self.part("", field.type_id(), value.get(field.index()), before)?);
+                }
+                Box::new(new)
+            }
+            TypeInfo::Array(all) => {
+                let mut new: Vec<Box<dyn PartialReflect>> = Vec::new();
+                for at in 0..all.capacity() {
+                    let before = now.and_then(|now| now.reflect_ref().as_array().ok()?.get(at));
+                    new.push(self.part("", all.item_ty().id(), value.get(at), before)?);
+                }
+                Box::new(DynamicArray::new(new.into_boxed_slice()))
+            }
+            TypeInfo::List(all) => {
+                let Value::Array(items) = value else { return None; };
+                let mut new = self.from(id, &DynamicList::default())?;
+                let item = self.types.get_type_info(all.item_ty().id())?;
+                let before = now.and_then(|now| now.reflect_ref().as_list().ok());
+                for (at, value) in items.iter().enumerate() {
+                    // Something new in every row gets what the rows of a new game have.
+                    let like = before.and_then(|before| before.get(at).or(before.get(0)));
+                    match self.make(item, value, like) {
+                        Some(one) => new.reflect_mut().as_list().ok()?.push(one),
+                        None => self.strange(),
+                    }
+                }
+                return Some(new);
+            }
+            TypeInfo::Set(all) => {
+                let Value::Array(items) = value else { return None; };
+                let mut new = self.from(id, &DynamicSet::default())?;
+                let item = self.types.get_type_info(all.value_ty().id())?;
+                for value in items {
+                    match self.make(item, value, None) {
+                        Some(one) => { new.reflect_mut().as_set().ok()?.insert_boxed(one); }
+                        None => self.strange(),
+                    }
+                }
+                return Some(new);
+            }
+            TypeInfo::Map(all) => {
+                let mut new = self.from(id, &DynamicMap::default())?;
+                let (key, item) = (self.types.get_type_info(all.key_ty().id())?, self.types.get_type_info(all.value_ty().id())?);
+                let pairs: Vec<(Value, &Value)> = match value {
+                    Value::Object(rows) => rows.iter().map(|(name, one)| (Value::String(name.clone()), one)).collect(),
+                    Value::Array(rows) => rows.iter().filter_map(|row| Some((row.get(0)?.clone(), row.get(1)?))).collect(),
+                    _ => return None,
+                };
+                let before = now.and_then(|now| now.reflect_ref().as_map().ok());
+                for (name, value) in pairs {
+                    let name = self.make(key, &name, None);
+                    let like = name.as_ref().and_then(|name| before?.get(&**name));
+                    match (name, self.make(item, value, like)) {
+                        (Some(name), Some(one)) => {
+                            new.reflect_mut().as_map().ok()?.insert_boxed(name, one);
+                        }
+                        _ => self.strange(),
+                    }
+                }
+                return Some(new);
+            }
+            TypeInfo::Enum(all) => {
+                let (name, inside) = match value {
+                    Value::String(name) => (name.as_str(), &Value::Null),
+                    Value::Object(one) if one.len() == 1 => one.iter().next().map(|(name, inside)| (name.as_str(), inside))?,
+                    _ => return None,
+                };
+                let variant = match all.variant(name)? {
+                    VariantInfo::Unit(_) => DynamicVariant::Unit,
+                    VariantInfo::Tuple(fields) => {
+                        let mut new = DynamicTuple::default();
+                        for field in fields.iter() {
+                            let written = if fields.field_len() == 1 { Some(inside) } else { inside.get(field.index()) };
+                            new.insert_boxed(self.part(name, field.type_id(), written, None)?);
+                        }
+                        DynamicVariant::Tuple(new)
+                    }
+                    VariantInfo::Struct(fields) => {
+                        inside.as_object().into_iter().for_each(|inside| self.lost(inside, |name| fields.field(name).is_some()));
+                        let mut new = DynamicStruct::default();
+                        for field in fields.iter() {
+                            let one = self.part(field.name(), field.type_id(), inside.get(field.name()), None)?;
+                            new.insert_boxed(field.name(), one);
+                        }
+                        DynamicVariant::Struct(new)
+                    }
+                };
+                Box::new(DynamicEnum::new(name, variant))
+            }
+            _ => return self.plain(id, value, now),
+        };
+        self.from(id, &*made)
+    }
+
+    /// One field: what is written, or what stands there, or the usual.
+    fn part(&mut self, name: &str, kind: TypeId, value: Option<&Value>, now: Option<&dyn PartialReflect>) -> Made {
+        let info = self.types.get_type_info(kind);
+        let made = match (info, value) {
+            (Some(info), Some(value)) => {
+                let made = self.below(name, |reader| reader.make(info, value, now));
+                if made.is_none() {
+                    self.below(name, |reader| reader.strange());
+                }
+                made
+            }
+            _ => None,
+        };
+        made.or_else(|| same(now)).or_else(|| self.usual(kind))
+    }
+
+    fn maybe(&mut self, info: &'static TypeInfo, value: &Value, now: Option<&dyn PartialReflect>) -> Made {
+        let TypeInfo::Enum(all) = info else { return None; };
+        let Some(VariantInfo::Tuple(some)) = all.variant("Some") else { return None; };
+        let kind = some.field_at(0)?.type_id();
+        let nothing = DynamicEnum::new("None", DynamicVariant::Unit);
+        let inside = match value {
+            Value::Null => return self.from(info.type_id(), &nothing),
+            Value::Object(one) if one.len() == 1 && one.get("Some").is_some_and(Value::is_null) => &Value::Null,
+            value => value,
+        };
+        let before = now.and_then(|now| now.reflect_ref().as_enum().ok()?.field_at(0));
+        // Somebody who is not in the world any more is nobody.
+        if kind == TypeId::of::<Entity>() && self.thing(inside).is_none() {
+            return self.from(info.type_id(), &nothing);
+        }
+        let mut one = DynamicTuple::default();
+        one.insert_boxed(self.part("", kind, Some(inside), before)?);
+        self.from(info.type_id(), &DynamicEnum::new("Some", DynamicVariant::Tuple(one)))
+    }
+
+    fn thing(&self, value: &Value) -> Option<Entity> {
+        self.things.get(value.as_u64()? as usize).copied().flatten()
+    }
+
+    fn plain(&mut self, id: TypeId, value: &Value, now: Option<&dyn PartialReflect>) -> Made {
+        macro_rules! whole {
+            ($($kind:ty),*) => { $(if id == TypeId::of::<$kind>() {
+                return whole_number(value).and_then(|number| <$kind>::try_from(number).ok()).map(plainly);
+            })* };
+        }
+        whole!(i32, u32, usize, u8, i64, u64, isize, u16, i8, i16);
+        if id == TypeId::of::<f32>() {
+            return any_number(value).map(|number| plainly(number as f32));
+        }
+        if id == TypeId::of::<f64>() {
+            return any_number(value).map(plainly);
+        }
+        if id == TypeId::of::<bool>() {
+            return value.as_bool().map(plainly);
+        }
+        if id == TypeId::of::<String>() {
+            return value.as_str().map(|word| plainly(word.to_string()));
+        }
+        if id == TypeId::of::<&'static str>() {
+            return value.as_str().map(|word| plainly(for_ever(word)));
+        }
+        if id == TypeId::of::<Cow<'static, str>>() {
+            return value.as_str().map(|word| plainly(Cow::<'static, str>::Owned(word.to_string())));
+        }
+        if id == TypeId::of::<Entity>() {
+            return self.thing(value).map(plainly).or_else(|| same(now));
+        }
+        self.types.get_type_data::<bevy::reflect::ReflectDeserialize>(id)?.deserialize(value.clone()).ok().map(|one| one.into_partial_reflect())
+    }
+
+    fn from(&self, id: TypeId, made: &dyn PartialReflect) -> Made {
+        match self.types.get_type_data::<bevy::reflect::ReflectFromReflect>(id) {
+            Some(how) => how.from_reflect(made).map(|one| one.into_partial_reflect()),
+            None => made.to_dynamic().ok(),
+        }
+    }
+
+    /// Nobody has said what it is: nothing, none, no word, the first of a choice.
+    fn usual(&self, id: TypeId) -> Made {
+        if let Some(how) = self.types.get_type_data::<ReflectDefault>(id) {
+            return Some(how.default().into_partial_reflect());
+        }
+        if let Some(handle) = self.types.get_type_data::<ReflectHandle>(id) {
+            let uuid = bevy::asset::AssetId::<Image>::DEFAULT_UUID;
+            return Some(handle.typed(UntypedHandle::Uuid { type_id: handle.asset_type_id(), uuid }).into_partial_reflect());
+        }
+        if id == TypeId::of::<Entity>() {
+            return Some(plainly(Entity::PLACEHOLDER));
+        }
+        if id == TypeId::of::<&'static str>() {
+            return Some(plainly(""));
+        }
+        let info = self.types.get_type_info(id)?;
+        let tuple = |kinds: Vec<TypeId>| {
+            let mut new = DynamicTuple::default();
+            for kind in kinds {
+                new.insert_boxed(self.usual(kind)?);
+            }
+            Some(new)
+        };
+        let named = |kinds: Vec<(&'static str, TypeId)>| {
+            let mut new = DynamicStruct::default();
+            for (name, kind) in kinds {
+                new.insert_boxed(name, self.usual(kind)?);
+            }
+            Some(new)
+        };
+        let made: Box<dyn PartialReflect> = match info {
+            TypeInfo::Struct(all) => Box::new(named(all.iter().map(|field| (field.name(), field.type_id())).collect())?),
+            TypeInfo::TupleStruct(all) => {
+                let mut new = DynamicTupleStruct::default();
+                for field in all.iter() {
+                    new.insert_boxed(self.usual(field.type_id())?);
+                }
+                Box::new(new)
+            }
+            TypeInfo::Tuple(all) => Box::new(tuple(all.iter().map(|field| field.type_id()).collect())?),
+            TypeInfo::Array(all) => {
+                let new: Option<Vec<_>> = (0..all.capacity()).map(|_| self.usual(all.item_ty().id())).collect();
+                Box::new(DynamicArray::new(new?.into_boxed_slice()))
+            }
+            TypeInfo::List(_) => Box::new(DynamicList::default()),
+            TypeInfo::Map(_) => Box::new(DynamicMap::default()),
+            TypeInfo::Set(_) => Box::new(DynamicSet::default()),
+            TypeInfo::Enum(all) => {
+                let first = if is_option(Some(info)) { all.variant("None")? } else { all.variant_at(0)? };
+                let variant = match first {
+                    VariantInfo::Unit(_) => DynamicVariant::Unit,
+                    VariantInfo::Tuple(fields) => DynamicVariant::Tuple(tuple(fields.iter().map(|field| field.type_id()).collect())?),
+                    VariantInfo::Struct(fields) => {
+                        DynamicVariant::Struct(named(fields.iter().map(|field| (field.name(), field.type_id())).collect())?)
+                    }
+                };
+                Box::new(DynamicEnum::new(first.name(), variant))
+            }
+            _ => return None,
+        };
+        self.from(id, &*made)
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+    use std::collections::{HashMap, HashSet, VecDeque};
+    use std::time::Duration;
+
+    #[derive(Reflect, Clone, Debug, PartialEq, Default)]
+    enum Crop {
+        #[default]
+        Empty,
+        Seed(u8),
+        Grown { kind: String, wet: bool },
+        Pair(f32, i32),
+    }
+
+    #[derive(Reflect, Clone, Debug, PartialEq)]
+    struct Bed {
+        name: &'static str,
+        crop: Crop,
+        next: Option<Entity>,
+        since: Option<f32>,
+    }
+
+    #[derive(Reflect, Debug, PartialEq, Eq, Hash, Clone, Copy)]
+    enum Fruit { Apple, Plum }
+
+    #[derive(Reflect, Clone, Debug, PartialEq)]
+    struct Farm {
+        day: u32,
+        coins: i64,
+        wealth: f64,
+        far: f32,
+        beds: Vec<Bed>,
+        store: HashMap<String, i32>,
+        fruit: HashMap<Fruit, u16>,
+        places: HashMap<IVec2, bool>,
+        seen: HashSet<u32>,
+        queue: VecDeque<Crop>,
+        three: [Vec3; 3],
+        both: (u8, String),
+        nap: Duration,
+        turn: Quat,
+        way: Option<Vec2>,
+    }
+
+    fn farm() -> Farm {
+        Farm {
+            day: 5, coins: -3, wealth: 0.1 + 0.2, far: f32::INFINITY,
+            beds: vec![Bed { name: "North \"field\"", crop: Crop::Grown { kind: "Rübe\n".into(), wet: true }, next: None, since: Some(0.1) },
+                       Bed { name: "South", crop: Crop::Pair(1e-20, -7), next: Some(Entity::from_raw_u32(7).unwrap()), since: None }],
+            store: HashMap::from([("milk".into(), 3), ("eggs".into(), 12)]), fruit: HashMap::from([(Fruit::Plum, 9), (Fruit::Apple, 1)]),
+            places: HashMap::from([(IVec2::new(1, 2), true), (IVec2::ZERO, false)]), seen: HashSet::from([4, 1]),
+            queue: VecDeque::from([Crop::Seed(3), Crop::Empty]), three: [Vec3::X, Vec3::splat(0.1), Vec3::ZERO], both: (9, "x".into()),
+            nap: Duration::from_millis(1500), turn: Quat::from_rotation_y(0.7), way: Some(Vec2::new(0.3, 1.0 / 3.0)),
+        }
+    }
+
+    pub(crate) fn text(value: &dyn PartialReflect, types: &TypeRegistry) -> (String, Vec<String>) {
+        let numbers = EntityHashMap::from_iter([(Entity::from_raw_u32(7).unwrap(), 1)]);
+        let mut writer = Writer { types, server: None, numbers: &numbers, text: String::new(), left: BTreeSet::new(), way: "Farm".into() };
+        writer.value(value);
+        (writer.text, writer.left.into_iter().collect())
+    }
+
+    fn types() -> TypeRegistry {
+        let mut types = TypeRegistry::new();
+        types.register::<Farm>();
+        types.register::<Older>();
+        types.register::<Clocked>();
+        types
+    }
+
+    /// What a farm looked like in the version before.
+    #[derive(Reflect, Clone, Debug, PartialEq)]
+    struct Older { day: f32, coins: String, gone: u8, beds: Vec<Crop> }
+
+    #[derive(Reflect, Clone, Debug)]
+    struct Clocked { at: bevy::platform::time::Instant, day: u32 }
+
+    #[test]
+    fn a_value_with_everything_in_it_comes_back_as_it_was() {
+        let types = types();
+        let (written, left) = text(&farm(), &types);
+        assert!(left.is_empty(), "{left:?}");
+        let value: Value = serde_json::from_str(&written).unwrap_or_else(|error| panic!("{error}: {written}"));
+        assert_eq!((&value["day"], &value["store"]["eggs"], &value["fruit"]["Plum"], &value["beds"][1]["next"]),
+                   (&5.into(), &12.into(), &9.into(), &1.into()));
+        let things = [None, Some(Entity::from_raw_u32(7).unwrap())];
+        let mut reader = Reader { types: &types, server: None, things: &things, odd: BTreeSet::new(), way: "Farm".into() };
+        let made = reader.make(<Farm as bevy::reflect::Typed>::type_info(), &value, None).expect("a farm");
+        assert_eq!(made.try_downcast_ref::<Farm>(), Some(&farm()));
+        // Into one that stands there already: lists get shorter too.
+        let mut other = farm();
+        (other.beds, other.day, other.way) = (vec![farm().beds[0].clone(); 5], 1, None);
+        reader.fill(&mut other, &value);
+        assert_eq!((other, reader.odd.len()), (farm(), 0));
+        assert_eq!(text(&farm(), &types).0, written, "the same farm gives the same text");
+    }
+
+    #[test]
+    fn what_is_new_keeps_its_usual_value_and_what_does_not_fit_is_counted() {
+        let types = types();
+        let mut now = farm();
+        let mut reader = Reader { types: &types, server: None, things: &[], odd: BTreeSet::new(), way: "Farm".into() };
+        // The older farm had no beds with names, other coins, and something nobody knows any more.
+        let older = Older { day: 8.0, coins: "many".into(), gone: 3, beds: vec![Crop::Seed(1)] };
+        reader.fill(&mut now, &serde_json::from_str(&text(&older, &types).0).unwrap());
+        assert_eq!((now.day, now.coins, now.beds.len(), now.store.len()), (8, -3, 0, 2));
+        assert_eq!(reader.odd.iter().map(String::as_str).collect::<Vec<_>>(), ["Farm.beds", "Farm.coins", "Farm.gone"]);
+        // A row with something new in it takes that from the rows of a new game.
+        let rows: Value = serde_json::from_str(r#"{"beds":[{"name":"A","crop":"Empty"},{"name":"B","crop":"Rocket"}]}"#).unwrap();
+        let mut now = farm();
+        reader.odd.clear();
+        reader.fill(&mut now, &rows);
+        assert_eq!((now.beds.len(), now.beds[0].since, now.beds[0].name, &now.beds[0].crop), (2, Some(0.1), "A", &Crop::Empty));
+        assert_eq!(now.beds[1].crop, Crop::Pair(1e-20, -7), "a crop nobody knows is what stood there");
+        assert_eq!(reader.odd.len(), 1);
+    }
+
+    #[test]
+    fn what_cannot_be_written_is_named_and_stays() {
+        let types = types();
+        let one = Clocked { at: bevy::platform::time::Instant::now(), day: 3 };
+        let (written, left) = text(&one, &types);
+        assert_eq!((written.as_str(), left), (r#"{"at":null,"day":3}"#, vec!["Farm.at (Instant)".to_string()]));
+        let mut two = Clocked { day: 1, ..one.clone() };
+        let mut reader = Reader { types: &types, server: None, things: &[], odd: BTreeSet::new(), way: String::new() };
+        reader.fill(&mut two, &serde_json::from_str(&written).unwrap());
+        assert_eq!((two.day, two.at == one.at, reader.odd.len()), (3, true, 0));
+        assert!(reader.usual(TypeId::of::<Farm>()).is_some_and(|farm| farm.try_downcast_ref::<Farm>().unwrap().three == [Vec3::ZERO; 3]));
+    }
+}

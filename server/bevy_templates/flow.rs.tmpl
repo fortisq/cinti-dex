@@ -1,0 +1,3116 @@
+//! Where the player is: on the title, in a round, in a pause, on a page opened from either, or before the result. The
+//! host carries out what every game needs: start, resume, restart, settings, the list of keys, back, main menu, try
+//! again, next and quit, with mouse, keys and gamepad alike. While a page is open the game stands still, and before
+//! something is lost the host asks.
+//!
+//! A game hands all this over with one call in a plugin's `build`:
+//!
+//! ```ignore
+//! play_rounds(app, new_round).fresh::<Score>();       // new_round: a system that builds one round from nothing
+//! ```
+//!
+//! and says how a round ended: `flow.won("The tower is yours")`, `flow.lost(..)` or `flow.over(..)`. A moment later (moment.rs)
+//! the page of the result comes, and after the last level the ending of the whole game (ending.rs). Winning opens the next
+//! level (levels.rs), `flow.record(..)` keeps the best result of each. A round is cleared
+//! away by the host: what the game made since the round began goes, what was made in `Startup` stays, and every
+//! resource named with `fresh` is as new.
+//!
+//! A game that does not call `play_rounds` turns its pages, stops its time and closes as it always did: no system of
+//! this file runs in it.
+
+use bevy::audio::AudioPlayer;
+use bevy::ecs::archetype::Archetype;
+use bevy::ecs::entity::EntityHashSet;
+use bevy::ecs::message::MessageCursor;
+use bevy::ecs::resource::IsResource;
+use bevy::ecs::schedule::ScheduleLabel;
+use bevy::ecs::system::ScheduleSystem;
+use bevy::input::keyboard::KeyboardInput;
+use bevy::input::mouse::{AccumulatedMouseMotion, AccumulatedMouseScroll, MouseButtonInput, MouseMotion, MouseWheel};
+use bevy::input::InputSystems;
+use bevy::prelude::*;
+use bevy::window::WindowCloseRequested;
+use bevy::world_serialization::{WorldInstance, WorldInstanceSpawner};
+use serde_json::{json, Value};
+use std::any::TypeId;
+use std::fmt::Display;
+use std::hash::Hash;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use crate::actors::{DexAssets, DexModelIndex};
+use crate::carry_on::{self, Way, CONTINUE};
+use crate::dice::DexDice;
+use crate::ending::{self, After, Tale};
+use crate::film::DexFilm;
+use crate::fx::DexEmitter;
+use crate::hud::{ends_game, Hud, HudClick, Number};
+use crate::hud_draw::Hand;
+use crate::hud_ending::{self, Finale};
+use crate::hud_moment::Shown;
+use crate::hud_spec::{Entry, Kind, Screen, Spec};
+use crate::land::Road;
+use crate::levels::{DexBest, Levels, NOWHERE};
+use crate::life::DexLife;
+use crate::moment::{self, Moment};
+use crate::places::{DexLevel, ENDING, MAPS};
+use crate::scene::DexGround;
+use crate::sound::DexLoop;
+use crate::words::word;
+
+/// Who has played shorter than this has nothing to lose yet.
+const WORTH_ASKING: f32 = 10.0;
+/// The cross of the window, clicked again so many seconds after the question came, means it.
+const MEANS_IT: f32 = 1.0;
+/// In a film the next round begins so many seconds after the end of the last one.
+const FILM_GOES_ON: f32 = 2.5;
+
+pub(crate) const TITLE: &str = "main_menu";
+pub(crate) const PAUSE: &str = "pause";
+const SETTINGS: &str = "settings";
+const KEYS: &str = "controls";
+/// What a tester says to win this round, to lose it, to have everything done but the last level, or to come to the end of the
+/// whole game, so that he can see what comes after it. Only the door for testers takes it, and no game that somebody plays has one; the list of things to do does not
+/// name them.
+const WIN_NOW: &str = "win_now";
+const LOSE_NOW: &str = "lose_now";
+const LAST_NOW: &str = "last_now";
+const END_NOW: &str = "end_now";
+/// In this time after the end of a round the game may still say what was reached in it.
+const LAST_WORD: f32 = 0.25;
+/// The game itself leads the player to another place (`flow.begin(..)`).
+pub(crate) const ON_THE_WAY: &str = "on the way";
+/// The player has read that his game cannot be saved, and does it anyway. Whatever else was said about the step follows it.
+pub(crate) const ANYWAY: &str = "anyway ";
+const QUESTION: &str = "are_you_sure";
+const STAY: &str = "ask_stay";
+const GO: &str = "ask_go";
+/// The pages of an end, the best fitting name first.
+const WON: [&str; 3] = ["victory", "won", "result"];
+const LOST: [&str; 4] = ["defeat", "lost", "game_over", "result"];
+const OVER: [&str; 5] = ["draw", "result", "over", "game_over", "victory"];
+
+/// What a button of a page does.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Deed {
+    /// A round from nothing.
+    Start,
+    /// The same, with what was chosen on this page; only on a page with cards.
+    Chosen,
+    /// To where the player goes on (carry_on.rs): the next open level, or what the game remembers: `flow.continued()`.
+    Continue,
+    Resume,
+    Again,
+    Next,
+    Menu,
+    Quit,
+    Back,
+    /// The list of keys.
+    Keys,
+    /// Another page; its name comes along.
+    Open,
+    /// All that the game has kept is forgotten; it always asks before.
+    Erase,
+    /// The first steps of a new player come again (first_steps.rs).
+    Teach,
+    /// The ending of the whole game (ending.rs), and on its own page the next part of it.
+    Ending,
+    /// A round that is won goes on as it stands: the farm is not gone because the wedding was.
+    PlayOn,
+    /// A long game saves itself (long.rs); this button does it now, and that one brings back the game before this one.
+    Save,
+    Before,
+}
+
+/// Which button does what, by its id. A star stands for anything. DEX reads this table too (server/host_flow.py), so that
+/// nobody demands of game code what is done here. A button that opens a page is called `open_<page>` or `<other>_<page>`;
+/// one that is marked `back` goes back whatever its name is.
+pub(crate) const DEEDS: &[(&str, Deed)] = &[
+    ("start", Deed::Start),
+    ("play", Deed::Start),
+    ("new_game", Deed::Start),
+    ("continue", Deed::Continue),
+    ("resume", Deed::Resume),
+    ("restart", Deed::Again),
+    ("again", Deed::Again),
+    ("play_again", Deed::Again),
+    ("draw_again", Deed::Again),
+    ("try_again", Deed::Again),
+    ("retry", Deed::Again),
+    ("next", Deed::Next),
+    ("main_menu", Deed::Menu),
+    ("to_menu", Deed::Menu),
+    ("to_main_menu", Deed::Menu),
+    ("back", Deed::Back),
+    ("close", Deed::Back),
+    ("controls", Deed::Keys),
+    ("keys", Deed::Keys),
+    ("help", Deed::Keys),
+    ("open_controls", Deed::Keys),
+    ("open_keys", Deed::Keys),
+    ("open_help", Deed::Keys),
+    ("erase_progress", Deed::Erase),
+    ("first_steps_again", Deed::Teach),
+    ("the_ending", Deed::Ending),
+    ("the_end_on", Deed::Ending),
+    ("play_on", Deed::PlayOn),
+    ("keep_playing", Deed::PlayOn),
+    ("save", Deed::Save),
+    ("save_game", Deed::Save),
+    ("*_save", Deed::Save),
+    ("game_before", Deed::Before),
+    ("game_before_*", Deed::Before),
+    ("*_restart", Deed::Again),
+    ("next_*", Deed::Next),
+    ("*_to_menu", Deed::Menu),
+    ("*_to_main_menu", Deed::Menu),
+    ("*_main_menu", Deed::Menu),
+    ("*_back", Deed::Back),
+    ("*_controls", Deed::Keys),
+    ("play_*", Deed::Chosen),
+    ("start_*", Deed::Chosen),
+];
+
+/// A page of cards whose name has one of these words, or with a map of the game on a card, says where the next round is.
+/// The host marks what was chosen there; cards of any other page, weapons or cars, are the game's.
+const PLACES: &[&str] = &["map", "level", "mission", "stage", "chapter", "day", "world", "track", "course", "region", "karte"];
+
+// ---------------------------------------------------------------------------
+// For game code
+// ---------------------------------------------------------------------------
+
+/// Hands the way through the game over to the host. `new_round` is a system, or several, that build one round from
+/// nothing: the level `flow.level()` with its map, everybody in it, and every number as it is at the start. DEX has
+/// cleared the last round away and thrown the dice anew before it runs.
+///
+/// The host runs it behind the title, for every start and restart, for the next map, and for a test or a film. A second
+/// file of the game may call this too: its systems belong to the beginning of a round then as well.
+pub fn play_rounds<M>(app: &mut App, new_round: impl IntoScheduleConfigs<ScheduleSystem, M>) -> Rounds<'_> {
+    app.add_systems(NewRound, new_round);
+    if app.world().resource::<DexFlow>().on {
+        return Rounds(app);
+    }
+    app.init_resource::<Plan>();
+    app.world_mut().resource_mut::<DexFlow>().on = true;
+    app.world_mut().resource_mut::<Hud>().guided = true;
+    app.world_mut().resource_mut::<crate::DexInput>().takeover = true;
+    let names: Vec<&str> = if MAPS.is_empty() { vec![crate::PRODUCT] } else { MAPS.iter().map(|map| map.name).collect() };
+    crate::census::offer(app, &names, start_by_name);
+    app.add_systems(PostStartup, first_round)
+        .add_systems(PreUpdate, carry_out.after(InputSystems).after(crate::hud_draw::read_hands).after(crate::hear_the_tester))
+        .add_systems(PostUpdate, settle.before(TransformSystems::Propagate).before(crate::hud_draw::draw));
+    Rounds(app)
+}
+
+#[derive(ScheduleLabel, Clone, Debug, PartialEq, Eq, Hash)]
+struct NewRound;
+
+/// More about the rounds of this game.
+pub struct Rounds<'a>(pub(crate) &'a mut App);
+
+impl Rounds<'_> {
+    /// This resource belongs to one round: before every round it is new again, as `Default` makes it. It need not be
+    /// inserted anywhere else.
+    pub fn fresh<T: Resource + FromWorld>(self) -> Self {
+        self.0.init_resource::<T>();
+        self.0.world_mut().resource_mut::<Plan>().fresh.push(|world| {
+            let new = T::from_world(world);
+            world.insert_resource(new);
+        });
+        self.0.world_mut().resource_mut::<Plan>().fresh_ones.push(TypeId::of::<T>());
+        self
+    }
+
+    /// The levels as short lines, for a game with many small ones: the name, and whatever `new_round` builds it from; it reads
+    /// that again as `flow.level().data`. Without this the levels of the plan are played.
+    pub fn levels(self, lines: &[(&'static str, &'static str)]) -> Self {
+        self.0.world_mut().resource_mut::<DexFlow>().levels.take(lines);
+        self
+    }
+
+    /// The page of the result comes at once: for rounds that end every few seconds.
+    pub fn no_moment(self) -> Self {
+        self.0.world_mut().resource_mut::<DexFlow>().no_moment = true;
+        self
+    }
+}
+
+/// `add_systems(Update, judge.run_if(playing))`: a round is going on and no page is open.
+pub fn playing(flow: Res<DexFlow>) -> bool {
+    flow.playing()
+}
+
+/// The last round was just cleared away. Whoever keeps lists of his own about a round empties them.
+#[derive(Event, Clone, Copy)]
+pub struct DexRoundCleared;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum Stage {
+    #[default]
+    Title,
+    Playing,
+    Over(Ending),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Ending {
+    Won,
+    Lost,
+    Over,
+}
+
+/// What moment.rs has to show now.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum Scene {
+    /// Nothing: the title, or a round.
+    Round,
+    /// A round has ended so many seconds ago, and its page is not there yet.
+    Moment(Ending, f32),
+    Result,
+    /// The ending of the whole game.
+    Finale,
+}
+
+/// A deed, and the page it opens.
+type Step = (Deed, String);
+
+/// Where the player is. Game code says here how a round has ended.
+#[derive(Resource, Default)]
+pub struct DexFlow {
+    /// The game has handed the matter over.
+    on: bool,
+    /// No pages at all: a film, or a game without assets/hud/hud.json.
+    bare: bool,
+    pub(crate) film: bool,
+    pub(crate) stage: Stage,
+    /// The page that is open, as far as this file knows, and those one gets back to from it.
+    pub(crate) page: Option<String>,
+    trail: Vec<String>,
+    /// The key with which the game opened this page: the same key closes it.
+    opener: Option<KeyCode>,
+    /// What waits for the answer of the question, and where the question came from.
+    asks: Option<(Step, Option<String>)>,
+    /// Which map, day or level this is, counted from 0, and which one is chosen for the next start.
+    pub(crate) number: usize,
+    pub(crate) chosen: usize,
+    pub(crate) round: u32,
+    /// How many things stood in the world when this round began: a tester compares it with the next one.
+    things: usize,
+    pub(crate) continued: bool,
+    /// The round that stands there is as `new_round` left it, and nothing was chosen since.
+    pub(crate) untouched: bool,
+    /// Seconds of play that would be lost.
+    unsaved: f32,
+    /// How the round has ended, and what stands under the title of the result.
+    pub(crate) told: Option<(Ending, String)>,
+    /// The moment after it; it stays here, over, until the next round begins. A game may want none.
+    moment: Option<Moment>,
+    no_moment: bool,
+    /// What the game has said about its end: where it was decided, what one could try, and that this was the whole game.
+    decided: Option<Vec3>,
+    hint: String,
+    whole: bool,
+    /// It was won before, and the player wanted to play on: it is not won once more.
+    pub(crate) goes_on: bool,
+    /// How fast the clock of the game ran before the host slowed it down.
+    pace: Option<f32>,
+    /// How far the player is with the whole game.
+    pub(crate) tale: Tale,
+    /// The ending came between: this is what the player had pressed, and it is done after it.
+    after_the_end: Option<Deed>,
+    /// What game code asked for.
+    wishes: Vec<Step>,
+    /// Buttons the game carries out itself although they are called like one of the host's: "Next round" between two deals of cards.
+    mine: Vec<String>,
+    /// The button "Next" was locked, because nothing came after that map.
+    no_next: bool,
+    /// The host stopped the clock, so the host lets it run again.
+    holds: bool,
+    since_end: f32,
+    /// What the player has set (settings.rs), for a tester who looks at that page.
+    pub(crate) settings: Value,
+    /// Which of the first steps is shown and which are done (first_steps.rs), for a tester.
+    pub(crate) steps: Value,
+    /// "free", "hidden" or "caught" (pointer.rs), for a tester too.
+    pub(crate) pointer: &'static str,
+    /// Which levels there are, which are open, and the best of each.
+    pub(crate) levels: Levels,
+    /// The title as hud.json has it, and where "Continue" on it leads now.
+    title: Option<Screen>,
+    way: Option<Way>,
+    /// The game has asked `continued()`: it keeps something of its own to go on with.
+    asked: AtomicBool,
+    /// It has called `saved_at`, so it says by itself when there is something to go on with, and what else it keeps is none.
+    says: bool,
+    /// The whole game is one long state that the host keeps (long.rs), and with one life a new beginning is all that is left.
+    pub(crate) long: bool,
+    pub(crate) one_life: bool,
+    /// What the game has said last about where the player is.
+    pub(crate) said: Option<String>,
+    /// Where the newest state leads, and what a tester reads about it.
+    pub(crate) way_there: Option<Way>,
+    pub(crate) saves: Value,
+}
+
+impl DexFlow {
+    /// The player has won this round. `line` stands under the title of the result; it may be "".
+    pub fn won(&mut self, line: impl Display) {
+        self.end(Ending::Won, line);
+    }
+
+    /// The player has lost it. `line` says why.
+    pub fn lost(&mut self, line: impl Display) {
+        self.end(Ending::Lost, line);
+    }
+
+    /// It is over, neither won nor lost: a day, a score.
+    pub fn over(&mut self, line: impl Display) {
+        self.end(Ending::Over, line);
+    }
+
+    /// With this round the whole game is through: it is won, and after its result comes the ending. Only for a game without
+    /// levels, a year on a farm or a story; with levels the host knows it.
+    pub fn the_end(&mut self, line: impl Display) {
+        self.end(Ending::Won, line);
+        self.whole |= self.stage == Stage::Playing && !self.goes_on;
+    }
+
+    /// Where this round is decided: when it ends, the camera looks there. Without it the host looks where something happened last.
+    pub fn look_at(&mut self, place: Vec3) {
+        self.decided = Some(place).filter(|place| place.is_finite());
+    }
+
+    /// What somebody could try who loses this round, in one friendly sentence. Without it the host takes the goal of the level.
+    pub fn hint(&mut self, line: impl Display) {
+        self.hint = line.to_string();
+    }
+
+    /// Said again and again, or outside a round, it does nothing.
+    fn end(&mut self, ending: Ending, line: impl Display) {
+        if self.stage == Stage::Playing && self.told.is_none() && !(self.goes_on && ending == Ending::Won) {
+            self.told = Some((ending, line.to_string()));
+        }
+    }
+
+    /// A round is going on and no page is open.
+    pub fn playing(&self) -> bool {
+        self.stage == Stage::Playing && self.page.is_none() && self.told.is_none()
+    }
+
+    /// The level of this round: `name`, `map`, `goal`, `light`, `news` (what is new in it), `strength` (1 to 5, how strong the
+    /// other side is) and `data`, the game's own line for it. In a game without levels only the map says something.
+    pub fn level(&self) -> DexLevel {
+        self.levels.get(self.number).copied().unwrap_or(DexLevel { map: self.map(), ..NOWHERE })
+    }
+
+    /// What was reached in this round, once or in every frame: `flow.record("Time", seconds, DexBest::Fastest)`. The host keeps
+    /// the best of every level, shows it on its card and says "New best!" on the page of the result. Answers whether it is
+    /// better than everything before.
+    pub fn record(&mut self, what: impl Display, value: impl Number, best: DexBest) -> bool {
+        // What still flies when the round is over changes nothing any more.
+        let late = self.moment.as_ref().is_some_and(|moment| moment.since > LAST_WORD);
+        self.stage != Stage::Title && !late && self.levels.hear(self.number, what, value, best)
+    }
+
+    /// The map of this round by its name in the template; "" when the game has none.
+    pub fn map(&self) -> &'static str {
+        if let Some(level) = self.levels.get(self.number).filter(|level| !level.map.is_empty()) {
+            return level.map;
+        }
+        MAPS.get(self.number % MAPS.len().max(1)).map_or("", |map| map.name)
+    }
+
+    /// Which map, level or day this round has, counted from 0. "Next" goes one further, a card chooses one.
+    pub fn number(&self) -> usize {
+        self.number
+    }
+
+    /// The player chose "Continue": build what the game remembers instead of a new beginning.
+    pub fn continued(&self) -> bool {
+        self.asked.store(true, Ordering::Relaxed);
+        self.continued
+    }
+
+    /// A button of the game's own begins a round on this map, level or day.
+    pub fn begin(&mut self, number: usize) {
+        self.chosen = number;
+        // In a long game one goes from the village into the cave, or from one day to the next, and nothing is lost by that.
+        // Only on the title it is a new game.
+        self.wishes.push((Deed::Start, if self.stage == Stage::Title { String::new() } else { ON_THE_WAY.into() }));
+    }
+
+    /// Everything up to now is remembered, so leaving loses nothing.
+    pub fn saved(&mut self) {
+        self.unsaved = 0.0;
+    }
+
+    /// The same, and "Continue" on the title leads back here, today and tomorrow: in the round it begins `continued()` is
+    /// true. `line` stands under the button: "Day 5". With "" there is nothing to go on with any more.
+    ///
+    /// In a game that `.saves(..)` the host keeps everything itself, and this is only the line, and a good moment to save.
+    pub fn saved_at(&mut self, line: impl Display) {
+        if self.long {
+            self.said = Some(line.to_string());
+            return;
+        }
+        self.saved();
+        self.says = true;
+        match line.to_string() {
+            line if line.is_empty() => crate::remember::forget(&place_name()),
+            line => {
+                // An update may put another level there, so it is kept by its name too.
+                let level = self.levels.get(self.number).map_or("", |level| level.name);
+                crate::remember::remember(&place_name(), json!({ "line": line, "number": self.number, "level": level, "on": self.goes_on }));
+                self.levels.keep_the_names();
+            }
+        }
+    }
+
+    /// Where that was; none when nothing was said, or when that level is not in the game any more.
+    fn saved_place(&self) -> Option<(String, usize)> {
+        let place = crate::remember::recall(&place_name())?;
+        let number = match (self.levels.count(), place["level"].as_str()) {
+            (0, _) => place["number"].as_u64()? as usize,
+            (_, Some(name)) if !name.is_empty() => self.levels.called(name)?,
+            (count, _) => Some(place["number"].as_u64()? as usize).filter(|number| *number < count)?,
+        };
+        Some((place["line"].as_str()?.to_string(), number))
+    }
+
+    fn loses(&self) -> bool {
+        self.stage == Stage::Playing && !self.bare && !self.long && self.told.is_none() && self.unsaved >= WORTH_ASKING
+    }
+
+    /// Does this button take something away? A long game loses nothing by leaving; a new one is asked for once.
+    fn asks_before(&self, deed: Deed) -> bool {
+        if !self.long || deed == Deed::Erase {
+            return deed == Deed::Erase || self.loses();
+        }
+        let playing = self.stage == Stage::Playing && self.told.is_none();
+        match deed {
+            Deed::Again if self.stage == Stage::Over(Ending::Lost) => false,
+            _ if self.begins_anew(deed) => self.way_there.is_some() || playing && self.unsaved >= WORTH_ASKING,
+            Deed::Again | Deed::Next => playing && self.unsaved >= WORTH_ASKING,
+            _ => false,
+        }
+    }
+
+    /// Whether a long game begins from its first day by this. Between levels "again" is only the same level.
+    pub(crate) fn begins_anew(&self, deed: Deed) -> bool {
+        matches!(deed, Deed::Start | Deed::Chosen) && !self.goes_on_there(deed) || deed == Deed::Again && (self.levels.count() == 0 || self.one_life)
+    }
+
+    /// The card of the chapter a long game stands in: it leads there as "Continue" does, and nothing begins from nothing.
+    pub(crate) fn goes_on_there(&self, deed: Deed) -> bool {
+        self.long && deed == Deed::Chosen && self.stage == Stage::Title && self.levels.count() > 0
+            && self.way_there.as_ref().is_some_and(|way| way.number == self.chosen)
+    }
+
+    /// long.rs: what stands there was played before, however short this time.
+    pub(crate) fn has_played(&mut self) {
+        self.unsaved = WORTH_ASKING;
+    }
+
+    /// How a tester calls this moment.
+    fn phase(&self) -> &'static str {
+        match (self.stage, self.page.as_deref()) {
+            _ if self.in_moment() => "moment",
+            (_, Some(hud_ending::PAGE)) => "ending",
+            (_, Some(QUESTION)) => "question",
+            (Stage::Title, _) => "title",
+            (Stage::Playing, None) => "playing",
+            (Stage::Playing, _) => "paused",
+            (Stage::Over(ending), _) => ending.name(),
+        }
+    }
+}
+
+impl Ending {
+    fn name(self) -> &'static str {
+        match self {
+            Ending::Won => "won",
+            Ending::Lost => "lost",
+            Ending::Over => "over",
+        }
+    }
+
+    fn pages(self) -> &'static [&'static str] {
+        match self {
+            Ending::Won => &WON,
+            Ending::Lost => &LOST,
+            Ending::Over => &OVER,
+        }
+    }
+
+    /// The one of them that this game has.
+    pub(crate) fn page(self, hud: &Hud) -> Option<&'static str> {
+        self.pages().iter().copied().find(|page| hud.spec.as_ref().is_some_and(|spec| spec.screens.contains_key(*page)))
+    }
+
+    /// The end this page is for.
+    fn of(page: &str) -> Option<Ending> {
+        [Ending::Won, Ending::Lost, Ending::Over].into_iter().find(|ending| ending.pages().contains(&page))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// For the other parts of the host
+// ---------------------------------------------------------------------------
+
+/// A page is open in a game that has handed its rounds over: bridge.rs asks it from another thread.
+static PAGE_OPEN: AtomicBool = AtomicBool::new(false);
+
+/// How loud the music and the surroundings are while the round waits.
+const HUSHED: f32 = 0.4;
+
+impl DexFlow {
+    pub(crate) fn handed_over(&self) -> bool {
+        self.on
+    }
+
+    /// A page is open.
+    pub(crate) fn waits(&self) -> bool {
+        self.page.is_some()
+    }
+
+    /// 1, or less while the round waits: the music goes on quietly. On the page of settings one hears how loud it is.
+    pub(crate) fn music(&self) -> f32 {
+        match self.scene() {
+            Scene::Moment(ending, _) => return if ending == Ending::Lost { 0.15 } else { HUSHED },
+            Scene::Result if self.stage == Stage::Over(Ending::Lost) => return 0.6,
+            _ => {}
+        }
+        let waits = self.stage == Stage::Playing && self.page.as_deref().is_some_and(|page| page != SETTINGS);
+        if waits { HUSHED } else { 1.0 }
+    }
+
+    /// The round has ended, and the page of its result is not there yet.
+    fn in_moment(&self) -> bool {
+        self.stage == Stage::Playing && self.told.is_some() && self.moment.as_ref().is_some_and(|moment| !moment.over())
+    }
+
+    pub(crate) fn scene(&self) -> Scene {
+        match (self.stage, &self.told, &self.moment) {
+            _ if self.page.as_deref() == Some(hud_ending::PAGE) => Scene::Finale,
+            (_, Some((ending, _)), Some(moment)) if self.in_moment() => Scene::Moment(*ending, moment.since),
+            (Stage::Over(_), ..) => Scene::Result,
+            _ => Scene::Round,
+        }
+    }
+
+    pub(crate) fn decided(&self) -> Option<Vec3> {
+        self.decided
+    }
+
+    pub(crate) fn length_of_the_moment(&self) -> f32 {
+        self.moment.as_ref().map_or(0.0, |moment| moment.most)
+    }
+
+    /// How fast the clock of the game runs when the host has a say in it.
+    fn wanted_pace(&self, hud: &Hud) -> Option<f32> {
+        match self.scene() {
+            Scene::Moment(ending, _) => Some(self.moment.as_ref()?.pace(ending == Ending::Won)),
+            // Behind a round that was just built nothing may happen yet; after a real one life goes on, only slowly.
+            Scene::Finale => Some(if hud.finale.as_ref().is_some_and(|finale| finale.cut) { 0.15 } else { 0.5 }),
+            _ => None,
+        }
+    }
+
+    /// What a tester reads: where the player is, whatever the game itself says about it, and only what can be done there.
+    pub(crate) fn tell(&self, snapshot: String, hud: Option<&Hud>) -> String {
+        if !self.on {
+            return snapshot;
+        }
+        let Ok(Value::Object(mut state)) = serde_json::from_str(&snapshot) else { return snapshot; };
+        state.insert("phase".into(), self.phase().into());
+        state.insert("round".into(), self.round.into());
+        state.insert("round_things".into(), self.things.into());
+        state.insert("pointer".into(), self.pointer.into());
+        let result = match (self.stage, &self.told) {
+            (Stage::Over(ending), _) => ending.name(),
+            (_, Some((ending, _))) if self.in_moment() => ending.name(),
+            _ => "",
+        };
+        let part = hud.filter(|_| self.scene() == Scene::Finale).and_then(|hud| hud.finale.as_ref()).map(Finale::name);
+        state.insert("ending".into(), self.tale.tell(part));
+        state.insert("result".into(), result.into());
+        if self.page.as_deref() == Some(SETTINGS) && self.settings.is_object() {
+            state.insert(SETTINGS.into(), self.settings.clone());
+        }
+        if self.steps.is_object() {
+            state.insert("first_steps".into(), self.steps.clone());
+        }
+        if !self.map().is_empty() {
+            state.entry("map").or_insert_with(|| self.map().into());
+        }
+        self.levels.tell(&mut state, self.number, self.stage != Stage::Playing || self.page.is_some());
+        if self.long {
+            state.insert("saves".into(), self.saves.clone());
+        }
+        if let Some(way) = self.way.as_ref().filter(|_| self.page.as_deref() == Some(TITLE)) {
+            state.insert(CONTINUE.into(), json!({ "line": way.line, "number": way.number, "own": way.own, "page": way.page }));
+        }
+        if let Some(Value::Object(actions)) = state.get_mut("actions") {
+            if self.playing() {
+                actions.insert(PAUSE.into(), "open the pause page".into());
+            } else {
+                actions.retain(|name, _| name.starts_with("hud:"));
+            }
+        }
+        Value::Object(state).to_string()
+    }
+}
+
+/// bridge.rs: why this action cannot be done now. A player before an open page can only use the page.
+pub fn refuses(action: &str) -> Option<String> {
+    (PAGE_OPEN.load(Ordering::Relaxed) && !works_on_a_page(action))
+        .then(|| json!({ "ok": false, "error": "a page is open: only its buttons can be pressed" }).to_string())
+}
+
+fn works_on_a_page(action: &str) -> bool {
+    ["hud:", "start_map:", "picture:"].iter().any(|start| action.starts_with(start))
+}
+
+/// life.rs: background life was asked for. When a round did it, it goes with the round.
+pub fn life_was_asked_for(world: &mut World) {
+    let round = world.get_resource::<DexFlow>().is_some_and(|flow| flow.round > 0);
+    if let Some(mut plan) = world.get_resource_mut::<Plan>() {
+        plan.life |= round;
+    }
+}
+
+pub fn plugin(app: &mut App) {
+    app.init_resource::<DexFlow>();
+}
+
+/// Under this name stands where the game said that everything is kept.
+pub(crate) fn place_name() -> String {
+    let name = crate::remember::GOES_ON.to_string();
+    // The tests of the host play beside each other in one memory.
+    #[cfg(test)]
+    let name = format!("{name} {:?}", std::thread::current().id());
+    name
+}
+
+/// How a round begins and what outlives it.
+#[derive(Resource, Default)]
+struct Plan {
+    fresh: Vec<fn(&mut World)>,
+    fresh_ones: Vec<TypeId>,
+    /// What stood in the world before the first round.
+    standing: EntityHashSet,
+    /// A round has asked for background life.
+    life: bool,
+    clicks: MessageCursor<HudClick>,
+    /// What the keys and the mouse really do while the game must not hear of it.
+    hands: Option<Hands>,
+}
+
+// ---------------------------------------------------------------------------
+// Rounds
+// ---------------------------------------------------------------------------
+
+/// The first round stands behind the title already; "Start" only lets it run.
+pub(crate) fn first_round(world: &mut World) {
+    let standing = world.archetypes().iter().flat_map(|kind| kind.entities().iter().map(|one| one.id())).collect();
+    world.resource_mut::<Plan>().standing = standing;
+    let film = world.resource::<DexFilm>().filming;
+    let bare = film || !world.resource::<Hud>().present();
+    if bare && !film {
+        warn!("DEX_FLOW this game has no assets/hud/hud.json: there is no title and no pause, rounds follow each other");
+    }
+    let mut flow = world.resource_mut::<DexFlow>();
+    (flow.bare, flow.film) = (bare, film);
+    if !bare {
+        let mut hud = world.resource_mut::<Hud>();
+        add_pages(&mut hud);
+        crate::settings::lay_out(&mut hud);
+    }
+    let number = with_both(world, |flow, hud| {
+        let page = hud.spec.as_ref().and_then(page_of_places).map(str::to_string);
+        flow.levels.begin(&names_on(hud, page.as_deref()));
+        flow.tale.load(!bare);
+        if film {
+            return 0;
+        }
+        if flow.levels.count() == 0 {
+            crate::hud_levels::take_away(hud, page.as_deref(), leads_to_a_place);
+        }
+        flow.levels.lay_out(hud, page.as_deref());
+        if let Some(won) = Ending::Won.page(hud).filter(|_| flow.levels.count() > 0) {
+            crate::hud_levels::lead_on(hud, won, |spec, page, item| matches!(deed_of(spec, page, &item.id), Some((Deed::Next, _))));
+        }
+        flow.levels.begins()
+    });
+    if !crate::long::first(world) {
+        begin_round(world, number, false);
+    }
+    with_both(world, |flow, hud| if bare { flow.stage = Stage::Playing } else { flow.to_title(hud) });
+}
+
+/// Did this come since the first round began?
+pub(crate) fn is_of_a_round(world: &World, one: Entity) -> bool {
+    world.get_resource::<Plan>().is_some_and(|plan| !plan.standing.contains(&one))
+}
+
+/// Is this resource new in every round?
+pub(crate) fn is_fresh(world: &World, kind: TypeId) -> bool {
+    world.get_resource::<Plan>().is_some_and(|plan| plan.fresh_ones.contains(&kind))
+}
+
+/// The cards of the page of places with their names, and whether hud.json has them closed.
+fn names_on(hud: &Hud, page: Option<&str>) -> Vec<(String, bool)> {
+    let screen = page.and_then(|page| hud.spec.as_ref()?.screens.get(page));
+    screen.into_iter().flat_map(cards_on).map(|card| (card.word("title"), card.flag("locked"))).collect()
+}
+
+/// "Next map" and its like: in a game without levels nothing comes next. "Next day" stays, a day needs no place.
+fn leads_to_a_place(spec: &Spec, page: &str, item: &Entry) -> bool {
+    const TO: [&str; 10] = ["map", "level", "mission", "stage", "chapter", "track", "race", "puzzle", "battle", "place"];
+    item.kind == Kind::Button && matches!(deed_of(spec, page, &item.id), Some((Deed::Next, _)))
+        && item.id.split('_').any(|part| TO.contains(&part))
+}
+
+pub(crate) fn with_both<T>(world: &mut World, work: impl FnOnce(&mut DexFlow, &mut Hud) -> T) -> T {
+    world.resource_scope(|world, mut flow: Mut<DexFlow>| work(&mut flow, &mut world.resource_mut::<Hud>()))
+}
+
+/// census.rs: a test or a film begins a map by its name, from wherever it is; the first level on it when there are more.
+fn start_by_name(world: &mut World, name: &str) {
+    let number = world.resource::<DexFlow>().levels.find(name).or(MAPS.iter().position(|map| map.name == name)).unwrap_or(0);
+    crate::long::from_nothing(world);
+    begin_round(world, number, false);
+    with_both(world, |flow, hud| flow.play(hud));
+}
+
+pub(crate) fn begin_round(world: &mut World, number: usize, continued: bool) {
+    clear_round(world);
+    start_the_clock(world);
+    for renew in world.resource::<Plan>().fresh.clone() {
+        renew(world);
+    }
+    with_both(world, |flow, hud| {
+        (flow.number, flow.chosen, flow.continued) = (number, number, continued);
+        flow.round += 1;
+        (flow.untouched, flow.unsaved, flow.told) = (true, 0.0, None);
+        (flow.moment, flow.decided, flow.whole) = (None, None, false);
+        flow.goes_on = continued && crate::remember::recall(&place_name()).is_some_and(|place| place["on"] == true);
+        flow.hint.clear();
+        flow.tale.next_round();
+        flow.levels.new_round();
+        hud.new_round();
+        // What stood under the last result says nothing about the next one.
+        for page in [&WON[..], &LOST, &OVER].concat() {
+            if let Some(state) = hud.states.get_mut(page) {
+                state.note = None;
+            }
+        }
+    });
+    crate::long::before_the_round(world);
+    if let Some(mut dice) = world.get_resource_mut::<DexDice>() {
+        dice.begin_round();
+    }
+    let light = world.resource::<DexFlow>().levels.light(number);
+    crate::levels::light_the_round(world, light);
+    world.run_schedule(NewRound);
+    // Whoever looks for something that stays behind compares the last number of two rounds.
+    let things: usize = world.archetypes().iter().map(|kind| kind.len() as usize).sum();
+    let mut flow = world.resource_mut::<DexFlow>();
+    flow.things = things;
+    let level = flow.levels.get(number).map_or(flow.map(), |level| level.name);
+    info!("DEX_ROUND {} begins: number {number} {level}, {things} things", flow.round);
+    if let Some(mut dice) = world.get_resource_mut::<DexDice>() {
+        dice.round_is_built();
+    }
+    crate::long::after_the_round(world);
+}
+
+/// The last round may have slowed the clock down for its end, or stopped it. The next one runs as fast as the first.
+fn start_the_clock(world: &mut World) {
+    world.resource_mut::<DexFlow>().pace = None;
+    if world.get_resource::<DexAssets>().is_some_and(|assets| !assets.ready) {
+        return; // main.rs and film.rs hold it until every model is here
+    }
+    let mut clock = world.resource_mut::<Time<Virtual>>();
+    if clock.is_paused() {
+        clock.unpause();
+    }
+    if clock.relative_speed() != 1.0 {
+        clock.set_relative_speed(1.0);
+    }
+    world.resource_mut::<DexFlow>().holds = false;
+}
+
+/// Takes away what came since the first round began: everything of the game, and what the host put into the world for it.
+/// Things of the host's own stay, such as its lights for effects, and what stood there before.
+fn clear_round(world: &mut World) {
+    if world.resource::<DexFlow>().round == 0 {
+        return;
+    }
+    let pieces = pieces_of_models(world);
+    let plan = world.resource::<Plan>();
+    let mut goes = Vec::new();
+    for kind in world.archetypes().iter().filter(|kind| !kind.is_empty()) {
+        let owner = owner_of(world, kind, plan.life);
+        let mine = |one: Entity| match owner {
+            Owner::Round => true,
+            Owner::Host => false,
+            // A model comes in pieces, and those of a house that stays must stay too. Any other child was laid there by
+            // this round: cards on a table, a weapon before the camera.
+            Owner::Child => !pieces.contains(&one),
+            Owner::Watcher => world.get::<Observer>(one).is_some_and(|watcher| whose(&watcher.system_name().to_string(), program()).0),
+        };
+        goes.extend(kind.entities().iter().map(|one| one.id()).filter(|one| !plan.standing.contains(one) && mine(*one)));
+    }
+    for one in goes {
+        // One may be gone with its parent already.
+        if let Ok(one) = world.get_entity_mut(one) {
+            one.despawn();
+        }
+    }
+    if std::mem::take(&mut world.resource_mut::<Plan>().life) {
+        crate::life::clear_life(&mut world.commands());
+        world.flush();
+    }
+    crate::fx::forget(world);
+    if let Some(mut heard) = world.get_resource_mut::<Messages<crate::DexLoud>>() {
+        heard.clear();
+    }
+    world.trigger(DexRoundCleared);
+    world.flush();
+}
+
+/// Who has put something into the world.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum Owner {
+    Round,
+    Host,
+    /// A plain child of something.
+    Child,
+    /// An observer: the function that listens tells whose it is.
+    Watcher,
+}
+
+/// How the types of this program begin.
+pub(crate) fn program() -> &'static str {
+    module_path!().split("::").next().unwrap_or("")
+}
+
+/// The pieces all models in the world consist of. They come a while after the model itself, one by one.
+pub(crate) fn pieces_of_models(world: &mut World) -> EntityHashSet {
+    let mut models = world.query::<&WorldInstance>();
+    let Some(spawner) = world.get_resource::<WorldInstanceSpawner>() else { return EntityHashSet::default(); };
+    models.iter(world).flat_map(|model| spawner.iter_instance_entities(**model)).collect()
+}
+
+/// Is a type of the game's own, or one of the host's, part of this name? `MeshMaterial3d<my_game::game::Water>` is the game's.
+pub(crate) fn whose(name: &str, program: &str) -> (bool, bool) {
+    let (mut of_game, mut of_host) = (false, false);
+    for (at, _) in name.match_indices(program) {
+        let own = !name[..at].ends_with(|before: char| before.is_alphanumeric() || before == '_' || before == ':');
+        if let Some(inside) = name[at + program.len()..].strip_prefix("::").filter(|_| own) {
+            // The tests of the host play a game too.
+            let code = inside.starts_with("game::") || cfg!(test) && ["flow::tests::", "long::tests::"].iter().any(|tests| inside.starts_with(tests));
+            (of_game, of_host) = (of_game || code, of_host || !code);
+        }
+    }
+    (of_game, of_host)
+}
+
+/// To a round belongs what carries something of the game's own, a model, a ground, a road, smoke or a sound that the game
+/// ordered, and a plain shape, light, picture or text nobody in the host knows.
+pub(crate) fn owner_of(world: &World, kind: &Archetype, life: bool) -> Owner {
+    let is = |list: &[TypeId], id: Option<TypeId>| id.is_some_and(|id| list.contains(&id));
+    let ordered = [TypeId::of::<DexModelIndex>(), TypeId::of::<DexGround>(), TypeId::of::<Road>(),
+                   TypeId::of::<DexEmitter>(), TypeId::of::<DexLoop>()];
+    let stuff = [TypeId::of::<Transform>(), TypeId::of::<Node>(), TypeId::of::<AudioPlayer>()];
+    let (mut of_game, mut of_host, mut is_ordered, mut is_stuff, mut is_child) = (false, false, false, false, false);
+    for part in kind.iter_components() {
+        let Some(info) = world.components().get_info(part) else { continue; };
+        let id = info.type_id();
+        if is(&[TypeId::of::<IsResource>()], id) || (!life && is(&[TypeId::of::<DexLife>()], id)) {
+            return Owner::Host;
+        }
+        if is(&[TypeId::of::<Observer>()], id) {
+            return Owner::Watcher;
+        }
+        // Only a name that things.rs has given it, or a mark of the title, which draws no light before its page is there.
+        if is(&[TypeId::of::<crate::things::Born>(), TypeId::of::<crate::title::KeptOut>()], id) {
+            continue;
+        }
+        is_child |= is(&[TypeId::of::<ChildOf>()], id);
+        is_ordered |= is(&ordered, id);
+        is_stuff |= is(&stuff, id);
+        let (code, own) = whose(&info.name().to_string(), program());
+        (of_game, of_host) = (of_game || code, of_host || own);
+    }
+    if of_game || is_ordered {
+        Owner::Round
+    } else if of_host || !is_stuff {
+        Owner::Host
+    } else if is_child {
+        Owner::Child
+    } else {
+        Owner::Round
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Pages
+// ---------------------------------------------------------------------------
+
+/// The pages no game can do without, for one whose hud.json has none of this name, and the question.
+fn add_pages(hud: &mut Hud) {
+    let Some(spec) = hud.spec.as_ref() else { return; };
+    let button = |id: &str, name: &str, icon: &str| json!({ "id": id, "type": "button", "text": word(name), "icon": icon });
+    let first = |id: &str, name: &str, icon: &str| {
+        let mut one = button(id, name, icon);
+        one["primary"] = true.into();
+        one
+    };
+    let back = |mut one: Value| {
+        one["back"] = true.into();
+        one
+    };
+    let end = |title: &str, tone: &str, again: &str, id: &str| json!({
+        "title": word(title), "tone": tone, "layout": "result",
+        "items": [first(again, again, "restart"), back(button(&format!("{id}_to_menu"), "main_menu", "home"))],
+    });
+    let mut pages = json!({
+        TITLE: { "title": crate::PRODUCT, "layout": "left", "items": [
+            first("start", "start", "play"), button("open_settings", "settings", "settings"), button("quit", "quit", "exit")] },
+        PAUSE: { "title": word("paused"), "layout": "center", "items": [
+            back(first("resume", "resume", "play")), button("restart", "restart", "restart"),
+            button("pause_settings", "settings", "settings"), button("to_main_menu", "main_menu", "home")] },
+        // Its lines come from hud_settings.rs.
+        SETTINGS: { "title": word("settings"), "layout": "center", "items": [] },
+        QUESTION: { "title": "", "line": word("ask_line"), "layout": "center", "items": [
+            back(first(STAY, "ask_stay", "play")), button(GO, "quit", "")] },
+        hud_ending::PAGE: hud_ending::page(),
+    });
+    for (ending, page) in [
+        (Ending::Won, end("won", "good", "play_again", "victory")), (Ending::Lost, end("lost", "bad", "try_again", "defeat")),
+    ] {
+        if !ending.pages().iter().any(|name| spec.screens.contains_key(*name)) {
+            pages[ending.pages()[0]] = page;
+        }
+    }
+    match Spec::parse(&json!({ "screens": pages }).to_string()) {
+        Ok(more) => hud.add_pages(more),
+        Err(problem) => error!("DEX_FLOW {problem}"),
+    }
+}
+
+/// Does `id` look like `pattern`, in which a star stands for anything?
+fn fits(pattern: &str, id: &str) -> bool {
+    match pattern.split_once('*') {
+        Some((start, end)) => id.len() > start.len() + end.len() && id.starts_with(start) && id.ends_with(end),
+        None => pattern == id,
+    }
+}
+
+fn has_cards(screen: &Screen) -> bool {
+    screen.items.iter().any(|item| item.kind == Kind::Card && item.word("price").is_empty())
+}
+
+/// What the button `id` does on the open page; `None` when only the game knows it.
+pub(crate) fn deed_of(spec: &Spec, open: &str, id: &str) -> Option<Step> {
+    let on = |screen: &&Screen| screen.items.iter().any(|item| item.id == id && item.kind == Kind::Button);
+    let (name, screen) = spec.screens.get_key_value(open).filter(|(_, screen)| on(screen))
+        .or_else(|| spec.screens.iter().find(|(_, screen)| on(screen)))?;
+    let plain = |deed: Deed| Some((deed, String::new()));
+    if ends_game(id) {
+        return plain(Deed::Quit);
+    }
+    if let Some((_, deed)) = DEEDS.iter().find(|(known, _)| *known == id) {
+        // "Continue" goes on from where its page stands: out of the pause into the round, after a win to what comes next.
+        return plain(match (*deed, Ending::of(name)) {
+            (Deed::Continue, _) if name == PAUSE => Deed::Resume,
+            (Deed::Continue, Some(Ending::Lost)) => Deed::Again,
+            (Deed::Continue, Some(_)) => Deed::Next,
+            // "Keep playing" in the pause is the same as "Resume".
+            (Deed::PlayOn, Some(Ending::Lost)) => Deed::Again,
+            (Deed::PlayOn, None) => Deed::Resume,
+            (deed, _) => deed,
+        });
+    }
+    // "pause_settings" opens the settings; the pages of the way itself are no such pages.
+    let page = spec.screens.keys().filter(|page| ![TITLE, PAUSE, QUESTION, name.as_str()].contains(&page.as_str()))
+        .filter(|page| Ending::of(page).is_none() && (id == **page || id.ends_with(&format!("_{page}"))))
+        .max_by_key(|page| page.len());
+    if let Some(page) = page {
+        return Some((Deed::Open, page.clone()));
+    }
+    let deed = DEEDS.iter().filter(|(known, _)| known.contains('*') && fits(known, id)).map(|(_, deed)| *deed)
+        .find(|deed| *deed != Deed::Chosen || has_cards(screen));
+    if deed.is_some() {
+        return deed.map(|deed| (deed, String::new()));
+    }
+    screen.items.iter().find(|item| item.id == id).filter(|item| item.flag("back")).and_then(|_| plain(Deed::Back))
+}
+
+impl DexFlow {
+    fn open(&mut self, hud: &mut Hud, page: &str) {
+        if page == SETTINGS {
+            crate::settings::lay_out(hud);
+        }
+        if page == self.levels.page() {
+            self.levels.lay_out(hud, None);
+        }
+        self.tale.offer(hud, page, self.levels.page(), self.stage == Stage::Title);
+        if page != hud_ending::PAGE {
+            hud.finale = None;
+        }
+        if page != QUESTION {
+            self.asks = None;
+        }
+        if page == TITLE {
+            self.dress_title(hud);
+        }
+        hud.screen(page);
+        if hud.open() == Some(page) {
+            self.page = Some(page.to_string());
+            self.opener = None;
+            self.show_chosen(hud);
+        }
+    }
+
+    /// Where the player goes on; `None` when there is nothing to go on with, and then nobody sees "Continue".
+    fn way_on(&self, hud: &Hud) -> Option<Way> {
+        let count = self.levels.count();
+        if self.long && (self.way_there.is_some() || count == 0) {
+            return self.way_there.clone();
+        }
+        // Where the game said it: `saved_at`.
+        if let Some((line, number)) = self.saved_place() {
+            return Some(Way { line, number, own: true, page: false });
+        }
+        // A game that says no place, but asks whether it goes on: then what it keeps counts, and its own lock on the button.
+        let own = match hud.states.get(CONTINUE).and_then(|state| state.locked) {
+            Some(locked) => !locked,
+            None => !self.says && self.asked.load(Ordering::Relaxed) && crate::remember::keeps_of_its_own(),
+        };
+        if count == 0 {
+            return own.then(|| Way { number: self.number, own, ..default() });
+        }
+        if !self.levels.any_done() {
+            return own.then(|| self.way_to(self.chosen, own));
+        }
+        let page = self.levels.all_done();
+        if page && self.levels.page().is_empty() {
+            return None;
+        }
+        let way = self.way_to(self.levels.goes_on(self.chosen), own);
+        Some(if page { Way { line: self.levels.how_many(), page, ..way } } else { way })
+    }
+
+    fn way_to(&self, number: usize, own: bool) -> Way {
+        Way { line: self.levels.get(number).map_or(String::new(), |level| level.name.into()), number, own, page: false }
+    }
+
+    /// The title with "Continue" or without it.
+    fn dress_title(&mut self, hud: &mut Hud) {
+        let way = self.way_on(hud);
+        let Some(spec) = hud.spec.as_mut() else { return; };
+        if self.title.is_none() {
+            self.title = spec.screens.get(TITLE).cloned();
+        }
+        let Some(plain) = &self.title else { return; };
+        let mut page = carry_on::title(spec, plain, way.as_ref(), self.levels.count() == 0 || way.as_ref().is_some_and(|way| way.own));
+        // Without a page of levels nobody would see here what there is to beat.
+        let best = self.levels.best_of_all();
+        if !best.is_empty() {
+            carry_on::say_the_best(&mut page, &best);
+        }
+        spec.put_page(TITLE, page);
+        self.way = way;
+    }
+
+    /// The game may say a moment after the title has opened whether there is something to go on with.
+    fn look_again(&mut self, hud: &mut Hud) {
+        if self.page.as_deref() == Some(TITLE) && self.way_on(hud) != self.way {
+            self.dress_title(hud);
+            hud.focus = hud.first_focus();
+        }
+    }
+
+    pub(crate) fn to_title(&mut self, hud: &mut Hud) {
+        self.stage = Stage::Title;
+        self.trail.clear();
+        self.open(hud, TITLE);
+    }
+
+    /// The round runs: no page is open.
+    pub(crate) fn play(&mut self, hud: &mut Hud) {
+        self.stage = Stage::Playing;
+        (self.untouched, self.since_end) = (false, 0.0);
+        self.close(hud);
+    }
+
+    fn close(&mut self, hud: &mut Hud) {
+        self.trail.clear();
+        (self.page, self.opener, self.asks) = (None, None, None);
+        hud.close();
+        // Before a title and a result there is always a page.
+        match self.stage {
+            Stage::Playing => {}
+            Stage::Title => self.to_title(hud),
+            Stage::Over(_) => self.wishes.push((Deed::Menu, String::new())),
+        }
+    }
+
+    /// To the page before this one, or into the round.
+    fn back(&mut self, hud: &mut Hud) {
+        match self.trail.pop() {
+            Some(page) => self.open(hud, &page),
+            None if self.stage == Stage::Playing => self.close(hud),
+            None => {}
+        }
+    }
+
+    /// From the open page to another one, and later back again.
+    fn turn_to(&mut self, hud: &mut Hud, page: &str) {
+        let before = self.page.clone();
+        self.open(hud, page);
+        if self.page != before {
+            self.trail.extend(before);
+        }
+    }
+
+    /// The question before something is lost. The safe answer is marked, and Escape means it.
+    pub(crate) fn ask(&mut self, hud: &mut Hud, mut step: Step) {
+        // A question over a question leads back to where the first one came from.
+        let from = match self.asks.take() {
+            Some((_, from)) => from,
+            None => self.page.clone().filter(|page| page != PAUSE && page != QUESTION),
+        };
+        let (title, go) = match step.0 {
+            Deed::Again => ("ask_again", "restart"),
+            Deed::Menu => ("ask_menu", "main_menu"),
+            Deed::Quit => ("ask_quit", "quit"),
+            Deed::Erase => ("ask_erase", "ask_go_erase"),
+            Deed::Before => ("ask_before", "continue"),
+            _ => ("ask_start", "start"),
+        };
+        // Nothing on this PC takes the game that is there now: then nobody promises that it is kept, and who goes on means it.
+        let nowhere = self.long && self.saves["fails"] == true && (matches!(step.0, Deed::Menu | Deed::Quit | Deed::Before) || self.begins_anew(step.0));
+        if nowhere && !step.1.starts_with(ANYWAY) {
+            step.1.insert_str(0, ANYWAY);
+        }
+        let (line, stay) = match step.0 {
+            Deed::Erase => ("ask_erase_line", "ask_keep"),
+            _ if nowhere => ("ask_unsaved_line", if self.stage == Stage::Playing { "ask_stay" } else { "back" }),
+            // The game that is there now is kept beside the new one.
+            deed if self.long && self.begins_anew(deed) => ("ask_new_line", if self.stage == Stage::Playing { "ask_stay" } else { "back" }),
+            _ => ("ask_line", "ask_stay"),
+        };
+        let go = if self.long && self.begins_anew(step.0) { "new_game" } else { go };
+        self.asks = Some((step, from));
+        hud.title(QUESTION, word(title));
+        hud.note(QUESTION, word(line));
+        hud.title(STAY, word(stay));
+        hud.title(GO, word(go));
+        self.open(hud, QUESTION);
+    }
+
+    /// "Keep playing": back to the page the question came over, and into the round otherwise.
+    fn stay(&mut self, hud: &mut Hud) {
+        match self.asks.take() {
+            Some((_, Some(page))) => self.open(hud, &page),
+            _ if self.page.as_deref() == Some(QUESTION) => self.close(hud),
+            _ => {}
+        }
+    }
+
+    /// The card of the map, level or day that begins next is the marked one.
+    fn show_chosen(&self, hud: &mut Hud) {
+        let cards = self.cards();
+        for (id, number) in &cards {
+            hud.choose(id, if *number == self.chosen { "on" } else { "off" });
+        }
+        if !cards.is_empty() {
+            crate::hud_levels::show(hud, self.chosen);
+        }
+    }
+
+    /// The cards of the open page with the number of the level each one stands for, if it is the page of levels.
+    fn cards(&self) -> Vec<(String, usize)> {
+        let open = self.page.as_deref().is_some_and(|page| page == self.levels.page());
+        self.levels.cards().iter().filter(|_| open).cloned().enumerate().map(|(number, id)| (id, number)).collect()
+    }
+
+    /// What comes after this one; without levels there is always a next day or round.
+    pub(crate) fn next(&self) -> Option<usize> {
+        if self.levels.count() == 0 { Some(self.number + 1) } else { self.levels.after(self.number) }
+    }
+}
+
+/// Can one play on from this page?
+pub(crate) fn plays_on(hud: &Hud, page: &str) -> bool {
+    has_one(hud, page, Deed::PlayOn)
+}
+
+/// Does something come after it?
+pub(crate) fn leads_on(hud: &Hud, page: &str) -> bool {
+    has_one(hud, page, Deed::Next)
+}
+
+fn has_one(hud: &Hud, page: &str, deed: Deed) -> bool {
+    let Some(spec) = hud.spec.as_ref() else { return false; };
+    spec.screens.get(page).is_some_and(|screen| screen.items.iter().any(|item| matches!(deed_of(spec, page, &item.id), Some((of, _)) if of == deed)))
+}
+
+fn map_on(card: &Entry) -> Option<usize> {
+    let title = card.word("title").to_lowercase();
+    MAPS.iter().position(|map| map.name.to_lowercase() == title)
+}
+
+fn cards_on(screen: &Screen) -> impl Iterator<Item = &Entry> {
+    screen.items.iter().filter(|item| item.kind == Kind::Card)
+}
+
+/// The page on which one chooses where the next round is. A game with a page of days and one of maps keeps the days itself.
+fn page_of_places(spec: &Spec) -> Option<&str> {
+    spec.screens.iter().filter(|(name, screen)| {
+        screen.items.iter().any(|item| item.kind == Kind::Button && matches!(deed_of(spec, name, &item.id), Some((Deed::Chosen | Deed::Start, _))))
+    }).filter_map(|(name, screen)| {
+        let maps = cards_on(screen).any(|card| map_on(card).is_some());
+        let named = has_cards(screen) && name.split('_').any(|part| PLACES.contains(&part.trim_end_matches('s')));
+        (maps || named).then_some((maps, name.as_str()))
+    }).max().map(|(_, name)| name)
+}
+
+// ---------------------------------------------------------------------------
+// Every frame
+// ---------------------------------------------------------------------------
+
+/// Before the game: what was clicked is done, and while a page is open the game hears no key.
+pub(crate) fn carry_out(world: &mut World) {
+    let page = |world: &World| world.resource::<DexFlow>().page.clone();
+    let before = page(world);
+    for step in std::mem::take(&mut world.resource_mut::<DexFlow>().wishes) {
+        act(world, step);
+    }
+    let clicks: Vec<HudClick> = world.resource_scope(|world, mut plan: Mut<Plan>| {
+        plan.clicks.read(world.resource::<Messages<HudClick>>()).cloned().collect()
+    });
+    for click in clicks {
+        // Mouse and key in one picture: what comes after the page has turned was meant for the old page.
+        if page(world) != before {
+            break;
+        }
+        press(world, &click);
+    }
+    // The key that opened a page closes it.
+    let opener = world.resource::<DexFlow>().opener;
+    if opener.is_some_and(|key| world.resource_mut::<ButtonInput<KeyCode>>().clear_just_pressed(key)) {
+        with_both(world, |flow, hud| flow.back(hud));
+    }
+    mind_the_cross(world);
+    // While the moment after a round runs the game hears nothing either: a key of the player goes on.
+    let flow = world.resource::<DexFlow>();
+    let open = flow.page.is_some() || flow.in_moment();
+    hear_the_tester(world, open);
+    if open {
+        let hands = Hands::take(world);
+        world.resource_mut::<Plan>().hands = Some(hands);
+    }
+}
+
+fn press(world: &mut World, click: &HudClick) {
+    if click.id == STAY {
+        return with_both(world, |flow, hud| flow.stay(hud));
+    }
+    if click.id == GO {
+        let step = world.resource_mut::<DexFlow>().asks.take();
+        return step.into_iter().for_each(|(step, _)| act(world, step));
+    }
+    let step = with_both(world, |flow, hud| {
+        let card = flow.cards().into_iter().find(|(id, _)| *id == click.id).map(|(_, number)| number);
+        if let Some(number) = card.filter(|number| *number != flow.chosen || !flow.levels.is_open(*number)) {
+            if flow.levels.is_open(number) {
+                flow.chosen = number;
+                flow.untouched = false;
+                flow.show_chosen(hud);
+            }
+            return None;
+        }
+        let page = flow.page.as_deref().unwrap_or("");
+        if flow.stage == Stage::Playing && flow.mine.contains(&click.id) {
+            return None;
+        }
+        // Chosen already and pressed again: this one it is.
+        let step = if card.is_some() { Some((Deed::Chosen, String::new())) } else { deed_of(hud.spec.as_ref()?, page, &click.id) };
+        // Whatever else was chosen on the way, a weapon or a car, the round must be built with it.
+        flow.untouched &= step.is_some() || page == SETTINGS;
+        // A game in rounds has nothing to save: what its own button does it knows itself.
+        let mut step = step.filter(|(deed, _)| flow.long || !matches!(deed, Deed::Save | Deed::Before))?;
+        if step.0 == Deed::Before {
+            step.1 = click.id.clone(); // which of them
+        }
+        // Beside "Continue" stands "New game", and a new game begins with its first level, however far the last one came.
+        if step.0 == Deed::Start && page == TITLE && flow.levels.count() > 0 && flow.way.as_ref().is_some_and(|way| way.own) {
+            flow.chosen = 0;
+        }
+        if !matches!(step.0, Deed::Resume | Deed::Back | Deed::Keys | Deed::Open | Deed::Teach) && flow.asks_before(step.0) {
+            flow.ask(hud, step);
+            return None;
+        }
+        Some(step)
+    });
+    if let Some(step) = step {
+        act(world, step);
+    }
+}
+
+/// The ending, and which button had led there: that one is done after it.
+fn show_the_ending(world: &mut World, pressed: Option<Deed>) {
+    let flow = world.resource::<DexFlow>();
+    let ended = matches!(flow.stage, Stage::Over(_));
+    // The place stands there as it was won; from the title the last one is built for it.
+    if !ended {
+        let last = flow.levels.count().checked_sub(1).unwrap_or(flow.number);
+        begin_round(world, last, false);
+    }
+    with_both(world, |flow, hud| {
+        flow.tale.begins();
+        flow.after_the_end = pressed;
+        flow.trail.clear();
+        // Its button says where it leads.
+        let asks_again = matches!(flow.stage, Stage::Over(ending) if ending.page(hud).is_some_and(|page| plays_on(hud, page)));
+        let (text, sign) = match pressed {
+            Some(Deed::PlayOn) => ("play_on", "play"),
+            None if asks_again => ("back", ""),
+            _ => ("main_menu", "home"),
+        };
+        hud.title(hud_ending::ON, word(text));
+        hud.icon(hud_ending::ON, sign);
+        let names = hud.spec.as_ref().map(hud_ending::names).unwrap_or_default();
+        hud.finale = Some(Finale::new(flow.tale.lines(), names, !ended));
+        flow.open(hud, hud_ending::PAGE);
+    });
+}
+
+/// Does it, without asking any more.
+fn act(world: &mut World, (deed, page): Step) {
+    if !matches!(deed, Deed::Resume | Deed::Back | Deed::Keys | Deed::Open | Deed::Teach | Deed::Erase | Deed::Save) {
+        world.resource_mut::<DexFlow>().close_unseen();
+    }
+    if crate::long::act(world, deed, &page) {
+        return;
+    }
+    let flow = world.resource::<DexFlow>();
+    let (number, chosen) = (flow.number, flow.chosen);
+    let ended = matches!(flow.stage, Stage::Over(_));
+    match deed {
+        // Whoever has just played the whole game sees its ending before he is on the title again.
+        Deed::Menu | Deed::PlayOn if ended && flow.tale.is_owed() => show_the_ending(world, Some(deed)),
+        Deed::PlayOn => with_both(world, |flow, hud| if ended { flow.play_on(hud) } else { flow.back(hud) }),
+        Deed::Ending => {
+            if flow.scene() == Scene::Finale {
+                if world.resource_mut::<Hud>().finale.as_mut().is_some_and(Finale::go_on) {
+                    return;
+                }
+                // What was pressed before it came; else the page of the result again, where one may play on.
+                let pressed = with_both(world, |flow, _| flow.after_the_end.take());
+                if pressed.is_some() || !with_both(world, |flow, hud| flow.back_to_the_result(hud)) {
+                    act(world, (pressed.unwrap_or(Deed::Menu), page));
+                }
+                return;
+            }
+            show_the_ending(world, None);
+        }
+        Deed::Start | Deed::Chosen => {
+            let flow = world.resource::<DexFlow>();
+            let stands = flow.stage == Stage::Title && flow.untouched && number == chosen;
+            if !stands {
+                begin_round(world, chosen, false);
+            }
+            with_both(world, |flow, hud| flow.play(hud));
+        }
+        Deed::Continue => {
+            let way = world.resource_scope(|world, flow: Mut<DexFlow>| flow.way_on(world.resource::<Hud>()));
+            let way = way.unwrap_or(Way { number, own: true, ..default() });
+            if way.page {
+                return with_both(world, |flow, hud| {
+                    let page = flow.levels.page().to_string();
+                    flow.turn_to(hud, &page);
+                });
+            }
+            let flow = world.resource::<DexFlow>();
+            let stands = flow.stage == Stage::Title && flow.untouched && number == way.number && !way.own;
+            if !stands {
+                begin_round(world, way.number, way.own);
+            }
+            with_both(world, |flow, hud| flow.play(hud));
+        }
+        Deed::Again | Deed::Next => {
+            let next = world.resource::<DexFlow>().next().filter(|_| deed == Deed::Next);
+            begin_round(world, next.unwrap_or(number), false);
+            with_both(world, |flow, hud| flow.play(hud));
+        }
+        Deed::Menu | Deed::Erase => {
+            // Without its memory a game begins with its first level, as on the first day. After one that is done it goes on
+            // with the next, so that "Start" on the title is always the way on.
+            let erased = deed == Deed::Erase;
+            if erased {
+                crate::remember::forget_all();
+                crate::first_steps::again(world);
+                info!("DEX_FLOW what the game had kept is erased");
+                let mut flow = world.resource_mut::<DexFlow>();
+                flow.levels.load();
+                let there = !flow.bare;
+                flow.tale.load(there);
+            }
+            let goes_on = world.resource::<DexFlow>().levels.goes_on(number);
+            if erased || !crate::long::load_again(world) {
+                begin_round(world, if erased { 0 } else { goes_on }, false);
+            }
+            with_both(world, |flow, hud| flow.to_title(hud));
+        }
+        Deed::Quit => {
+            world.write_message(AppExit::Success);
+        }
+        Deed::Teach => {
+            crate::first_steps::again(world);
+            world.resource_mut::<Hud>().note(crate::hud_settings::STEPS, word("steps_come"));
+        }
+        Deed::Resume => with_both(world, |flow, hud| if flow.stage == Stage::Playing { flow.close(hud) } else { flow.back(hud) }),
+        Deed::Back => {
+            // "Back" on the page of a result leads to the title.
+            let ended = with_both(world, |flow, _| matches!(flow.stage, Stage::Over(_)) && flow.trail.is_empty());
+            if ended {
+                return act(world, (Deed::Menu, String::new()));
+            }
+            with_both(world, |flow, hud| flow.back(hud));
+        }
+        Deed::Keys => with_both(world, |flow, hud| if hud.has(KEYS) { flow.turn_to(hud, KEYS) }),
+        Deed::Open => with_both(world, |flow, hud| flow.turn_to(hud, &page)),
+        Deed::Save | Deed::Before => {}
+    }
+}
+
+/// The cross of the window and Alt+F4 ask too, but only while something would be lost.
+fn mind_the_cross(world: &mut World) {
+    if world.get_resource::<Messages<WindowCloseRequested>>().is_none_or(|crosses| crosses.is_empty()) {
+        return;
+    }
+    let asked = matches!(&world.resource::<DexFlow>().asks, Some(((Deed::Quit, _), _)));
+    let unsaved = !asked && crate::long::holds_the_window(world);
+    let stays = with_both(world, |flow, hud| {
+        if matches!(&flow.asks, Some(((Deed::Quit, _), _))) {
+            return hud.open_for <= MEANS_IT;
+        }
+        let loses = flow.loses() || unsaved;
+        if loses {
+            flow.ask(hud, (Deed::Quit, String::new()));
+        } else {
+            flow.close_unseen();
+        }
+        loses
+    });
+    if stays {
+        world.resource_mut::<Messages<WindowCloseRequested>>().clear();
+    }
+}
+
+fn hear_the_tester(world: &mut World, open: bool) {
+    PAGE_OPEN.store(open, Ordering::Relaxed);
+    let mut playtest = world.resource_mut::<crate::DexPlaytest>();
+    if open {
+        playtest.inbox.clear();                  // it came in the moment in which the page opened
+        return;
+    }
+    let before = playtest.inbox.len();
+    playtest.inbox.retain(|action| action != PAUSE);
+    if playtest.inbox.len() < before {
+        with_both(world, |flow, hud| flow.pause(hud));
+        return;
+    }
+    crate::long::holds_the_tester(world);
+    let mut playtest = world.resource_mut::<crate::DexPlaytest>();
+    let ends = |action: &str| [WIN_NOW, LOSE_NOW, LAST_NOW, END_NOW].contains(&action);
+    let wanted = playtest.inbox.iter().find(|action| ends(action)).cloned();
+    playtest.inbox.retain(|action| !ends(action));
+    let mut flow = world.resource_mut::<DexFlow>();
+    match wanted.as_deref() {
+        Some(WIN_NOW) => flow.won(""),
+        Some(LOSE_NOW) => flow.lost(""),
+        Some(END_NOW) => flow.the_end(""),
+        Some(LAST_NOW) if flow.levels.count() > 0 => {
+            flow.levels.only_the_last_waits();
+            let last = flow.levels.count() - 1;
+            flow.begin(last);
+        }
+        _ => {}
+    }
+}
+
+fn hush<T: Message>(world: &mut World) {
+    if let Some(mut all) = world.get_resource_mut::<Messages<T>>() {
+        all.clear();
+    }
+}
+
+/// Keys and mouse as they are, kept aside while the game sees them untouched.
+struct Hands {
+    keys: ButtonInput<KeyCode>,
+    mouse: ButtonInput<MouseButton>,
+}
+
+impl Hands {
+    fn take(world: &mut World) -> Hands {
+        fn quiet<T: Clone + Eq + Hash + Send + Sync + 'static>(world: &mut World, stays: &[T]) -> ButtonInput<T> {
+            let mut now = world.resource_mut::<ButtonInput<T>>();
+            let real = now.clone();
+            now.reset_all();
+            for key in stays.iter().filter(|key| real.just_pressed((*key).clone())) {
+                now.press(key.clone());
+            }
+            real
+        }
+        // F11 fills the screen on every page too (main.rs).
+        let hands = Hands { keys: quiet(world, &[KeyCode::F11]), mouse: quiet(world, &[]) };
+        if let Some(mut moved) = world.get_resource_mut::<AccumulatedMouseMotion>() {
+            moved.delta = Vec2::ZERO;
+        }
+        if let Some(mut wheel) = world.get_resource_mut::<AccumulatedMouseScroll>() {
+            wheel.delta = Vec2::ZERO;
+        }
+        // Some read what comes from mouse and keyboard one by one.
+        hush::<MouseMotion>(world);
+        hush::<MouseWheel>(world);
+        hush::<MouseButtonInput>(world);
+        hush::<KeyboardInput>(world);
+        hands
+    }
+
+    fn give_back(self, world: &mut World) {
+        *world.resource_mut::<ButtonInput<KeyCode>>() = self.keys;
+        *world.resource_mut::<ButtonInput<MouseButton>>() = self.mouse;
+    }
+}
+
+/// After the game: pages it turned itself, the end of a round, Escape, and the clock.
+pub(crate) fn settle(world: &mut World) {
+    if let Some(hands) = world.resource_mut::<Plan>().hands.take() {
+        hands.give_back(world);
+    }
+    let step = world.resource::<Time<Virtual>>().delta_secs();
+    let keys = world.resource::<ButtonInput<KeyCode>>().clone();
+    let start = world.query::<&Gamepad>().iter(world).any(|pad| pad.just_pressed(GamepadButton::Start));
+    let real = world.resource::<Time<Real>>().delta_secs().min(0.25);
+    let hands = hands_of(world);
+    let mut hud = world.resource_mut::<Hud>();
+    // F11 only fills the screen.
+    let pressed = hands.iter().any(|(hand, new)| *new && *hand != Hand::Key(KeyCode::F11) && hud.lately.has_rested(*hand));
+    let escapes = hud.is_meant(Hand::Key(KeyCode::Escape));         // asked before this press is noted down
+    hud.lately.watch(real, hands.into_iter().map(|(hand, _)| hand));
+    let pressed = pressed && world.resource::<DexFlow>().in_moment();
+    // `still` = the clock of the game stands. Behind the ending the place lives on slowly.
+    let (open, still, wanted) = with_both(world, |flow, hud| {
+        if flow.bare {
+            flow.go_on_alone(step);
+            return (false, false, None);
+        }
+        let turned = flow.follow(hud, &keys);
+        if flow.playing() {
+            flow.unsaved += step;
+        }
+        if flow.moment_goes(hud, real, pressed) {
+            return (true, false, flow.wanted_pace(hud));
+        }
+        // Whoever wanted a pause in the moment in which the round ends has to see how it ended first.
+        let turned = flow.end_round(hud) || turned || !escapes;
+        flow.hear_late(hud);
+        flow.look_again(hud);
+        if !turned && (start || pause_key(hud).is_some_and(|key| keys.just_pressed(key))) {
+            flow.pause_or_go_on(hud);
+        } else if !turned && keys.just_pressed(KeyCode::Escape) {
+            flow.escape(hud);
+        }
+        (flow.page.is_some(), flow.page.is_some() && flow.scene() != Scene::Finale, flow.wanted_pace(hud))
+    });
+    PAGE_OPEN.store(open, Ordering::Relaxed);
+    // Only who stopped the clock lets it run again: a game may stand still for a reason of its own.
+    let (holds, mut pace) = (world.resource::<DexFlow>().holds, world.resource::<DexFlow>().pace);
+    let mut clock = world.resource_mut::<Time<Virtual>>();
+    match wanted {
+        Some(part) => {
+            let own = *pace.get_or_insert(clock.relative_speed());
+            clock.set_relative_speed(own * part);
+        }
+        None => pace.take().into_iter().for_each(|own| clock.set_relative_speed(own)),
+    }
+    let holds = match (still, holds) {
+        (true, _) if !clock.is_paused() => {
+            clock.pause();
+            true
+        }
+        (false, true) => {
+            clock.unpause();
+            false
+        }
+        _ => holds,
+    };
+    let mut flow = world.resource_mut::<DexFlow>();
+    (flow.holds, flow.pace) = (holds, pace);
+}
+
+/// Every key, every button of the mouse and of a gamepad that is down in this picture, and whether it has just gone down.
+fn hands_of(world: &mut World) -> Vec<(Hand, bool)> {
+    fn all<T: Copy + Eq + Hash + Send + Sync + 'static>(input: &ButtonInput<T>, hand: fn(T) -> Hand) -> impl Iterator<Item = (Hand, bool)> + '_ {
+        input.get_just_pressed().map(move |one| (hand(*one), true)).chain(input.get_pressed().map(move |one| (hand(*one), false)))
+    }
+    let mut hands: Vec<_> = all(world.resource::<ButtonInput<KeyCode>>(), Hand::Key).chain(all(world.resource::<ButtonInput<MouseButton>>(), Hand::Mouse)).collect();
+    hands.extend(world.query::<&Gamepad>().iter(world).flat_map(|pad| all(pad.digital(), Hand::Pad)));
+    hands
+}
+
+/// "P" pauses too when the list of keys says so.
+fn pause_key(hud: &Hud) -> Option<KeyCode> {
+    let says = |what: &str| ["pause", "pausen"].iter().any(|word| what.to_lowercase().contains(word));
+    let listed = hud.spec.as_ref()?.controls.iter().any(|(key, what)| key.eq_ignore_ascii_case("p") && says(what));
+    listed.then_some(KeyCode::KeyP)
+}
+
+impl DexFlow {
+    /// During a round this button is the game's own, whatever it is called: a finished system from the shelf says so for its page.
+    #[allow(dead_code)]
+    pub(crate) fn leave_to_the_game(&mut self, button: &str) {
+        if !self.mine.iter().any(|known| known == button) {
+            self.mine.push(button.into());
+        }
+    }
+
+    /// Game code may open and close pages itself: a market, a bag. They are pages like all others then. True when it did.
+    fn follow(&mut self, hud: &mut Hud, keys: &ButtonInput<KeyCode>) -> bool {
+        let open = hud.open().map(str::to_string);
+        if open == self.page {
+            return false;
+        }
+        let Some(page) = open else {
+            match self.page.clone() {
+                // Before a title and a result there must be a page.
+                Some(page) if self.stage != Stage::Playing => {
+                    let first = self.trail.first().cloned().unwrap_or(page);
+                    self.trail.clear();
+                    self.open(hud, &first);
+                }
+                _ => self.close(hud),
+            }
+            return true;
+        };
+        if self.in_moment() {
+            hud.close();
+            return true;
+        }
+        if self.stage == Stage::Playing && page != PAUSE {
+            if let Some(ending) = Ending::of(&page) {
+                self.close(hud);
+                self.told.get_or_insert((ending, String::new()));
+                return true;
+            }
+        }
+        if page == TITLE && self.stage != Stage::Title {
+            self.wishes.push((Deed::Menu, String::new()));
+        }
+        match self.trail.iter().position(|before| *before == page) {
+            Some(place) => self.trail.truncate(place),
+            None if page == PAUSE || page == TITLE => self.trail.clear(),
+            None => self.trail.extend(self.page.take()),
+        }
+        let mut pressed = keys.get_just_pressed().copied();
+        self.opener = pressed.next().filter(|key| self.trail.is_empty() && *key != KeyCode::Escape && pressed.next().is_none());
+        self.page = Some(page);
+        self.show_chosen(hud);
+        true
+    }
+
+    /// The game has said how the round ended, and a moment runs before the page of the result comes. True as long as it does.
+    fn moment_goes(&mut self, hud: &mut Hud, seconds: f32, pressed: bool) -> bool {
+        let Some((ending, line)) = self.told.clone().filter(|_| self.stage == Stage::Playing && self.page.is_none()) else { return false; };
+        if let Some(moment) = self.moment.as_mut() {
+            moment.step(seconds, pressed);
+        } else {
+            self.close_the_round(ending, &line);
+            let most = if self.no_moment { 0.0 } else { moment::length(ending) };
+            self.moment = Some(Moment::new(most));
+            if let Some(page) = ending.page(hud).filter(|_| most > 0.0) {
+                let screen = &hud.spec.as_ref().unwrap().screens[page];
+                let title = hud.states.get(page).and_then(|state| state.title.clone()).unwrap_or_else(|| screen.title.clone());
+                let won = ending == Ending::Won;
+                let sign = if won { ENDING.sign } else { "" };
+                hud.moment = Some(Shown { sign: sign.into(), won, title, tone: screen.tone.clone(), since: 0.0 });
+            }
+        }
+        self.in_moment()
+    }
+
+    /// What was reached is written down at once: nothing that happens from now on changes it, not even a closed window.
+    fn close_the_round(&mut self, ending: Ending, line: &str) {
+        info!("DEX_ROUND {} ends: {}", self.round, ending.name());
+        self.unsaved = 0.0;
+        self.levels.close(self.number, ending != Ending::Lost);
+        // Whoever was in the middle of this level is through: the way on is the next one.
+        let here = self.saved_place().is_some_and(|(_, number)| number == self.number);
+        if here && self.levels.count() > 0 && ending != Ending::Lost {
+            crate::remember::forget(&place_name());
+        }
+        if self.whole || self.tale.comes_with(ending, self.levels.count(), self.levels.all_done()) {
+            // Of several endings only the game knows which one it was.
+            self.tale.reach(if self.whole || ENDING.several { line } else { "" });
+        }
+    }
+
+    /// The game has said how the round ended while a page was open, and the player leaves before anybody could show it: it counts all the same.
+    fn close_unseen(&mut self) {
+        if self.stage != Stage::Playing || self.bare || self.moment.is_some() {
+            return;
+        }
+        if let Some((ending, line)) = self.told.clone() {
+            self.close_the_round(ending, &line);
+            self.moment = Some(Moment::new(0.0));
+        }
+    }
+
+    /// The round that is over goes on as it stands. What the game says about winning it is not heard again.
+    fn play_on(&mut self, hud: &mut Hud) {
+        self.goes_on = true;
+        (self.told, self.moment, self.decided, self.whole) = (None, None, None, false);
+        (hud.moment, hud.finale) = (None, None);
+        self.levels.new_round();
+        if let Some(mut place) = crate::remember::recall(&place_name()) {
+            place["on"] = true.into();
+            crate::remember::remember(&place_name(), place);
+        }
+        self.play(hud);
+    }
+
+    /// After the ending: the page of the result again, where one may play on. False when there is no such page.
+    fn back_to_the_result(&mut self, hud: &mut Hud) -> bool {
+        let Stage::Over(ending) = self.stage else { return false; };
+        let Some(page) = ending.page(hud).filter(|page| plays_on(hud, page)) else { return false; };
+        self.show_result(hud, ending, page);
+        true
+    }
+
+    /// The page of the result opens. True when it did.
+    fn end_round(&mut self, hud: &mut Hud) -> bool {
+        if self.page.is_some() || self.stage != Stage::Playing {
+            return false;
+        }
+        let Some((ending, line)) = self.told.take() else { return false; };
+        let Some(page) = ending.page(hud) else { return false; };
+        self.stage = Stage::Over(ending);
+        // Won for good, and nothing is left to do: "Continue" would lead back to the day before.
+        if self.levels.count() == 0 && self.tale.is_owed() && !plays_on(hud, page) {
+            crate::remember::forget(&place_name());
+        }
+        if !line.is_empty() {
+            hud.note(page, line);
+        }
+        self.show_result(hud, ending, page);
+        hud.surprise();
+        true
+    }
+
+    fn show_result(&mut self, hud: &mut Hud, ending: Ending, page: &str) {
+        self.tale.undress(hud, page);
+        crate::hud_levels::put_best(hud, page, &self.levels.lines());
+        let comes = self.next();
+        let last = comes.is_none();
+        let next: Vec<(String, String)> = hud.spec.iter().flat_map(|spec| {
+            spec.screens[page].items.iter().filter(|item| matches!(deed_of(spec, page, &item.id), Some((Deed::Next, _))))
+        }).map(|item| (item.id.clone(), item.word("text").to_string())).collect();
+        // After the last map nothing comes next, and the button says so. What the game has locked itself stays as it is.
+        for (id, text) in next {
+            if last || self.no_next {
+                hud.lock(&id, last);
+                hud.title(&id, if last { self.levels.why_not(self.number) } else { text });
+            }
+        }
+        self.no_next = last;
+        let hint = ending::hint(&self.hint, &self.steps, self.levels.get(self.number).map_or("", |level| level.goal));
+        let next = comes.map(|next| self.levels.get(next).map_or("", |level| level.name));
+        self.tale.dress(hud, page, &After { ending, next, levels: self.levels.page(), hint }, deed_of);
+        self.trail.clear();
+        self.open(hud, page);
+    }
+
+    /// A game may say what was reached a moment after it has said how the round ended.
+    fn hear_late(&mut self, hud: &mut Hud) {
+        let Stage::Over(ending) = self.stage else { return; };
+        if !self.levels.has_news() {
+            return;
+        }
+        let before = self.levels.lines();
+        self.levels.close(self.number, ending != Ending::Lost);
+        if let Some(page) = ending.page(hud).filter(|_| self.levels.lines() != before) {
+            crate::hud_levels::put_best(hud, page, &self.levels.lines());
+        }
+    }
+
+    pub(crate) fn pause(&mut self, hud: &mut Hud) {
+        if self.playing() {
+            self.trail.clear();
+            self.open(hud, PAUSE);
+        }
+    }
+
+    /// Start on a gamepad, or the key for it.
+    fn pause_or_go_on(&mut self, hud: &mut Hud) {
+        match self.page.as_deref() {
+            None => self.pause(hud),
+            Some(PAUSE) => self.close(hud),
+            Some(_) => {}
+        }
+    }
+
+    /// Escape, and there is nothing to go back to: the page of a result leads to the title. A page with a button marked
+    /// `back` was closed by it before (hud_menu.rs), and a game that needs Escape for something of its own takes it away
+    /// with `keys.clear_just_pressed(KeyCode::Escape)`.
+    fn escape(&mut self, hud: &mut Hud) {
+        match self.page.as_deref() {
+            None => self.pause(hud),
+            Some(QUESTION) => self.stay(hud),
+            Some(_) if matches!(self.stage, Stage::Over(_)) && self.trail.is_empty() => self.wishes.push((Deed::Menu, String::new())),
+            Some(_) => self.back(hud),
+        }
+    }
+
+    /// Nobody turns a page in a film: round follows round. A game without pages goes on to the next level by itself.
+    fn go_on_alone(&mut self, step: f32) {
+        if let Some((ending, _)) = self.told.take() {
+            (self.stage, self.since_end) = (Stage::Over(ending), 0.0);
+            // A film shows one level again and again and reaches nothing for anybody.
+            if !self.film {
+                self.levels.close(self.number, ending != Ending::Lost);
+            }
+        } else if matches!(self.stage, Stage::Over(_)) {
+            self.since_end += step;
+            if self.since_end >= FILM_GOES_ON && self.wishes.is_empty() {
+                let on = self.levels.count() > 0 && !self.film && self.stage != Stage::Over(Ending::Lost);
+                self.wishes.push((if on { Deed::Next } else { Deed::Again }, String::new()));
+            }
+        }
+    }
+}
+
+/// The small game of these tests, for those of long.rs.
+#[cfg(test)]
+pub(crate) mod trial {
+    pub(crate) use super::tests::{at, click, end, state, tap, wait, world, PAGES};
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bevy::time::{TimePlugin, TimeUpdateStrategy};
+    use std::time::Duration;
+
+    pub(crate) const PAGES: &str = r#"{"controls":[["W","Walk"],["P","Pause"]],"screens":{
+        "main_menu":{"title":"T","items":[{"id":"start","type":"button","text":"Start","primary":true},
+            {"id":"open_map_select","type":"button","text":"Maps"},{"id":"open_settings","type":"button","text":"Settings"},
+            {"id":"open_help","type":"button","text":"Keys"},{"id":"quit","type":"button","text":"Quit"}]},
+        "map_select":{"title":"Maps","items":[{"id":"map_1","type":"card","title":"One"},{"id":"map_2","type":"card","title":"Two"},
+            {"id":"map_3","type":"card","title":"Three"},{"id":"play_map","type":"button","text":"Play"},
+            {"id":"zurueck","type":"button","text":"Back","back":true}]},
+        "settings":{"title":"Settings","items":[{"id":"start_music","type":"button","text":"Hear it"},
+            {"id":"settings_back","type":"button","text":"Back","back":true}]},
+        "market":{"title":"Market","items":[{"id":"buy_seeds","type":"button","text":"Buy"},
+            {"id":"market_back","type":"button","text":"Back","back":true}]},
+        "loadout":{"title":"Arms","items":[{"id":"gun_1","type":"card","title":"Rifle"},{"id":"gun_2","type":"card","title":"Bow"},
+            {"id":"start_round","type":"button","text":"Go"}]},
+        "diary":{"title":"Diary","items":[{"id":"buy_ink","type":"button","text":"Buy"}]},
+        "victory":{"title":"Won","items":[{"id":"next_map","type":"button","text":"Next"},
+            {"id":"victory_to_menu","type":"button","text":"Menu","back":true}]}}}"#;
+
+    #[derive(Resource, Default)]
+    struct Score(u32);
+    #[derive(Resource, Default, Reflect)]
+    struct Built(Vec<(usize, bool)>);
+
+    fn new_round(mut commands: Commands, flow: Res<DexFlow>, mut built: ResMut<Built>, mut dice: ResMut<DexDice>) {
+        built.0.push((flow.number(), flow.continued()));
+        dice.new_round();                       // the host has done it already
+        commands.spawn(Transform::default()).with_child((Transform::default(), Name::new("a part")));
+        commands.spawn(Node::default()).with_child(Text::new("a word"));
+        commands.spawn((DexModelIndex(0), Transform::default()));
+    }
+
+    /// A world with one lamp from before the game, and pages as in `pages`; "" is a game without a drawn screen.
+    pub(crate) fn world(pages: &str) -> App {
+        let mut app = App::new();
+        app.add_plugins(TimePlugin).insert_resource(TimeUpdateStrategy::ManualDuration(Duration::from_millis(200)))
+            .add_message::<HudClick>().add_message::<WindowCloseRequested>()
+            .init_resource::<ButtonInput<KeyCode>>().init_resource::<ButtonInput<MouseButton>>()
+            .init_resource::<crate::DexInput>().init_resource::<crate::DexPlaytest>().init_resource::<DexFilm>()
+            .init_resource::<Hud>().init_resource::<Built>();
+        crate::dice::plugin(&mut app, true);
+        if !pages.is_empty() {
+            app.world_mut().resource_mut::<Hud>().begin(Spec::parse(pages).unwrap());
+        }
+        plugin(&mut app);
+        // Most of these tests want to see the page at once, whatever kind of game they are built into.
+        let mut flow = app.world_mut().resource_mut::<DexFlow>();
+        (flow.no_moment, flow.tale.comes) = (true, "never");
+        app.add_systems(Startup, |mut commands: Commands| { commands.spawn((Transform::default(), Name::new("lamp"))); });
+        app
+    }
+
+    fn game() -> App {
+        with_levels(true)
+    }
+
+    /// Three levels, every one open from the start or one after the other.
+    fn with_levels(free: bool) -> App {
+        let mut app = world(PAGES);
+        play_rounds(&mut app, new_round).fresh::<Score>().levels(&[("One", "a stone"), ("Two", "two stones"), ("Three", "a wall")]);
+        app.world_mut().resource_mut::<DexFlow>().levels.free = Some(free);
+        app.update();
+        app
+    }
+
+    pub(crate) fn end(app: &mut App, how: fn(&mut DexFlow)) {
+        how(&mut app.world_mut().resource_mut::<DexFlow>());
+        app.update();
+    }
+
+    fn level(app: &App) -> &'static str {
+        app.world().resource::<DexFlow>().level().name
+    }
+
+    pub(crate) fn state(app: &App, id: &str) -> crate::hud::State {
+        app.world().resource::<Hud>().states.get(id).cloned().unwrap_or_default()
+    }
+
+    pub(crate) fn click(app: &mut App, id: &str) {
+        app.world_mut().write_message(HudClick { id: id.into(), value: String::new() });
+        app.update();
+    }
+
+    pub(crate) fn tap(app: &mut App, key: KeyCode) {
+        app.world_mut().resource_mut::<ButtonInput<KeyCode>>().press(key);
+        app.update();
+        let mut keys = app.world_mut().resource_mut::<ButtonInput<KeyCode>>();
+        keys.release(key);
+        keys.clear();
+    }
+
+    pub(crate) fn wait(app: &mut App, seconds: f32) {
+        (0..(seconds / 0.2).ceil() as usize).for_each(|_| app.update());
+    }
+
+    pub(crate) fn at(app: &App) -> (&'static str, Option<String>) {
+        (app.world().resource::<DexFlow>().phase(), app.world().resource::<Hud>().open().map(str::to_string))
+    }
+
+    fn stands(app: &App) -> bool {
+        app.world().resource::<Time<Virtual>>().is_paused()
+    }
+
+    fn shown(name: &'static str, page: &str) -> (&'static str, Option<String>) {
+        (name, (!page.is_empty()).then(|| page.to_string()))
+    }
+
+    #[test]
+    fn a_button_does_what_its_name_says() {
+        let spec = Spec::parse(PAGES).unwrap();
+        let deed = |page: &str, id: &str| deed_of(&spec, page, id);
+        let plain = |deed: Deed| Some((deed, String::new()));
+        let opens = |page: &str| Some((Deed::Open, page.to_string()));
+        assert_eq!(deed("main_menu", "start"), plain(Deed::Start));
+        assert_eq!(deed("main_menu", "open_map_select"), opens("map_select"));
+        assert_eq!(deed("main_menu", "open_settings"), opens("settings"));
+        assert_eq!(deed("main_menu", "open_help"), plain(Deed::Keys));
+        assert_eq!(deed("main_menu", "quit"), plain(Deed::Quit));
+        assert_eq!(deed("map_select", "play_map"), plain(Deed::Chosen));
+        assert_eq!(deed("map_select", "zurueck"), plain(Deed::Back));
+        assert_eq!(deed("victory", "next_map"), plain(Deed::Next));
+        assert_eq!(deed("victory", "victory_to_menu"), plain(Deed::Menu));
+        // No round begins on a page without cards, and what a market sells only the game knows.
+        assert_eq!(deed("settings", "start_music"), None);
+        assert_eq!(deed("market", "buy_seeds"), None);
+        assert_eq!(deed("map_select", "map_2"), None);
+        // What is chosen on a page of places is where the next round is; a rifle is not.
+        assert_eq!((page_of_places(&spec), deed("loadout", "start_round")), (Some("map_select"), plain(Deed::Chosen)));
+        assert!(DEEDS.iter().all(|(name, _)| name.matches('*').count() <= 1 && name.to_lowercase() == *name));
+        assert!(fits("*_back", "settings_back") && fits("next_*", "next_map") && !fits("next_*", "next_") && !fits("quit", "quits"));
+    }
+
+    #[test]
+    fn from_the_title_into_a_round_into_a_pause_and_back() {
+        let mut app = game();
+        assert_eq!((at(&app), stands(&app)), (shown("title", "main_menu"), true));
+        click(&mut app, "open_settings");
+        assert_eq!(at(&app), shown("title", "settings"));
+        tap(&mut app, KeyCode::Escape);
+        assert_eq!(at(&app), shown("title", "main_menu"));
+        click(&mut app, "open_help");
+        assert_eq!(at(&app), shown("title", "controls"), "a list of keys the game has not drawn itself");
+        click(&mut app, "controls_back");
+        click(&mut app, "start");
+        assert_eq!((at(&app), stands(&app)), (shown("playing", ""), false));
+        assert_eq!(app.world().resource::<Built>().0.len(), 1, "the round behind the title is the one that is played");
+        for key in [KeyCode::Escape, KeyCode::KeyP] {
+            tap(&mut app, key);
+            assert_eq!((at(&app), stands(&app)), (shown("paused", "pause"), true));
+            let before = app.world().resource::<Time<Virtual>>().elapsed();
+            wait(&mut app, 2.0);
+            assert_eq!(app.world().resource::<Time<Virtual>>().elapsed(), before);
+            tap(&mut app, key);
+            assert_eq!((at(&app), stands(&app)), (shown("playing", ""), false));
+        }
+        // From the settings of a pause one comes back to the pause, not to the title.
+        tap(&mut app, KeyCode::Escape);
+        click(&mut app, "pause_settings");
+        click(&mut app, "settings_back");
+        assert_eq!(at(&app), shown("paused", "pause"));
+        click(&mut app, "resume");
+        assert_eq!(at(&app), shown("playing", ""));
+    }
+
+    #[test]
+    fn it_stays_dark_from_page_to_page() {
+        let mut app = game();
+        let dark = |app: &App| app.world().resource::<Hud>().dark_for;
+        app.world_mut().resource_mut::<Hud>().dark_for = 5.0;
+        click(&mut app, "open_settings");
+        assert_eq!((at(&app), dark(&app) >= 5.0), (shown("title", "settings"), true));
+        assert!(app.world().resource::<Hud>().open_for < 1.0, "the page itself comes softly");
+        click(&mut app, "settings_back");
+        click(&mut app, "start");
+        tap(&mut app, KeyCode::Escape);
+        assert_eq!((at(&app), dark(&app) < 1.0), (shown("paused", "pause"), true));
+        // A game that turns its pages itself sees them come as before.
+        let mut hud = Hud::default();
+        hud.begin(Spec::parse(PAGES).unwrap());
+        hud.screen("main_menu");
+        (hud.open_for, hud.dark_for) = (5.0, 5.0);
+        hud.screen("settings");
+        assert_eq!((hud.open_for, hud.dark_for), (0.0, 0.0));
+    }
+
+    #[test]
+    fn the_question_comes_only_when_something_would_be_lost() {
+        let mut app = game();
+        click(&mut app, "start");
+        tap(&mut app, KeyCode::Escape);
+        click(&mut app, "restart");
+        assert_eq!(at(&app), shown("playing", ""), "one second is nothing to lose");
+        wait(&mut app, WORTH_ASKING + 0.5);
+        for deed in ["restart", "to_main_menu"] {
+            tap(&mut app, KeyCode::Escape);
+            click(&mut app, deed);
+            assert_eq!((at(&app), stands(&app)), (shown("question", QUESTION), true));
+            let hud = app.world().resource::<Hud>();
+            let safe = hud.spec.as_ref().unwrap().screens[QUESTION].items.iter().find(|item| item.id == STAY).unwrap();
+            assert!(safe.flag("primary") && safe.flag("back"));
+            // Escape is the safe answer: the round goes on, nothing was built anew.
+            tap(&mut app, KeyCode::Escape);
+            assert_eq!(at(&app), shown("playing", ""));
+        }
+        let built = app.world().resource::<Built>().0.len();
+        tap(&mut app, KeyCode::Escape);
+        click(&mut app, "to_main_menu");
+        click(&mut app, GO);
+        assert_eq!(at(&app), shown("title", "main_menu"));
+        assert_eq!(app.world().resource::<Built>().0.len(), built + 1);
+        // What the game has remembered cannot be lost.
+        click(&mut app, "start");
+        wait(&mut app, WORTH_ASKING + 0.5);
+        app.world_mut().resource_mut::<DexFlow>().saved();
+        tap(&mut app, KeyCode::Escape);
+        click(&mut app, "to_main_menu");
+        assert_eq!(at(&app), shown("title", "main_menu"));
+    }
+
+    #[test]
+    fn the_cross_of_the_window_asks_too() {
+        let mut app = game();
+        let window = app.world_mut().spawn_empty().id();
+        let cross = |app: &mut App| {
+            app.world_mut().write_message(WindowCloseRequested { window });
+            app.world_mut().run_schedule(PreUpdate);
+            let waits = !app.world().resource::<Messages<WindowCloseRequested>>().is_empty();
+            app.world_mut().resource_mut::<Messages<WindowCloseRequested>>().clear();
+            waits
+        };
+        assert!(cross(&mut app), "on the title nothing is lost: it closes");
+        click(&mut app, "start");
+        wait(&mut app, WORTH_ASKING + 0.5);
+        assert!(!cross(&mut app));
+        assert_eq!(at(&app), shown("question", QUESTION));
+        assert!(!cross(&mut app), "a double click is no answer");
+        app.world_mut().resource_mut::<Hud>().open_for = MEANS_IT + 0.1;
+        assert!(cross(&mut app), "who clicks it again means it");
+        click(&mut app, GO);
+        assert!(!app.world().resource::<Messages<AppExit>>().is_empty());
+    }
+
+    #[test]
+    fn a_round_ends_once_and_the_next_map_follows() {
+        let mut app = game();
+        app.world_mut().resource_mut::<DexFlow>().won("too early");
+        app.world_mut().resource_mut::<Hud>().screen("loadout");
+        app.update();
+        click(&mut app, "gun_1");
+        click(&mut app, "start_round");
+        assert_eq!((app.world().resource::<DexFlow>().number(), app.world().resource::<Built>().0.len()), (0, 2), "built with the rifle");
+        tap(&mut app, KeyCode::Escape);
+        click(&mut app, "to_main_menu");
+        click(&mut app, "open_map_select");
+        click(&mut app, "map_2");
+        click(&mut app, "play_map");
+        assert_eq!((at(&app), app.world().resource::<DexFlow>().number()), (shown("playing", ""), 1));
+        app.world_mut().resource_mut::<Score>().0 = 7;
+        app.world_mut().resource_mut::<DexFlow>().won("Well done");
+        app.world_mut().resource_mut::<DexFlow>().lost("and not lost a moment later");
+        for _ in 0..2 {
+            // Who wanted a pause in this very moment, or a little later, sees how it ended.
+            tap(&mut app, KeyCode::Escape);
+            app.update();
+            assert_eq!(at(&app), shown("won", "victory"));
+        }
+        assert_eq!(app.world().resource::<Hud>().states.get("victory").and_then(|state| state.note.clone()), Some("Well done".into()));
+        // It was hammered until just now, so it counts a little later than a key that has rested.
+        for (seconds, there) in [(1.0, shown("won", "victory")), (2.0, shown("title", "main_menu"))] {
+            app.world_mut().resource_mut::<Hud>().open_for = seconds;
+            tap(&mut app, KeyCode::Escape);
+            app.update();
+            assert_eq!(at(&app), there, "back from a result is the title");
+        }
+        click(&mut app, "start");
+        assert_eq!((level(&app), app.world().resource::<Score>().0), ("Three", 0), "Two is done: the way on is the next one");
+        end(&mut app, |flow| flow.won(""));
+        assert_ne!(state(&app, "next_map").locked, Some(true));
+        click(&mut app, "next_map");
+        assert_eq!(level(&app), "One", "after the last one comes what still waits");
+        for wanted in ["Two", "Three"] {
+            end(&mut app, |flow| flow.won(""));
+            click(&mut app, "next_map");
+            assert_eq!(level(&app), wanted, "one that is done can be played again");
+        }
+        end(&mut app, |flow| flow.won(""));
+        click(&mut app, "next_map");
+        assert_eq!((level(&app), state(&app, "next_map").locked, state(&app, "next_map").title.as_deref()), ("Three", Some(true), Some(word("no_next"))), "all are done, and it says so");
+        // A game that never drew a page for losing gets one. Everything is done, so "Continue" leads to where one chooses.
+        click(&mut app, "victory_to_menu");
+        click(&mut app, "continue");
+        click(&mut app, "play_map");
+        app.world_mut().resource_mut::<DexFlow>().lost("The last wall fell");
+        app.update();
+        assert_eq!(at(&app), shown("lost", "defeat"));
+        click(&mut app, "try_again");
+        assert_eq!(at(&app), shown("playing", ""));
+    }
+
+    #[test]
+    fn one_level_after_the_other() {
+        let _alone = crate::levels::ALONE.lock().unwrap_or_else(|broken| broken.into_inner());
+        let mut app = with_levels(false);
+        assert_eq!((level(&app), app.world().resource::<DexFlow>().level().data), ("One", "a stone"));
+        click(&mut app, "open_map_select");
+        let locked = |app: &App| {
+            let hud = app.world().resource::<Hud>();
+            let cards = hud.spec.as_ref().unwrap().screens["map_select"].items.iter().filter(|item| item.kind == Kind::Card);
+            cards.map(|card| hud.is_locked(card)).collect::<Vec<_>>()
+        };
+        assert_eq!(locked(&app), [false, true, true]);
+        // A closed card does nothing, whoever presses it and however.
+        click(&mut app, "map_3");
+        click(&mut app, "play_map");
+        assert_eq!((at(&app), level(&app)), (shown("playing", ""), "One"));
+        // Lost: the next one stays closed, and nothing else changes.
+        end(&mut app, |flow| flow.lost(""));
+        assert_eq!((at(&app), app.world().resource::<DexFlow>().next()), (shown("lost", "defeat"), None));
+        click(&mut app, "try_again");
+        end(&mut app, |flow| {
+            flow.record("Time", 95.0, DexBest::Fastest);
+            flow.won("");
+        });
+        click(&mut app, "next_map");
+        assert_eq!((at(&app), level(&app)), (shown("playing", ""), "Two"));
+        // Another copy of the game, opened later with the same memory: it begins where one has got to.
+        let mut later = with_levels(false);
+        assert_eq!(level(&later), "Two");
+        click(&mut later, "open_map_select");
+        assert_eq!(locked(&later), [false, false, true]);
+        let card = later.world().resource::<Hud>().spec.as_ref().unwrap().find("map_1").unwrap().word("line");
+        assert_eq!(card, "Time 1:35", "the best result stands on the card");
+        // One done already is played again; pressed twice it begins.
+        click(&mut later, "map_1");
+        click(&mut later, "map_1");
+        assert_eq!((at(&later), level(&later)), (shown("playing", ""), "One"));
+        // And with everything erased only the first one is left.
+        with_both(later.world_mut(), |flow, hud| flow.pause(hud));
+        act(later.world_mut(), (Deed::Erase, String::new()));
+        click(&mut later, "open_map_select");
+        assert_eq!((level(&later), locked(&later)), ("One", vec![false, true, true]));
+    }
+
+    /// The buttons of the title, and what stands under "Continue".
+    fn title(app: &App) -> (Vec<String>, String) {
+        let items = &app.world().resource::<Hud>().spec.as_ref().unwrap().screens[TITLE].items;
+        let under = items.iter().find(|item| item.id == CONTINUE).map_or(String::new(), |item| item.word("under"));
+        (items.iter().map(|item| item.id.clone()).collect(), under)
+    }
+
+    #[test]
+    fn continue_is_there_after_the_first_win_and_leads_where_it_says() {
+        let _alone = crate::levels::ALONE.lock().unwrap_or_else(|broken| broken.into_inner());
+        // `new_round` asks `continued()` here, as a game with a state of its own does; it keeps nothing, so that changes nothing.
+        let mut app = with_levels(false);
+        assert_eq!(title(&app).0[0], "start", "a new player");
+        assert!(!title(&app).0.contains(&CONTINUE.to_string()));
+        click(&mut app, "start");
+        end(&mut app, |flow| flow.lost(""));
+        click(&mut app, "defeat_to_menu");
+        assert_eq!(title(&app).0[0], "start", "who has lost begins again");
+        click(&mut app, "start");
+        end(&mut app, |flow| flow.won(""));
+        click(&mut app, "victory_to_menu");
+        assert_eq!((title(&app).0[0].as_str(), title(&app).1.as_str()), ("continue", "Two"));
+        assert!(!title(&app).0.contains(&"start".to_string()), "it would do the same");
+        assert_eq!(app.world().resource::<Hud>().focus, 0, "Enter goes on");
+        let rounds = app.world().resource::<Built>().0.len();
+        click(&mut app, "continue");
+        assert_eq!((at(&app), level(&app)), (shown("playing", ""), "Two"));
+        assert_eq!(app.world().resource::<Built>().0.len(), rounds, "it stands behind the title already");
+        // Tomorrow, in another copy of the game: chosen on the page of levels it leads there.
+        let mut later = with_levels(false);
+        assert_eq!(title(&later).1, "Two");
+        click(&mut later, "continue");
+        end(&mut later, |flow| flow.won(""));
+        click(&mut later, "next_map");
+        end(&mut later, |flow| flow.won(""));
+        click(&mut later, "victory_to_menu");
+        // Everything is done: there one chooses.
+        assert_eq!(title(&later).1, "3 of 3 done");
+        click(&mut later, "continue");
+        assert_eq!(at(&later), shown("title", "map_select"));
+        tap(&mut later, KeyCode::Escape);
+        assert_eq!(at(&later), shown("title", "main_menu"));
+        // Erased: a new player again.
+        act(later.world_mut(), (Deed::Erase, String::new()));
+        assert_eq!((title(&later).0[0].as_str(), title(&later).1.as_str()), ("start", ""));
+        forget_all(&mut later);
+    }
+
+    /// Weeks on a farm: the game says where everything is kept, and there it goes on.
+    #[test]
+    fn a_long_state_of_the_game_goes_on_where_it_was_kept() {
+        let _alone = crate::levels::ALONE.lock().unwrap_or_else(|broken| broken.into_inner());
+        let farm = || {
+            let mut app = world(&PAGES.replace("map_select", "wardrobe").replace("next_map", "next_day"));
+            play_rounds(&mut app, new_round);
+            app.update();
+            app
+        };
+        let mut app = farm();
+        assert_eq!(title(&app).0[0], "start");
+        click(&mut app, "start");
+        wait(&mut app, WORTH_ASKING + 1.0);
+        assert!(app.world().resource::<DexFlow>().loses());
+        end(&mut app, |flow| flow.saved_at("Day 5"));
+        assert!(app.world().resource::<DexFlow>().unsaved < 1.0);
+        tap(&mut app, KeyCode::Escape);
+        click(&mut app, "to_main_menu");
+        assert_eq!((title(&app).0[..2].to_vec(), title(&app).1), (vec!["continue".to_string(), "start".into()], "Day 5".to_string()));
+        click(&mut app, "continue");
+        assert_eq!((at(&app), app.world().resource::<Built>().0.last()), (shown("playing", ""), Some(&(0, true))));
+        // Tomorrow too, and beginning anew is another button.
+        let mut later = farm();
+        assert_eq!(title(&later).1, "Day 5");
+        click(&mut later, "start");
+        assert_eq!(later.world().resource::<Built>().0.last(), Some(&(0, false)));
+        end(&mut later, |flow| flow.saved_at(""));
+        with_both(later.world_mut(), |flow, hud| flow.to_title(hud));
+        assert_eq!(title(&later).0[0], "start");
+        forget_all(&mut later);
+    }
+
+    /// Made before there was `saved_at`: it asks `continued()`, keeps something, and locks the button itself.
+    #[test]
+    fn a_game_with_a_way_of_its_own_finds_continue_as_before() {
+        let _alone = crate::levels::ALONE.lock().unwrap_or_else(|broken| broken.into_inner());
+        let mut app = world(&PAGES.replace("map_select", "wardrobe"));
+        play_rounds(&mut app, new_round);
+        app.update();
+        assert_eq!(title(&app).0[0], "start", "it asks, but nothing is kept");
+        let coins = format!("coins {:?}", std::thread::current().id());
+        crate::remember::remember(&coins, 12);
+        app.update();
+        assert_eq!(title(&app).0[0], "continue");
+        assert!(app.world().resource::<DexFlow>().way.as_ref().is_some_and(|way| way.own));
+        app.world_mut().resource_mut::<Hud>().lock("continue", true);
+        app.update();
+        assert_eq!(title(&app).0[0], "start");
+        app.world_mut().resource_mut::<Hud>().lock("continue", false);
+        app.update();
+        click(&mut app, "continue");
+        assert_eq!(app.world().resource::<Built>().0.last(), Some(&(0, true)));
+        // A game that says where one goes on is believed: what else it keeps, the look of the room, is nothing to go on with.
+        with_both(app.world_mut(), |flow, hud| {
+            hud.states.remove("continue");
+            flow.saved_at("");
+            flow.to_title(hud);
+        });
+        assert_eq!(title(&app).0[0], "start");
+        crate::remember::forget(&coins);
+    }
+
+    #[test]
+    fn continue_on_other_pages_goes_on_from_there() {
+        let button = |id: &str| format!(r#"{}"id":"{id}","type":"button","text":"Continue"{}"#, '{', '}');
+        let pages = r#"{"screens":{"main_menu":{"items":[A]},"pause":{"items":[A]},"victory":{"items":[A]},"defeat":{"items":[A]}}}"#;
+        let spec = Spec::parse(&pages.replace('A', &button("continue"))).unwrap();
+        let deed = |page: &str| deed_of(&spec, page, "continue").map(|(deed, _)| deed);
+        assert_eq!([deed("main_menu"), deed("pause"), deed("victory"), deed("defeat")],
+                   [Some(Deed::Continue), Some(Deed::Resume), Some(Deed::Next), Some(Deed::Again)]);
+    }
+
+    #[test]
+    fn a_new_best_is_said_on_the_page_of_the_result() {
+        let _alone = crate::levels::ALONE.lock().unwrap_or_else(|broken| broken.into_inner());
+        let mut app = with_levels(false);
+        let lines = |app: &App| {
+            let hud = app.world().resource::<Hud>();
+            hud.spec.as_ref().unwrap().screens[hud.open().unwrap()].items.iter().filter(|item| item.flag("best"))
+                .map(|item| (item.word("sign"), item.word("text"), item.word("before"))).collect::<Vec<_>>()
+        };
+        assert!(!app.world_mut().resource_mut::<DexFlow>().record("Time", 1.0, DexBest::Fastest), "behind the title nobody plays");
+        click(&mut app, "start");
+        assert!(app.world_mut().resource_mut::<DexFlow>().record("Time", 95.0, DexBest::Fastest));
+        end(&mut app, |flow| flow.won("Well done"));
+        assert_eq!(lines(&app), [(word("new_best").to_string(), "Time 1:35".to_string(), String::new())]);
+        click(&mut app, "victory_to_menu");
+        click(&mut app, "open_map_select");
+        click(&mut app, "map_1");
+        click(&mut app, "play_map");
+        // Said a moment after the end it still counts, and it stands there once.
+        end(&mut app, |flow| flow.won(""));
+        assert_eq!(lines(&app), []);
+        for _ in 0..3 {
+            end(&mut app, |flow| { flow.record("Time", 81.5, DexBest::Fastest); });
+        }
+        let found = lines(&app);
+        assert_eq!((found.len(), found[0].1.as_str(), found[0].2.ends_with("1:35")), (1, "Time 1:21.50", true));
+        // A round later without a result the line is gone.
+        click(&mut app, "next_map");
+        end(&mut app, |flow| flow.won(""));
+        assert_eq!(lines(&app), []);
+    }
+
+    #[test]
+    fn a_film_opens_nothing_and_a_game_without_pages_goes_on_by_itself() {
+        let _alone = crate::levels::ALONE.lock().unwrap_or_else(|broken| broken.into_inner());
+        for film in [true, false] {
+            let mut app = world(if film { PAGES } else { "" });
+            app.world_mut().resource_mut::<DexFilm>().filming = film;
+            play_rounds(&mut app, new_round).fresh::<Score>().levels(&[("One", ""), ("Two", "")]);
+            app.world_mut().resource_mut::<DexFlow>().levels.free = Some(false);
+            app.update();
+            assert_eq!((level(&app), app.world().resource::<DexFlow>().stage), ("One", Stage::Playing));
+            let rounds = app.world().resource::<Built>().0.len();
+            end(&mut app, |flow| flow.won(""));
+            assert_eq!(app.world().resource::<DexFlow>().levels.is_open(1), !film);
+            for _ in 0..(5.0 * (FILM_GOES_ON + 1.0)) as usize {
+                app.update();
+                if app.world().resource::<Built>().0.len() > rounds {
+                    break;
+                }
+            }
+            assert_eq!((level(&app), app.world().resource::<Built>().0.len()), (if film { "One" } else { "Two" }, rounds + 1));
+            forget_all(&mut app);
+        }
+    }
+
+    /// The tests share one memory.
+    fn forget_all(app: &mut App) {
+        for number in 0..2 {
+            crate::remember::forget(&app.world().resource::<DexFlow>().levels.name_of(number));
+        }
+    }
+
+    #[test]
+    fn a_game_without_levels_shows_no_page_for_them() {
+        let mut app = world(&PAGES.replace(r#"{"id":"next_map","type":"button","text":"Next"}"#,
+            r#"{"id":"next_map","type":"button","text":"Next","primary":true},{"id":"next_day","type":"button","text":"Next day"}"#));
+        play_rounds(&mut app, new_round).levels(&[("The only one", "")]);
+        app.update();
+        let hud = app.world().resource::<Hud>();
+        let gone = |id: &str| hud.spec.as_ref().unwrap().find(id).is_none();
+        assert!(gone("open_map_select") && gone("map_1") && gone("next_map"), "nothing to choose and nothing that comes next");
+        assert!(hud.has("next_day") && hud.has("start"));
+        assert!(hud.spec.as_ref().unwrap().find("next_day").unwrap().flag("primary"), "Enter still leads on");
+        click(&mut app, "start");
+        end(&mut app, |flow| flow.won(""));
+        click(&mut app, "next_day");
+        assert_eq!((at(&app), app.world().resource::<DexFlow>().number()), (shown("playing", ""), 1), "day after day");
+        assert_eq!(level(&app), "");
+    }
+
+    /// The host makes the page when the planned screens have none, and a tester wins with a word of his own.
+    #[test]
+    fn many_small_levels_get_a_page_and_a_tester_can_win_them() {
+        let _alone = crate::levels::ALONE.lock().unwrap_or_else(|broken| broken.into_inner());
+        const MANY: [(&str, &str); 14] = [("1", "a"), ("2", "b"), ("3", "c"), ("4", "d"), ("5", "e"), ("6", "f"), ("7", "g"), ("8", "h"),
+                                          ("9", "i"), ("10", "j"), ("11", "k"), ("12", "l"), ("13", "m"), ("14", "n")];
+        let mut app = world(r#"{"screens":{"main_menu":{"title":"T","items":[{"id":"start","type":"button","text":"Start","primary":true},
+            {"id":"quit","type":"button","text":"Quit"}]}}}"#);
+        play_rounds(&mut app, new_round).levels(&MANY);
+        app.world_mut().resource_mut::<DexFlow>().levels.free = Some(false);
+        app.update();
+        click(&mut app, "open_levels");
+        assert_eq!(at(&app), shown("title", "levels"));
+        click(&mut app, "play_level");
+        for number in 0..MANY.len() {
+            assert_eq!((at(&app), app.world().resource::<DexFlow>().number()), (shown("playing", ""), number));
+            assert_eq!(app.world().resource::<DexFlow>().level().data, MANY[number].1);
+            let mut playtest = app.world_mut().resource_mut::<crate::DexPlaytest>();
+            playtest.inbox.push("win_now".into());
+            app.update();
+            app.update();
+            assert_eq!(at(&app), shown("won", "victory"));
+            let told: Value = serde_json::from_str(&app.world().resource::<DexFlow>().tell("{\"actions\":{}}".into(), None)).unwrap();
+            assert_eq!((&told["levels_done"], &told["levels"][number]["done"]), (&json!(number + 1), &json!(true)));
+            assert!(told["actions"].get("win_now").is_none(), "nobody finds it who does not know of it");
+            assert_eq!(told["levels"].get(number + 1).map(|next| next["open"].clone()), (number < 13).then_some(json!(true)));
+            if number < 13 {
+                let next = app.world().resource::<Hud>().spec.as_ref().unwrap().screens["victory"].items.iter()
+                    .find(|item| item.id.starts_with("next")).map(|item| item.id.clone()).expect("a way on");
+                click(&mut app, &next);
+            }
+        }
+    }
+
+    #[test]
+    fn twenty_rounds_leave_nothing_behind() {
+        let mut app = game();
+        click(&mut app, "start");
+        let count = |app: &mut App| app.world_mut().query::<Entity>().iter(app.world()).count();
+        let (first, thrown) = (count(&mut app), app.world().resource::<DexDice>().round());
+        for _ in 0..20 {
+            app.world_mut().spawn((Transform::default(), Name::new("a shell on its way")));
+            app.world_mut().spawn(DexEmitter::new("smoke", 1.0));
+            tap(&mut app, KeyCode::Escape);
+            click(&mut app, "restart");
+            assert_eq!(count(&mut app), first);
+        }
+        assert_eq!(app.world().resource::<DexDice>().round(), thrown + 20, "the dice are thrown once for each round");
+        let lamps = app.world_mut().query::<&Name>().iter(app.world()).filter(|name| name.as_str() == "lamp").count();
+        assert_eq!(lamps, 1, "what was there before the first round stays");
+    }
+
+    #[derive(Event)]
+    struct Cheer;
+    #[derive(Resource, Default)]
+    struct Cheers(usize);
+
+    /// A round laid cards on a table that stands there from the beginning, and listened to something: after ten rounds
+    /// there were ten hands of cards on it, and everything was heard ten times.
+    #[test]
+    fn what_a_round_has_laid_on_something_goes_with_it() {
+        let mut app = world(PAGES);
+        app.init_resource::<Cheers>().add_observer(|_: On<Cheer>, mut cheers: ResMut<Cheers>| cheers.0 += 100);
+        play_rounds(&mut app, |mut commands: Commands, table: Query<(Entity, &Name)>| {
+            let table = table.iter().find(|(_, name)| name.as_str() == "lamp").unwrap().0;
+            commands.spawn((Transform::default(), Name::new("card"), ChildOf(table)));
+            commands.add_observer(|_: On<Cheer>, mut cheers: ResMut<Cheers>| cheers.0 += 1);
+        });
+        app.update();
+        click(&mut app, "start");
+        for round in 1..5 {
+            let cards = app.world_mut().query::<&Name>().iter(app.world()).filter(|name| name.as_str() == "card").count();
+            app.world_mut().resource_mut::<Cheers>().0 = 0;
+            app.world_mut().trigger(Cheer);
+            assert_eq!((cards, app.world().resource::<Cheers>().0), (1, 101), "round {round}");
+            tap(&mut app, KeyCode::Escape);
+            click(&mut app, "restart");
+        }
+    }
+
+    /// The last second of a round in slow motion, or one that stands still: the next round began like that.
+    #[test]
+    fn every_round_begins_with_a_clock_that_runs() {
+        let mut app = game();
+        click(&mut app, "start");
+        for stop in [false, true] {
+            let mut clock = app.world_mut().resource_mut::<Time<Virtual>>();
+            clock.set_relative_speed(0.25);
+            if stop {
+                clock.pause();
+            }
+            app.world_mut().resource_mut::<DexFlow>().won("");
+            app.update();
+            click(&mut app, "next_map");
+            assert_eq!(at(&app), shown("playing", ""));
+            let clock = app.world().resource::<Time<Virtual>>();
+            assert_eq!((clock.is_paused(), clock.relative_speed()), (false, 1.0));
+        }
+    }
+
+    /// The mouse on "Restart" and the enter key on "Main menu" in one picture were both done, one after the other.
+    #[test]
+    fn two_answers_in_one_picture_are_one() {
+        let mut app = game();
+        click(&mut app, "start");
+        tap(&mut app, KeyCode::Escape);
+        app.world_mut().write_message(HudClick { id: "pause_settings".into(), value: String::new() });
+        click(&mut app, "to_main_menu");
+        assert_eq!(at(&app), shown("paused", "settings"));
+        app.world_mut().write_message(HudClick { id: "settings_back".into(), value: String::new() });
+        click(&mut app, "resume");
+        assert_eq!((at(&app), app.world().resource::<Built>().0.len()), (shown("paused", "pause"), 1));
+    }
+
+    /// Whatever somebody presses, in whatever order: there is always a page before a title and a result, and the clock
+    /// stands still exactly while one is open.
+    #[test]
+    fn nobody_ever_stands_before_an_empty_title() {
+        let _alone = crate::levels::ALONE.lock().unwrap_or_else(|broken| broken.into_inner());
+        let mut app = with_levels(false);
+        let window = app.world_mut().spawn_empty().id();
+        let buttons = ["start", "continue", "open_settings", "open_help", "settings_back", "controls_back", "resume", "restart", "to_main_menu",
+                       "pause_settings", STAY, GO, "next_map", "victory_to_menu", "defeat_to_menu", "open_map_select", "map_3", "play_map"];
+        let (mut dice, mut empty) = (7_u32, 0);
+        for turn in 0..6000 {
+            let mut throw = |sides: usize| {
+                dice = dice.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                (dice >> 16) as usize % sides
+            };
+            // Two things in one picture are nothing unusual.
+            for _ in 0..1 + throw(2) {
+                let button = buttons[throw(buttons.len())];
+                match throw(9) {
+                    0 => app.world_mut().resource_mut::<ButtonInput<KeyCode>>().press(KeyCode::Escape),
+                    1 => app.world_mut().resource_mut::<ButtonInput<KeyCode>>().press(KeyCode::KeyP),
+                    2 => { app.world_mut().write_message(WindowCloseRequested { window }); }
+                    3 => with_both(app.world_mut(), |flow, hud| if flow.waits() { flow.ask(hud, (Deed::Erase, String::new())) }),
+                    4 => app.world_mut().resource_mut::<DexFlow>().won("w"),
+                    5 => app.world_mut().resource_mut::<DexFlow>().lost("l"),
+                    6 => app.world_mut().resource_mut::<Hud>().open_for += 2.0,
+                    _ => { app.world_mut().write_message(HudClick { id: button.into(), value: String::new() }); }
+                }
+            }
+            app.update();
+            let mut keys = app.world_mut().resource_mut::<ButtonInput<KeyCode>>();
+            keys.release_all();
+            keys.clear();
+            app.world_mut().resource_mut::<Messages<WindowCloseRequested>>().clear();
+            let flow = app.world().resource::<DexFlow>();
+            let page = app.world().resource::<Hud>().open();
+            assert_eq!(flow.page.as_deref(), page, "turn {turn}");
+            assert_eq!(flow.waits(), stands(&app), "turn {turn}: {:?}", at(&app));
+            // A wish is granted in the next picture.
+            empty = if flow.stage != Stage::Playing && page.is_none() { empty + 1 } else { 0 };
+            assert!(empty < 2, "turn {turn}: {:?} without a page", flow.stage);
+        }
+    }
+
+    /// The first try took the whole screen away with the first round.
+    #[test]
+    fn what_the_host_has_put_there_later_stays() {
+        let mut app = game();
+        let screen = app.world_mut().spawn((crate::hud_draw::Drawn, Node::default(), Name::new("HUD"))).id();
+        let word = app.world_mut().spawn((crate::hud_draw::Drawn, Text::new("Resume"), ChildOf(screen))).id();
+        let camera = app.world_mut().spawn((crate::DexCamera, Transform::default())).id();
+        let weapon = app.world_mut().spawn((DexModelIndex(0), Transform::default(), ChildOf(camera))).id();
+        let hand = app.world_mut().spawn((Transform::default(), Name::new("a hand"), ChildOf(camera))).id();
+        // A house that stands there from the beginning, and whose walls have come only now.
+        app.add_plugins((bevy::asset::AssetPlugin::default(), bevy::world_serialization::WorldSerializationPlugin));
+        app.register_type::<Transform>().register_type::<Name>();
+        let mut inside = World::new();
+        inside.spawn((Transform::default(), Name::new("wall")));
+        let model = app.world_mut().resource_mut::<Assets<WorldAsset>>().add(WorldAsset::new(inside));
+        let lamp = app.world_mut().query::<(Entity, &Name)>().iter(app.world()).find(|(_, name)| name.as_str() == "lamp").unwrap().0;
+        app.world_mut().entity_mut(lamp).insert(WorldAssetRoot(model));
+        wait(&mut app, 1.0);
+        let named = |app: &mut App, what: &str| app.world_mut().query::<&Name>().iter(app.world()).filter(|name| name.as_str() == what).count();
+        assert_eq!(named(&mut app, "wall"), 1);
+        click(&mut app, "start");
+        tap(&mut app, KeyCode::Escape);
+        click(&mut app, "restart");
+        assert_eq!(named(&mut app, "wall"), 1, "the house has lost its walls");
+        let there = |one: Entity| app.world().get_entity(one).is_ok();
+        assert!(there(screen) && there(word) && there(camera));
+        assert!(!there(weapon) && !there(hand), "what the player held before the camera belongs to the round");
+        assert_eq!(whose("bevy_pbr::MeshMaterial3d<tower::hud_ground::RingMaterial>", "tower"), (false, true));
+        assert_eq!(whose("bevy_pbr::MeshMaterial3d<tower::game::Water>", "tower"), (true, false));
+        assert_eq!(whose("watch_tower::game::Water", "tower"), (false, false));
+    }
+
+    #[test]
+    fn pages_the_game_opens_itself_are_pages_like_all_others() {
+        let mut app = game();
+        click(&mut app, "start");
+        app.world_mut().resource_mut::<Hud>().screen("market");
+        app.update();
+        assert_eq!((at(&app), stands(&app)), (shown("paused", "market"), true));
+        click(&mut app, "buy_seeds");
+        assert_eq!(at(&app), shown("paused", "market"));
+        click(&mut app, "market_back");
+        assert_eq!((at(&app), stands(&app)), (shown("playing", ""), false));
+        // A page without a button for it: Escape leads back, and so does the key that opened it.
+        app.add_systems(Update, |keys: Res<ButtonInput<KeyCode>>, mut hud: ResMut<Hud>| {
+            if keys.just_pressed(KeyCode::KeyT) { hud.screen("diary"); }
+        });
+        for key in [KeyCode::Escape, KeyCode::KeyT] {
+            tap(&mut app, KeyCode::KeyT);
+            assert_eq!(at(&app), shown("paused", "diary"));
+            tap(&mut app, key);
+            assert_eq!(at(&app), shown("playing", ""));
+        }
+        app.world_mut().resource_mut::<Hud>().screen("victory");
+        app.update();
+        assert_eq!(at(&app), shown("won", "victory"), "who opens the page of the result has ended the round");
+    }
+
+    #[test]
+    fn the_game_hears_nothing_while_a_page_is_open() {
+        #[derive(Resource, Default)]
+        struct Heard(usize);
+        let mut app = game();
+        app.add_message::<MouseMotion>();
+        app.init_resource::<Heard>().add_systems(Update, |keys: Res<ButtonInput<KeyCode>>, mut moved: MessageReader<MouseMotion>, mut heard: ResMut<Heard>| {
+            heard.0 += keys.just_pressed(KeyCode::Space) as usize + moved.read().count();
+        });
+        app.world_mut().write_message(MouseMotion { delta: Vec2::X });
+        tap(&mut app, KeyCode::Space);
+        assert_eq!(app.world().resource::<Heard>().0, 0);
+        app.world_mut().resource_mut::<ButtonInput<KeyCode>>().press(KeyCode::KeyW);
+        app.update();
+        assert!(app.world().resource::<ButtonInput<KeyCode>>().pressed(KeyCode::KeyW), "it is still held afterwards");
+        click(&mut app, "start");
+        tap(&mut app, KeyCode::Space);
+        assert_eq!(app.world().resource::<Heard>().0, 1);
+        app.world_mut().resource_mut::<crate::DexPlaytest>().inbox.push("pause".into());
+        app.update();
+        assert_eq!(at(&app), shown("paused", "pause"));
+        assert!(works_on_a_page("hud:resume") && works_on_a_page("start_map:Harbour") && !works_on_a_page("attack"));
+    }
+
+    #[test]
+    fn a_game_without_pages_plays_round_after_round() {
+        let mut app = world("");
+        play_rounds(&mut app, new_round);
+        app.update();
+        assert_eq!((at(&app), stands(&app)), (shown("playing", ""), false));
+        app.world_mut().resource_mut::<DexFlow>().lost("");
+        wait(&mut app, FILM_GOES_ON + 1.0);
+        assert_eq!((at(&app), app.world().resource::<Built>().0.len()), (shown("playing", ""), 2));
+        if app.world().resource::<DexFlow>().levels.count() > 1 {
+            app.world_mut().resource_mut::<DexFlow>().won("");
+            wait(&mut app, FILM_GOES_ON + 1.0);
+            assert_eq!(app.world().resource::<DexFlow>().number(), 1, "without a page to turn it goes on by itself");
+        }
+    }
+
+    #[test]
+    fn a_game_that_hands_nothing_over_is_left_alone() {
+        let mut app = world(PAGES);
+        app.update();
+        app.world_mut().resource_mut::<Hud>().screen("pause");
+        tap(&mut app, KeyCode::Escape);
+        assert!(!stands(&app) && !app.world().resource::<crate::DexInput>().takeover);
+        assert!(!app.world().resource::<Hud>().has(STAY) && !app.world().resource::<Hud>().guided);
+        let flow = app.world().resource::<DexFlow>();
+        assert_eq!((flow.tell("{\"phase\":\"Night\"}".into(), None), flow.music()), ("{\"phase\":\"Night\"}".into(), 1.0));
+    }
+
+    #[test]
+    fn a_tester_is_told_where_the_player_is() {
+        let mut app = game();
+        let told = |app: &App| -> Value {
+            let own = r#"{"phase":"whatever","coins":3,"actions":{"plant":"plant all","hud:start":"press \"Start\""}}"#;
+            serde_json::from_str(&app.world().resource::<DexFlow>().tell(own.into(), None)).unwrap()
+        };
+        let state = told(&app);
+        assert_eq!((&state["phase"], &state["coins"], &state["result"]), (&json!("title"), &json!(3), &json!("")));
+        assert_eq!(state["actions"], json!({ "hud:start": "press \"Start\"" }));
+        click(&mut app, "start");
+        let state = told(&app);
+        assert_eq!((&state["phase"], &state["round"]), (&json!("playing"), &json!(1)));
+        assert!(state["actions"]["plant"].is_string() && state["actions"]["pause"].is_string());
+        app.world_mut().resource_mut::<DexFlow>().won("");
+        app.update();
+        assert_eq!((&told(&app)["phase"], &told(&app)["result"]), (&json!("won"), &json!("won")));
+    }
+
+    /// Nobody has won: a game with a page of its own for that shows it and not the one of a victory, and its button plays again.
+    #[test]
+    fn a_draw_has_its_own_page() {
+        let draw = r#""draw":{"title":"A draw","layout":"result","items":[{"id":"draw_again","type":"button","text":"Play again","primary":true},{"id":"draw_to_menu","type":"button","text":"Menu","back":true}]},"victory":"#;
+        let mut app = world(&PAGES.replacen("\"victory\":", draw, 1));
+        play_rounds(&mut app, new_round).fresh::<Score>().no_moment();
+        app.update();
+        click(&mut app, "start");
+        app.world_mut().resource_mut::<DexFlow>().over("Nobody won");
+        wait(&mut app, 3.0);
+        assert_eq!(at(&app).1.as_deref(), Some("draw"));
+        click(&mut app, "draw_again");
+        assert_eq!(at(&app), ("playing", None));
+    }
+
+    /// Three levels in a game of the usual kind: a moment after every round, and an ending after the last one.
+    fn whole_game() -> App {
+        let mut app = world(PAGES);
+        play_rounds(&mut app, new_round).fresh::<Score>().levels(&[("One", "a stone"), ("Two", "two stones"), ("Three", "a wall")]);
+        let mut flow = app.world_mut().resource_mut::<DexFlow>();
+        (flow.no_moment, flow.tale.comes) = (false, "won");
+        app.update();
+        app
+    }
+
+    fn phase(app: &App) -> &'static str {
+        app.world().resource::<DexFlow>().phase()
+    }
+
+    fn told(app: &App) -> Value {
+        let world = app.world();
+        serde_json::from_str(&world.resource::<DexFlow>().tell("{\"actions\":{\"send\":\"\"}}".into(), Some(world.resource::<Hud>()))).unwrap()
+    }
+
+    #[test]
+    fn a_moment_runs_between_the_last_stroke_and_the_page() {
+        let mut app = whole_game();
+        click(&mut app, "start");
+        app.world_mut().resource_mut::<Time<Virtual>>().set_relative_speed(0.8);
+        end(&mut app, |flow| flow.won("Yours"));
+        let speed = |app: &App| app.world().resource::<Time<Virtual>>().relative_speed();
+        assert_eq!((phase(&app), told(&app)["result"].as_str()), ("moment", Some("won")));
+        assert!(told(&app)["actions"].as_object().unwrap().is_empty(), "nobody plays any more");
+        assert!(app.world().resource::<Hud>().moment.as_ref().is_some_and(|shown| shown.won && !shown.title.is_empty()));
+        assert!(app.world().resource::<DexFlow>().levels.any_done(), "who closes the window now has won all the same");
+        // Nothing changes the result any more, and nothing opens over it.
+        end(&mut app, |flow| flow.lost("No"));
+        // At a card table the moment is short, and a key goes on after half a second already.
+        let long = ENDING.won >= 1.8;
+        wait(&mut app, if long { 0.4 } else { 0.0 });
+        app.world_mut().resource_mut::<Hud>().screen("market");
+        tap(&mut app, KeyCode::Escape);
+        assert!(!app.world_mut().resource_mut::<DexFlow>().record("Points", 9, DexBest::Most), "too late");
+        assert!(phase(&app) == "moment" && app.world().resource::<Hud>().open().is_none());
+        assert!(speed(&app) < if long { 0.5 } else { 0.8 } && !app.world().resource::<Time<Virtual>>().is_paused(), "{}", speed(&app));
+        wait(&mut app, 3.2);
+        assert_eq!((at(&app), speed(&app)), (shown("won", "victory"), 0.8), "the clock is the game's again");
+        assert!(app.world().resource::<Time<Virtual>>().is_paused());
+        // The next round has the full time again.
+        click(&mut app, "next_map");
+        assert_eq!((phase(&app), speed(&app)), ("playing", 1.0));
+        forget_all(&mut app);
+    }
+
+    #[test]
+    fn a_key_ends_the_moment_and_a_game_may_have_none() {
+        let mut app = whole_game();
+        click(&mut app, "start");
+        end(&mut app, |flow| flow.lost("The wall fell"));
+        wait(&mut app, 1.0);
+        if phase(&app) == "moment" {
+            tap(&mut app, KeyCode::Space);
+        }
+        assert_eq!(phase(&app), "lost");
+        assert!(!app.world().resource::<Hud>().moment.as_ref().is_some_and(|shown| shown.won || !shown.sign.is_empty()), "nothing flies for who has lost");
+        click(&mut app, "try_again");
+        app.world_mut().resource_mut::<DexFlow>().no_moment = true;
+        end(&mut app, |flow| flow.won(""));
+        assert_eq!(phase(&app), "won");
+        forget_all(&mut app);
+    }
+
+    /// Wins the level that is played now, without waiting for its moment.
+    fn win(app: &mut App) {
+        app.world_mut().resource_mut::<DexFlow>().no_moment = true;
+        end(app, |flow| flow.won(""));
+    }
+
+    fn forget_the_end(app: &mut App) {
+        for number in 0..3 {
+            crate::remember::forget(&app.world().resource::<DexFlow>().levels.name_of(number));
+        }
+        app.world_mut().resource_mut::<DexFlow>().tale.forget();
+    }
+
+    #[test]
+    fn after_the_last_level_the_ending_comes_once_and_leads_to_the_title() {
+        let mut app = whole_game();
+        click(&mut app, "start");
+        for level in 0..3 {
+            win(&mut app);
+            assert_eq!(phase(&app), "won");
+            let owed = told(&app)["ending"]["owed"] == true;
+            assert_eq!(owed, level == 2);
+            if level < 2 { click(&mut app, "next_map") }
+        }
+        let has = |app: &App, id: &str| app.world().resource::<Hud>().spec.as_ref().unwrap().screens["victory"].items.iter().any(|item| item.id == id && item.flag("primary"));
+        assert!(has(&app, "the_ending"), "the one right button");
+        // Even the way to the menu leads through it, the first time.
+        let round = app.world().resource::<DexFlow>().round;
+        click(&mut app, "victory_to_menu");
+        assert_eq!((phase(&app), app.world().resource::<DexFlow>().round), ("ending", round), "over the place as it was won");
+        assert!(!app.world().resource::<Time<Virtual>>().is_paused(), "the place lives on");
+        assert_eq!(told(&app)["ending"]["part"], "words");
+        tap(&mut app, KeyCode::Escape);
+        assert_eq!(phase(&app), "ending", "the page itself hears that key (hud_menu.rs)");
+        for _ in 0..3 {
+            if phase(&app) == "ending" { click(&mut app, "the_end_on") }
+        }
+        assert_eq!(phase(&app), "title");
+        assert_eq!(app.world().resource::<Time<Virtual>>().relative_speed(), 1.0);
+        assert!(app.world().resource::<Hud>().finale.is_none());
+        // Won once more it does not come by itself, and from the levels one sees it again.
+        click(&mut app, "start");
+        app.world_mut().resource_mut::<DexFlow>().begin(2);
+        app.update();
+        win(&mut app);
+        assert!(!has(&app, "the_ending"));
+        click(&mut app, "victory_to_menu");
+        assert_eq!(phase(&app), "title");
+        click(&mut app, "open_map_select");
+        let round = app.world().resource::<DexFlow>().round;
+        click(&mut app, "the_ending");
+        assert_eq!((phase(&app), app.world().resource::<DexFlow>().round), ("ending", round + 1), "the last place is built for it");
+        assert_eq!(level(&app), "Three");
+        while phase(&app) == "ending" {
+            click(&mut app, "the_end_on");
+        }
+        assert_eq!(phase(&app), "title");
+        forget_the_end(&mut app);
+    }
+
+    /// What stands on the title, the marked button with a star.
+    fn on_the_title(app: &App) -> Vec<String> {
+        let hud = app.world().resource::<Hud>();
+        hud.spec.as_ref().unwrap().screens[TITLE].items.iter().take(2).map(|item| format!("{}: {}", item.word("text"), item.word("under"))).collect()
+    }
+
+    #[test]
+    fn a_new_game_begins_with_the_first_level_and_continue_goes_on() {
+        let mut app = with_levels(false);
+        click(&mut app, "start");
+        end(&mut app, |flow| flow.won(""));
+        click(&mut app, "next_map");
+        app.world_mut().resource_mut::<DexFlow>().saved_at("Day 5");
+        tap(&mut app, KeyCode::Escape);
+        click(&mut app, "to_main_menu");
+        assert_eq!(on_the_title(&app), ["Continue: Day 5", "New game: "]);
+        click(&mut app, "start");
+        assert_eq!((level(&app), app.world().resource::<DexFlow>().continued()), ("One", false), "that is what stands on the button");
+        tap(&mut app, KeyCode::Escape);
+        click(&mut app, "to_main_menu");
+        click(&mut app, "continue");
+        assert_eq!((level(&app), app.world().resource::<DexFlow>().continued()), ("Two", true));
+        // An update has put another level there: Continue finds the one it promises, or goes the way of the levels.
+        let place = |level: &str| json!({ "line": "Day 5", "number": 0, "level": level });
+        for (name, line, there) in [("A lost one", "Continue: Two", "Two"), ("Three", "Continue: Day 5", "Three")] {
+            crate::remember::remember(&place_name(), place(name));
+            tap(&mut app, KeyCode::Escape);
+            click(&mut app, "to_main_menu");
+            assert_eq!(on_the_title(&app)[0], line);
+            click(&mut app, "continue");
+            assert_eq!(level(&app), there);
+        }
+        forget_all(&mut app);
+    }
+
+    #[test]
+    fn after_erasing_the_ending_comes_again() {
+        let _alone = crate::levels::ALONE.lock().unwrap_or_else(|broken| broken.into_inner());
+        let mut app = whole_game();
+        for _ in 0..2 {
+            app.world_mut().resource_mut::<DexFlow>().levels.only_the_last_waits();
+            app.world_mut().resource_mut::<DexFlow>().begin(2);
+            app.update();
+            win(&mut app);
+            assert_eq!(told(&app)["ending"]["owed"], true, "whoever begins as on the first day sees it as on the first day");
+            click(&mut app, "the_ending");
+            while phase(&app) == "ending" {
+                click(&mut app, "the_end_on");
+            }
+            act(app.world_mut(), (Deed::Erase, String::new()));
+            app.update();
+            assert_eq!((phase(&app), told(&app)["ending"]["seen"].as_bool()), ("title", Some(false)));
+        }
+        forget_the_end(&mut app);
+    }
+
+    #[test]
+    fn a_key_that_was_hammered_skips_nothing() {
+        let mut app = whole_game();
+        click(&mut app, "start");
+        for _ in 0..6 {
+            tap(&mut app, KeyCode::Space);
+        }
+        end(&mut app, |flow| flow.won(""));
+        let most = app.world().resource::<DexFlow>().length_of_the_moment();
+        let mut seconds = 0.2;
+        while phase(&app) == "moment" && seconds < 9.0 {
+            tap(&mut app, KeyCode::Space);
+            seconds += 0.2;
+        }
+        assert!(seconds >= most - 0.3, "gone after {seconds} of {most} seconds");
+        let hud = app.world().resource::<Hud>();
+        assert!(!hud.is_meant(Hand::Key(KeyCode::Space)), "and the page of the result is not pressed away with it");
+        app.world_mut().resource_mut::<Hud>().open_for = 0.6;
+        assert!(app.world().resource::<Hud>().is_meant(Hand::Key(KeyCode::Enter)), "a key that has rested counts at once");
+        app.world_mut().resource_mut::<Hud>().open_for = 2.0;
+        assert!(app.world().resource::<Hud>().is_meant(Hand::Key(KeyCode::Space)));
+        forget_all(&mut app);
+    }
+
+    #[test]
+    fn one_escape_counts_soon_after_the_result() {
+        let mut app = with_levels(false);
+        for again in [true, false] {
+            click(&mut app, "start");
+            win(&mut app);
+            app.world_mut().resource_mut::<Hud>().open_for = 0.6;
+            if again { click(&mut app, "next_map") }
+            tap(&mut app, KeyCode::Escape);
+            assert_eq!(phase(&app), if again { "paused" } else { "title" });
+            if again { click(&mut app, "to_main_menu") }
+        }
+        forget_all(&mut app);
+    }
+
+    #[test]
+    fn between_two_deals_next_round_is_no_new_game() {
+        let pages = PAGES.replace(r#""market":{"title":"Market","items":["#, r#""market":{"title":"Market","items":[{"id":"next_round","type":"button","text":"Next round"},"#);
+        for left in [true, false] {
+            let mut app = world(&pages);
+            play_rounds(&mut app, new_round).fresh::<Score>();
+            app.update();
+            click(&mut app, "start");
+            if left { app.world_mut().resource_mut::<DexFlow>().leave_to_the_game("next_round") }
+            app.world_mut().resource_mut::<Hud>().screen("market");
+            app.update();
+            let rounds = app.world().resource::<DexFlow>().round;
+            click(&mut app, "next_round");
+            assert_eq!(app.world().resource::<DexFlow>().round == rounds, left, "the points of the first deal are gone");
+            if left {
+                app.world_mut().resource_mut::<Hud>().close();
+                app.update();
+                assert_eq!(at(&app), ("playing", None));
+                click(&mut app, "to_main_menu");
+                click(&mut app, "next_round");
+                assert_eq!(phase(&app), "playing", "outside a round it is the host's again");
+            }
+        }
+        forget_all(&mut world(PAGES));
+    }
+
+    #[test]
+    fn a_win_that_was_told_under_a_page_counts() {
+        let mut app = with_levels(false);
+        click(&mut app, "start");
+        wait(&mut app, WORTH_ASKING + 1.0);
+        app.add_systems(Update, |hud: Res<Hud>, mut flow: ResMut<DexFlow>| if hud.open() == Some("market") { flow.won("") });
+        app.world_mut().resource_mut::<Hud>().screen("market");
+        app.update();
+        app.update();
+        assert_eq!((phase(&app), app.world().resource::<DexFlow>().levels.any_done()), ("paused", false));
+        act(app.world_mut(), (Deed::Menu, String::new()));
+        app.update();
+        assert!(app.world().resource::<DexFlow>().levels.any_done() && level(&app) == "Two");
+        forget_all(&mut app);
+    }
+
+    #[test]
+    fn who_has_won_may_play_on() {
+        let button = r#"{"id":"play_on","type":"button","text":"Keep playing"},{"id":"victory_to_menu","#;
+        for (asks, by_its_button) in [(true, true), (true, false), (false, false)] {
+            let pages = PAGES.replace("map_select", "hall");
+            let pages = if asks { pages.replace(r#"{"id":"victory_to_menu","#, button) } else { pages };
+            let mut app = world(&pages);
+            play_rounds(&mut app, new_round).levels(&[("The only one", "")]);
+            app.world_mut().resource_mut::<DexFlow>().tale.comes = "won";
+            app.update();
+            click(&mut app, "start");
+            app.world_mut().resource_mut::<DexFlow>().saved_at("Day 30");
+            app.add_systems(Update, |mut flow: ResMut<DexFlow>| flow.won("The barn is full"));
+            app.update();
+            assert_eq!((phase(&app), told(&app)["ending"]["owed"].as_bool()), ("won", Some(true)));
+            assert_eq!(crate::remember::recall(&place_name()).is_some(), asks, "there is nothing to go on with when all is over");
+            if asks {
+                // The ending comes first, and then what was pressed is done: nobody is asked for it twice.
+                let round = app.world().resource::<DexFlow>().round;
+                click(&mut app, if by_its_button { "the_ending" } else { "play_on" });
+                assert_eq!(phase(&app), "ending");
+                let leads = app.world().resource::<Hud>().states[hud_ending::ON].title.clone();
+                assert_eq!(leads.as_deref(), Some(word(if by_its_button { "back" } else { "play_on" })), "its button says where it leads");
+                while phase(&app) == "ending" {
+                    click(&mut app, "the_end_on");
+                }
+                if by_its_button {
+                    // Who only wanted to see it stands before the page of the result again.
+                    assert_eq!(at(&app), shown("won", "victory"));
+                    let spec = app.world().resource::<Hud>().spec.as_ref().unwrap().clone();
+                    assert!(spec.screens["victory"].items.iter().any(|item| item.id == "play_on" && item.flag("primary")));
+                    click(&mut app, "play_on");
+                }
+                assert!(app.world().resource::<Hud>().finale.is_none());
+                wait(&mut app, 1.0);
+                assert_eq!((at(&app), app.world().resource::<DexFlow>().round), (shown("playing", ""), round), "the same farm, and nobody wins it twice");
+                app.world_mut().resource_mut::<DexFlow>().saved_at("Day 31");
+                tap(&mut app, KeyCode::Escape);
+                click(&mut app, "to_main_menu");
+                click(&mut app, "continue");
+                wait(&mut app, 1.0);
+                assert_eq!(phase(&app), "playing", "tomorrow too");
+                end(&mut app, |flow| flow.lost("Winter came"));
+                assert_eq!(phase(&app), "lost");
+            }
+            forget_the_end(&mut app);
+            crate::remember::forget(&place_name());
+        }
+    }
+
+    #[test]
+    fn the_title_of_a_game_without_levels_says_what_there_is_to_beat() {
+        let mut app = world(&PAGES.replace("map_select", "hall"));
+        play_rounds(&mut app, new_round).levels(&[("The only one", "")]);
+        app.update();
+        click(&mut app, "start");
+        app.world_mut().resource_mut::<DexFlow>().record("Coins", 40, DexBest::Most);
+        end(&mut app, |flow| flow.won("Rich"));
+        assert_eq!(state(&app, "victory").note.as_deref(), Some("Rich"));
+        click(&mut app, "victory_to_menu");
+        assert_eq!(on_the_title(&app)[0], "Start: Best: Coins 40");
+        assert_eq!(state(&app, "victory").note, None, "the next result has a line of its own or none");
+        crate::remember::forget(&app.world().resource::<DexFlow>().levels.name_of(0));
+    }
+
+    #[test]
+    fn a_tester_stands_before_the_last_level_at_once() {
+        let mut app = whole_game();
+        click(&mut app, "start");
+        app.world_mut().resource_mut::<crate::DexPlaytest>().inbox.push("last_now".into());
+        app.update();
+        app.update();
+        assert_eq!(phase(&app), "playing");
+        assert_eq!(level(&app), "Three");
+        win(&mut app);
+        assert_eq!((told(&app)["ending"]["owed"].as_bool(), told(&app)["levels_done"].as_u64()), (Some(true), Some(3)));
+        forget_the_end(&mut app);
+    }
+
+    #[test]
+    fn a_game_without_levels_says_itself_that_it_is_the_end() {
+        let mut app = world(&PAGES.replace("map_select", "hall"));
+        play_rounds(&mut app, new_round).levels(&[("The only one", "")]);
+        app.world_mut().resource_mut::<DexFlow>().tale.comes = "said";
+        app.update();
+        click(&mut app, "start");
+        end(&mut app, |flow| flow.won("One hand"));
+        assert_eq!(told(&app)["ending"]["owed"], false);
+        click(&mut app, "victory_to_menu");
+        click(&mut app, "start");
+        end(&mut app, |flow| flow.the_end("The whole evening is yours"));
+        assert_eq!(told(&app)["ending"]["owed"], true);
+        click(&mut app, "the_ending");
+        assert_eq!(app.world().resource::<Hud>().finale.as_ref().unwrap().lines[0], "The whole evening is yours");
+        forget_the_end(&mut app);
+    }
+}

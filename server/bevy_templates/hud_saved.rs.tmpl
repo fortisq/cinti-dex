@@ -1,0 +1,142 @@
+//! The small sign that a long game was saved: a tick and one word in a corner where nothing else stands, for a moment. When
+//! there is no such corner it stays away, for the player's own things matter more. long.rs says when it comes, and when the
+//! disk takes nothing it stays: first with its words, then small, until the game is saved again.
+
+use bevy::prelude::*;
+
+use crate::hud::Hud;
+use crate::hud_moment::soft;
+use crate::hud_paint::{boxed, Pen, Sheet, MARGIN};
+use crate::hud_skin::solid;
+use crate::hud_spec::Anchor;
+
+/// So long it stands there, and so long the words of one that brings bad news.
+const STANDS: f32 = 1.9;
+const BAD_NEWS: f32 = 7.0;
+const LETTERS: f32 = 20.0;
+const HIGH: f32 = 44.0;
+const GAP: f32 = 12.0;
+/// Not nearer to the middle of the screen than this.
+const EDGE: f32 = 0.34;
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Shown {
+    pub text: String,
+    pub bad: bool,
+    /// Seconds since it came.
+    pub since: f32,
+}
+
+
+pub(crate) fn step(hud: &mut Hud, seconds: f32) {
+    if hud.saved.as_mut().is_some_and(|shown| {
+        shown.since += seconds;
+        shown.since > STANDS && !shown.bad
+    }) {
+        hud.saved = None;
+    }
+}
+
+/// The last thing on the picture, so it sees everything that stands there already.
+pub(crate) fn paint(sheet: &mut Sheet, hud: &Hud) {
+    let Some(shown) = &hud.saved else { return; };
+    let part = soft(shown.since / 0.18) * if shown.bad { 1.0 } else { 1.0 - soft((shown.since - STANDS + 0.5) / 0.5) };
+    if part <= 0.0 || hud.finale.is_some() || hud.moment.is_some() && hud.open.is_none() {
+        return;
+    }
+    let pen = Pen::new(LETTERS, sheet.color("text"));
+    // In the middle of the game only the sign of it stays; on a page there is room to read it again.
+    let small = shown.bad && shown.since > BAD_NEWS && hud.open.is_none();
+    let wide = if small { HIGH } else { (sheet.width(&shown.text, pen) + 58.0).min(sheet.size.x * 0.4).ceil() };
+    let size = Vec2::new(wide, HIGH);
+    let taken: Vec<Rect> = sheet.seen.widgets.iter().map(|widget| widget.rect).chain(sheet.seen.plates.iter().copied())
+        .chain(sheet.seen.texts.iter().map(|text| text.rect)).collect();
+    let Some(rect) = free_corner(sheet.size, size, &taken) else { return; };
+    let before = std::mem::replace(&mut sheet.fade, part);
+    sheet.begin("saved", "saved", Anchor::new(1, 1), rect);
+    let panel = sheet.color("panel");
+    let rim = sheet.color(if shown.bad { "warn" } else { "line" });
+    sheet.tile(rect, panel.with_alpha(solid(0.85)), rim, 1.5, 10.0);
+    let ground = sheet.stand_on(Some((panel, 0.82)));
+    let line = rect.center().y;
+    if shown.bad {
+        sheet.write(rect.min.x + 22.0, line, "!", Pen { color: rim, ..pen }.bold());
+    } else {
+        crate::hud_levels::tick(sheet, rect.min.x + 25.0, line, 22.0);
+    }
+    if !small {
+        sheet.write(rect.min.x + 44.0, line, &shown.text, pen.room(rect.width() - 54.0));
+    }
+    sheet.stand_on(ground);
+    sheet.fade = before;
+}
+
+/// The first of the four corners in which nothing stands, or as near to one as there is room.
+fn free_corner(screen: Vec2, size: Vec2, taken: &[Rect]) -> Option<Rect> {
+    let (left, right) = (MARGIN.x, screen.x - MARGIN.x - size.x);
+    for (x, low) in [(right, true), (right, false), (left, true), (left, false)] {
+        let mut away = 0.0;
+        while away < screen.y * EDGE {
+            let y = if low { screen.y - MARGIN.y - size.y - away } else { MARGIN.y + away };
+            let rect = boxed(x, y, size.x, size.y);
+            // Straight on past whatever stands there.
+            let Some(other) = taken.iter().find(|other| !rect.inflate(GAP / 2.0).intersect(**other).is_empty()) else { return Some(rect); };
+            away = if low { screen.y - MARGIN.y - other.min.y + GAP } else { other.max.y - MARGIN.y + GAP }.max(away + 4.0);
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::hud_skin::Skin;
+    use crate::hud_spec::Spec;
+    use std::collections::BTreeMap;
+    use std::path::Path;
+
+    const PLAY: &str = r#"{"controls":[["W","Walk"]],"play":[
+        {"id":"goals","type":"objectives","anchor":"top-left","title":"Goals","items":["Find the bridge"]},
+        {"id":"ammo","type":"counters","anchor":"bottom-right","items":[{"id":"shells","name":"Shells","sample":"24"}]}],
+        "screens":{"pause":{"title":"Paused","items":[{"id":"resume","type":"button","text":"Resume"}]}}}"#;
+
+    fn draw(hud: &Hud, size: Vec2) -> (Option<Rect>, crate::hud_paint::Seen) {
+        let skin = Skin::read(Path::new("nowhere"), &BTreeMap::new());
+        let seen = crate::hud_draw::paint(hud, &skin, size, 1.0, &[], &[]).seen;
+        (seen.widgets.iter().find(|widget| widget.id == "saved").map(|widget| widget.rect), seen)
+    }
+
+    #[test]
+    fn it_stands_for_a_moment_where_nothing_else_is() {
+        let mut hud = Hud { preview: true, ..default() };
+        hud.begin(Spec::parse(PLAY).unwrap());
+        for size in [Vec2::new(1920.0, 1080.0), Vec2::new(1440.0, 1080.0)] {
+            for page in [None, Some("pause")] {
+                if let Some(page) = page { hud.screen(page) } else { hud.close() }
+                for text in ["Saved", "Dein Spielstand konnte nicht gespeichert werden"] {
+                    hud.saved = Some(Shown { text: text.into(), since: 0.6, ..default() });
+                    let (rect, seen) = draw(&hud, size);
+                    let rect = rect.expect("there is room");
+                    let on = seen.widgets.iter().find(|widget| widget.id != "saved" && !widget.rect.intersect(rect).is_empty());
+                    assert!(on.is_none(), "{page:?} {size}: {rect:?} lies on {on:?}");
+                    assert!(rect.max.x <= size.x && rect.min.y >= 0.0 && rect.max.y <= size.y && (rect.min.y > size.y * 0.6 || rect.max.y < size.y * 0.4));
+                    assert!(seen.texts.iter().filter(|text| text.widget == "saved").all(|text| !text.cut));
+                }
+            }
+        }
+        // Bad news stand as long as they are true, and need little room after a while.
+        hud.close();
+        hud.saved = Some(Shown { text: "Your game could not be saved".into(), bad: true, since: 1.0 });
+        let wide = draw(&hud, Vec2::new(1920.0, 1080.0)).0.unwrap().width();
+        step(&mut hud, 600.0);
+        assert_eq!((draw(&hud, Vec2::new(1920.0, 1080.0)).0.unwrap().width(), wide > 200.0), (HIGH, true));
+        hud.saved = Some(Shown { text: "Saved".into(), since: 0.6, ..default() });
+        // It goes by itself, and where the whole edge is taken it never comes.
+        step(&mut hud, 1.0);
+        assert!(hud.saved.is_some());
+        step(&mut hud, 1.0);
+        assert!(hud.saved.is_none() && draw(&hud, Vec2::new(1920.0, 1080.0)).0.is_none());
+        let all = [boxed(0.0, 0.0, 1920.0, 1080.0)];
+        assert_eq!(free_corner(Vec2::new(1920.0, 1080.0), Vec2::new(120.0, 44.0), &all), None);
+    }
+}

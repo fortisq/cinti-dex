@@ -1,0 +1,360 @@
+//! What a game keeps for the next time: best times, unlocked maps, settings, a saved round.
+//! `remember("best_time", 81.5)` and `recall("best_time")` are plain functions, usable anywhere.
+//!
+//! One small file per game in the user's folder for app data. While testing and filming
+//! everything stays in memory: a tester always starts fresh and spoils nobody's record.
+//! A damaged file never stops a game; the copy from before is used, or it starts empty.
+
+use bevy::prelude::*;
+use serde_json::{Map, Value};
+use std::collections::BTreeSet;
+use std::path::{Path, PathBuf};
+use std::sync::{LazyLock, Mutex, MutexGuard};
+use std::{env, fs};
+
+/// How often the file is written at most, and how long to wait after it could not be.
+const PAUSE: f32 = 1.0;
+const PAUSE_AFTER_FAILURE: f32 = 4.0;
+/// What the host keeps for every game under a name of its own: where a game goes on (flow.rs), which first steps are done, and
+/// whether its ending was seen (ending.rs). The last one is the list of the levels as they were called (levels.rs).
+pub(crate) const GOES_ON: &str = "goes on";
+pub(crate) const FIRST_STEPS: &str = "first steps";
+pub(crate) const THE_END: &str = "the end";
+pub(crate) const THE_LEVELS: &str = "the levels";
+/// More than this is no memory but a mistake: one value, and all of them.
+const MOST_BYTES_OF_ONE: usize = 1024 * 1024;
+const MOST_BYTES: usize = 8 * 1024 * 1024;
+
+struct Store {
+    values: Map<String, Value>,
+    /// None = in memory only.
+    file: Option<PathBuf>,
+    /// The names this copy of the game has set or let go since the last save.
+    touched: BTreeSet<String>,
+}
+
+static STORE: LazyLock<Mutex<Store>> =
+    LazyLock::new(|| Mutex::new(Store { values: Map::new(), file: None, touched: BTreeSet::new() }));
+
+fn store() -> MutexGuard<'static, Store> {
+    STORE.lock().unwrap_or_else(|broken| broken.into_inner())
+}
+
+/// Keeps a number, text, bool, list or `serde_json::json!({...})` under this name. A value larger
+/// than a megabyte is refused: the one from before stays, and the log says so.
+pub fn remember(name: &str, value: impl Into<Value>) {
+    let (mut store, value) = (store(), value.into());
+    if store.values.get(name) != Some(&value) {
+        if !fits(&value) {
+            warn!("{name:?} is too large to remember; the value from before stays");
+            return;
+        }
+        store.values.insert(name.into(), value);
+        store.touched.insert(name.into());
+    }
+}
+
+/// Is it small enough? Counted without writing it down.
+fn fits(value: &Value) -> bool {
+    fn count(value: &Value) -> usize {
+        match value {
+            Value::String(text) => text.len() + 2,
+            Value::Array(all) => 2 + all.iter().map(|one| count(one) + 1).sum::<usize>(),
+            Value::Object(all) => 2 + all.iter().map(|(name, one)| name.len() + 4 + count(one)).sum::<usize>(),
+            _ => 8,
+        }
+    }
+    count(value) <= MOST_BYTES_OF_ONE
+}
+
+/// What was kept under this name: `recall("best_time").and_then(|value| value.as_f64())`.
+pub fn recall(name: &str) -> Option<Value> {
+    store().values.get(name).cloned()
+}
+
+/// Whether anything is kept so far that a player would miss. Which first steps he has seen is nothing like that.
+pub fn keeps_something() -> bool {
+    store().values.keys().any(|name| !name.starts_with(FIRST_STEPS) && !name.starts_with(THE_LEVELS))
+}
+
+/// Whether the game itself keeps something, beside what the host keeps for it.
+pub(crate) fn keeps_of_its_own() -> bool {
+    const HOST: [&str; 6] = ["level: ", "best results", GOES_ON, FIRST_STEPS, THE_END, THE_LEVELS];
+    let own = |name: &String| !HOST.iter().any(|start| name.starts_with(start));
+    // The tests of the host play beside each other in one memory.
+    #[cfg(test)]
+    let own = |name: &String| own(name) && name.ends_with(&format!("{:?}", std::thread::current().id()));
+    store().values.keys().any(own)
+}
+
+/// Lets go of what was kept under this name.
+pub fn forget(name: &str) {
+    let mut store = store();
+    if store.values.remove(name).is_some() {
+        store.touched.insert(name.into());
+    }
+}
+
+/// "Erase my progress": nothing is left of what the game has kept. What the player has set stays (settings.rs).
+pub(crate) fn forget_all() {
+    let mut store = store();
+    let names: Vec<String> = std::mem::take(&mut store.values).into_iter().map(|(name, _)| name).collect();
+    store.touched.extend(names);
+}
+
+/// `in_memory` = nobody plays: a tester or a camera. DEX_SAVE_DIR names another folder, for
+/// trying out what a game keeps; then it is kept in any case.
+pub fn plugin(app: &mut App, in_memory: bool) {
+    if let Some(folder) = folder(in_memory) {
+        let file = folder.join("remembered.json");
+        let mut store = store();
+        // What was remembered while the game was being built stays too.
+        for (name, value) in load(&file) {
+            store.values.entry(name).or_insert(value);
+        }
+        store.file = Some(file);
+    }
+    app.add_systems(Last, keep);
+}
+
+/// Where this game keeps its files; `None` = nowhere, only in memory.
+pub(crate) fn folder(in_memory: bool) -> Option<PathBuf> {
+    let folder = match env::var_os("DEX_SAVE_DIR") {
+        Some(chosen) => Some(PathBuf::from(chosen)),
+        None if in_memory => None,
+        None => home(),
+    };
+    folder.map(|folder| own_folder(&folder, crate::PRODUCT, crate::program::ID.unwrap_or("")))
+}
+
+/// Where the memory of this game lies; `None` = nowhere, only in memory.
+pub(crate) fn place() -> Option<PathBuf> {
+    store().file.as_ref().and_then(|file| file.parent()).map(Path::to_path_buf)
+}
+
+/// In this file of the folder stands which game it belongs to, because an update may have given the game another name.
+const WHOSE: &str = "game.json";
+
+fn whose(folder: &Path) -> Option<String> {
+    let all: Value = serde_json::from_slice(&fs::read(folder.join(WHOSE)).ok()?).ok()?;
+    all["id"].as_str().map(str::to_string)
+}
+
+/// The folder of this game. When it was called something else before, the folder comes along with everything in it.
+fn own_folder(all: &Path, product: &str, id: &str) -> PathBuf {
+    let own = all.join(folder_name(product));
+    if id.is_empty() || own.exists() {
+        return own;
+    }
+    let mut others = fs::read_dir(all).into_iter().flatten().flatten().map(|one| one.path());
+    let Some(before) = others.find(|folder| whose(folder).as_deref() == Some(id)) else { return own; };
+    // Another program may look into it: then it keeps its old name.
+    if fs::rename(&before, &own).is_ok() { own } else { before }
+}
+
+/// Something of this game lies there now, so the folder says whose it is.
+pub(crate) fn sign(folder: &Path) {
+    sign_for(folder, crate::PRODUCT, crate::program::ID.unwrap_or(""));
+}
+
+fn sign_for(folder: &Path, product: &str, id: &str) {
+    if !id.is_empty() && whose(folder).as_deref() != Some(id) {
+        let _ = fs::write(folder.join(WHOSE), serde_json::json!({ "id": id, "name": product }).to_string());
+    }
+}
+
+fn home() -> Option<PathBuf> {
+    if let Some(folder) = env::var_os("APPDATA").filter(|folder| !folder.is_empty()) {
+        return Some(PathBuf::from(folder).join("cinti-dex games"));
+    }
+    let data = env::var_os("XDG_DATA_HOME").filter(|folder| !folder.is_empty()).map(PathBuf::from)
+        .or_else(|| env::var_os("HOME").map(|home| PathBuf::from(home).join(".local").join("share")))?;
+    Some(data.join("cinti-dex games"))
+}
+
+/// A folder name for this game; the number keeps games apart whose names look the same.
+pub(crate) fn folder_name(product: &str) -> String {
+    let slug: String = product.to_lowercase().chars()
+        .map(|letter| if letter.is_ascii_alphanumeric() { letter } else { '-' }).collect();
+    let slug = slug.split('-').filter(|part| !part.is_empty()).collect::<Vec<_>>().join("-");
+    let number = product.bytes().fold(0xcbf2_9ce4_8422_2325u64, |sum, byte| {
+        (sum ^ byte as u64).wrapping_mul(0x0100_0000_01b3)
+    });
+    let short: String = slug.chars().take(40).collect();
+    format!("{}-{:06x}", if short.is_empty() { "game" } else { &short }, number & 0xFF_FFFF)
+}
+
+pub(crate) fn load(file: &Path) -> Map<String, Value> {
+    for path in [file.to_path_buf(), file.with_extension("bak")] {
+        let Ok(text) = fs::read(&path) else { continue; };
+        // Some editors put three bytes before the text: that is no damage.
+        match serde_json::from_slice(text.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&text)) {
+            Ok(Value::Object(values)) => return values,
+            _ => {
+                // Put it aside: the next save must not overwrite what somebody may want to look at.
+                let _ = fs::rename(&path, path.with_extension("damaged.json"));
+            }
+        }
+    }
+    Map::new()
+}
+
+/// Writes beside the file and then takes its place, so half a file never counts.
+pub(crate) fn save(file: &Path, values: &Map<String, Value>) -> std::io::Result<()> {
+    let text = serde_json::to_vec_pretty(values)?;
+    if text.len() > MOST_BYTES {
+        return Err(std::io::Error::other("too much to remember"));
+    }
+    if let Some(folder) = file.parent() {
+        fs::create_dir_all(folder)?;
+    }
+    // Two copies of the game may run: each writes into a file of its own first.
+    let fresh = file.with_extension(format!("{}.new", std::process::id()));
+    let written = fs::write(&fresh, text).and_then(|()| {
+        if file.exists() {
+            let _ = fs::rename(file, file.with_extension("bak"));
+        }
+        fs::rename(&fresh, file)
+    });
+    if written.is_err() {
+        let _ = fs::remove_file(&fresh); // another program holds the file: this one is not left lying about
+    }
+    written
+}
+
+/// What another copy of the game has written in the meantime, with what this one has changed.
+pub(crate) fn merged(on_disk: Map<String, Value>, own: &Map<String, Value>, touched: &BTreeSet<String>) -> Map<String, Value> {
+    let mut all = on_disk;
+    for (name, value) in own {
+        if touched.contains(name) || !all.contains_key(name) {
+            all.insert(name.clone(), value.clone());
+        }
+    }
+    all.retain(|name, _| own.contains_key(name) || !touched.contains(name));
+    all
+}
+
+/// At most once a second, and once more when the game ends. What could not be written is
+/// tried again.
+fn keep(time: Res<Time<Real>>, mut exits: MessageReader<AppExit>, mut wait: Local<f32>) {
+    let ends = exits.read().next().is_some();
+    *wait -= time.delta_secs();
+    if *wait > 0.0 && !ends {
+        return;
+    }
+    match write_down() {
+        Some(true) => *wait = PAUSE,
+        Some(false) => *wait = PAUSE_AFTER_FAILURE,
+        None => {}
+    }
+}
+
+/// Writes what is new, if anything is. program.rs calls it too when the game has to stop in the middle.
+pub(crate) fn write_down() -> Option<bool> {
+    let (file, own, touched) = {
+        let mut store = store();
+        let file = store.file.clone()?;
+        if store.touched.is_empty() {
+            return None;
+        }
+        (file, store.values.clone(), std::mem::take(&mut store.touched))
+    };
+    let values = merged(load(&file), &own, &touched);
+    let written = save(&file, &values);
+    if let (Ok(()), Some(folder)) = (&written, file.parent()) {
+        sign(folder);
+    }
+    if let Err(error) = &written {
+        warn!("could not keep what the game remembers: {error}");
+        store().touched.extend(touched);
+    }
+    Some(written.is_ok())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn folder(name: &str) -> PathBuf {
+        let folder = env::temp_dir().join(format!("dex-remember-{}-{name}", std::process::id()));
+        let _ = fs::remove_dir_all(&folder);
+        folder
+    }
+
+    #[test]
+    fn remembers_in_memory_without_a_file() {
+        remember("test best", 81.5);
+        assert_eq!(recall("test best").and_then(|value| value.as_f64()), Some(81.5));
+        remember("test list", serde_json::json!([1, 2]));
+        assert_eq!(recall("test list").unwrap()[1], 2);
+        forget("test best");
+        assert_eq!(recall("test best"), None);
+    }
+
+    #[test]
+    fn a_damaged_file_gives_the_copy_or_nothing() {
+        let folder = folder("damaged");
+        let file = folder.join("remembered.json");
+        let values = |number: i32| Map::from_iter([("best".to_string(), Value::from(number))]);
+        save(&file, &values(1)).unwrap();
+        save(&file, &values(2)).unwrap();
+        assert_eq!(load(&file), values(2));
+        fs::write(&file, "{ \"best\": 3").unwrap();
+        assert_eq!(load(&file), values(1));
+        save(&file, &values(4)).unwrap();
+        assert_eq!(load(&file), values(4));
+        fs::write(&file, "\u{feff}{ \"best\": 5 }").unwrap();
+        assert_eq!(load(&file), values(5), "an editor has put its mark before it");
+        // Nobody can write here: nothing is left lying about.
+        let taken = folder.join("taken");
+        fs::create_dir_all(taken.join("full")).unwrap();
+        let before = fs::read_dir(&folder).unwrap().count();
+        assert!(save(&taken, &values(1)).is_err() || taken.is_file());
+        assert_eq!(fs::read_dir(&folder).unwrap().filter(|one| one.as_ref().unwrap().path().to_string_lossy().ends_with(".new")).count(), 0);
+        assert!(fs::read_dir(&folder).unwrap().count() <= before + 1);
+        fs::write(&file, "\u{0}\u{0}\u{0}").unwrap();
+        fs::write(file.with_extension("bak"), "[1, 2]").unwrap();
+        assert_eq!(load(&file), Map::new());
+        let _ = fs::remove_dir_all(folder);
+    }
+
+    #[test]
+    fn two_copies_of_a_game_keep_each_others_values() {
+        let map = |pairs: &[(&str, i32)]| Map::from_iter(pairs.iter()
+            .map(|(name, value)| (name.to_string(), Value::from(*value))));
+        let touched = BTreeSet::from(["best".to_string(), "gone".to_string()]);
+        let all = merged(map(&[("best", 1), ("other", 5), ("gone", 3)]), &map(&[("best", 9), ("old", 2)]), &touched);
+        assert_eq!(all, map(&[("best", 9), ("old", 2), ("other", 5)]));
+    }
+
+    #[test]
+    fn one_giant_value_does_not_stop_the_rest() {
+        remember("test giant", "x".repeat(2 * MOST_BYTES_OF_ONE));
+        assert_eq!(recall("test giant"), None);
+        remember("test small", 3);
+        assert_eq!(recall("test small"), Some(Value::from(3)));
+    }
+
+    #[test]
+    fn a_game_with_a_new_name_finds_its_folder() {
+        let all = folder("renamed");
+        let first = own_folder(&all, "Green Valley", "farm-7");
+        fs::create_dir_all(&first).unwrap();
+        fs::write(first.join("remembered.json"), "{}").unwrap();
+        sign_for(&first, "Green Valley", "farm-7");
+        assert_eq!(own_folder(&all, "Green Valley", "farm-7"), first);
+        // Another game does not take it, and one without a number asks for nothing.
+        assert!(!own_folder(&all, "Blue Valley", "farm-8").exists() && !own_folder(&all, "Blue Valley", "").exists());
+        let now = own_folder(&all, "Blue Valley", "farm-7");
+        assert!(now != first && !first.exists() && now.join("remembered.json").is_file());
+        assert_eq!(own_folder(&all, "Blue Valley", "farm-7"), now);
+        let _ = fs::remove_dir_all(all);
+    }
+
+    #[test]
+    fn every_game_has_its_own_folder() {
+        assert!(folder_name("Frozen River!").starts_with("frozen-river-"));
+        assert_ne!(folder_name("Ruins"), folder_name("Ruins?"));
+        assert!(folder_name("\u{6226}\u{8eca}").starts_with("game-"));
+    }
+}

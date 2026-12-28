@@ -1,0 +1,416 @@
+//! What a player sets for himself is done at once and is there again the next time: how loud it is, the full screen, how
+//! bright the picture is, shaking, flashes and blood, how fast the view turns. hud_settings.rs says which lines there
+//! are and draws them; game code has nothing to do with it.
+//!
+//! The choices lie in `settings.json` beside what the game remembers (remember.rs), so "Erase my progress" leaves them as
+//! they are. A test keeps them in memory and begins with the usual ones, and a film or a photo has none at all.
+//!
+//! All this is only for a game that hands its rounds over (flow.rs). In any other nothing of this file runs.
+
+use bevy::ecs::entity::EntityHashMap;
+use bevy::ecs::message::MessageMutator;
+use bevy::input::mouse::MouseMotion;
+use bevy::input::InputSystems;
+use bevy::prelude::*;
+use bevy::render::view::ColorGrading;
+use bevy::window::{MonitorSelection, PrimaryWindow, WindowMode};
+use serde_json::Value;
+use std::collections::BTreeSet;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU32, Ordering};
+
+use crate::flow::DexFlow;
+use crate::fx::{DexCalm, DexFeel};
+use crate::hud::{Hud, HudClick, FULL_SCREEN};
+use crate::hud_settings::{dress, show_group, Choices, Offers, GROUPS, PAGE, STEPS};
+use crate::hud_spec::Spec;
+use crate::sound::{has_kind, DexVolume};
+use crate::words::word;
+
+const FILE: &str = "settings.json";
+/// How often the file is written at most, and how long to wait after it could not be.
+const REST: f32 = 1.0;
+const REST_AFTER_FAILURE: f32 = 4.0;
+/// The view turns three times as fast at one end of its slider, and a third as fast at the other.
+const FASTEST: f32 = 3.0;
+/// So many stops brighter or darker at the ends of the slider; one stop is twice the light.
+const STOPS: f32 = 1.4;
+
+/// The choices of this player.
+#[derive(Resource)]
+struct Kept {
+    now: Choices,
+    /// `None`: only in memory.
+    file: Option<PathBuf>,
+    /// Somebody has chosen between a window and the full screen; before that it is as the program begins.
+    screen: Option<bool>,
+    /// The lines that are not written down yet. A second copy of the game may have changed others meanwhile.
+    fresh: BTreeSet<String>,
+}
+
+/// After the game has said whether the host does this. `nobody_plays`: a tester or a camera; `as_made`: a film or a photo
+/// shows the game as it was made.
+pub fn plugin(app: &mut App, nobody_plays: bool, as_made: bool) {
+    if as_made || !app.world().resource::<DexFlow>().handed_over() {
+        return;
+    }
+    let file = crate::remember::folder(nobody_plays).map(|folder| folder.join(FILE));
+    let told = file.as_deref().map(crate::remember::load).unwrap_or_default();
+    let screen = told.get(FULL_SCREEN).and_then(Value::as_bool);
+    let wants_blood = app.world().resource::<Hud>().spec.as_ref().and_then(|spec| spec.settings).is_some_and(|(_, blood)| blood);
+    if wants_blood {
+        app.world_mut().resource_mut::<DexFeel>().blood = true;
+    }
+    // A tester stays in its window: it must not cover the desk of whoever works there.
+    if let Some(full) = screen.filter(|_| !nobody_plays) {
+        let mut windows = app.world_mut().query_filtered::<&mut Window, With<PrimaryWindow>>();
+        for mut window in windows.iter_mut(app.world_mut()) {
+            window.mode = mode(full);
+        }
+    }
+    app.insert_resource(Kept { now: Choices::read(&told), file, screen, fresh: BTreeSet::new() })
+        .add_systems(PostStartup, show.after(crate::flow::first_round))
+        .add_systems(PreUpdate, turn_the_mouse.before(InputSystems))
+        .add_systems(Update, hear)
+        .add_systems(PostUpdate, note_the_window)
+        .add_systems(Last, (brighten, keep));
+    // Before the first sound and the first picture.
+    carry_out(app.world_mut());
+}
+
+pub(crate) fn mode(full: bool) -> WindowMode {
+    if full { WindowMode::BorderlessFullscreen(MonitorSelection::Current) } else { WindowMode::Windowed }
+}
+
+/// flow.rs, when the pages are there and whenever the settings open: which lines fit this game and this moment.
+pub(crate) fn lay_out(hud: &mut Hud) {
+    let Some(offers) = hud.spec.as_ref().map(offers) else { return; };
+    dress(hud, &Offers { steps: hud.teaches, progress: offers.progress || hud.has_state, before: hud.games_before.clone(), ..offers });
+    if hud.teaches {
+        hud.note(STEPS, word("steps_again_line"));          // it was perhaps pressed the last time
+    }
+}
+
+fn offers(spec: &Spec) -> Offers {
+    Offers {
+        sound: has_kind(""), music: has_kind("music"), surroundings: has_kind("ambience"), speech: has_kind("voice"),
+        flat: FLAT.load(Ordering::Relaxed) > SURELY_FLAT, progress: crate::remember::keeps_something(), ..Offers::planned(spec)
+    }
+}
+
+/// So many pictures one after the other were drawn without a camera that looks into a space: brightness and shaking do
+/// nothing in such a game.
+static FLAT: AtomicU32 = AtomicU32::new(0);
+const SURELY_FLAT: u32 = 30;
+
+/// The lines stand where the choices are.
+fn show(mut hud: ResMut<Hud>, kept: Res<Kept>, mut flow: ResMut<DexFlow>) {
+    for (id, value) in kept.now.shown() {
+        if hud.has(id) && id != FULL_SCREEN {
+            hud.choose(id, value);
+        }
+    }
+    flow.settings = kept.now.write().into();
+}
+
+/// A line was changed: it counts from now on.
+fn hear(world: &mut World, mut clicks: Local<bevy::ecs::message::MessageCursor<HudClick>>) {
+    let new: Vec<HudClick> = clicks.read(world.resource::<Messages<HudClick>>()).cloned().collect();
+    let mut changed = false;
+    for click in new {
+        if click.id == GROUPS {
+            show_group(&mut world.resource_mut::<Hud>(), &click.value);
+        } else if click.id != FULL_SCREEN && world.resource_mut::<Kept>().now.hear(&click.id, &click.value) {
+            world.resource_mut::<Kept>().fresh.insert(click.id);
+            changed = true;
+        }
+    }
+    if changed {
+        carry_out(world);
+    }
+}
+
+fn carry_out(world: &mut World) {
+    let now = world.resource::<Kept>().now.clone();
+    if let Some(mut volume) = world.get_resource_mut::<DexVolume>() {
+        let effects = now.get("sound_volume");
+        *volume = DexVolume {
+            all: now.get("all_volume"), music: now.get("music_volume"), effects, menu: effects,
+            ambience: now.get("surroundings_volume"), voices: now.get("speech_volume"),
+        };
+    }
+    world.insert_resource(DexCalm {
+        shaking: now.on("picture_shaking"), flashes: now.on("picture_flashes"), blood: now.on("picture_blood"),
+    });
+    world.resource_mut::<Hud>().calm = !now.on("picture_flashes");
+    world.resource_mut::<DexFlow>().settings = now.write().into();
+}
+
+/// The switch on the page and F11 both change the window itself (hud_draw.rs, main.rs); here it is only noted.
+fn note_the_window(windows: Query<&Window, With<PrimaryWindow>>, mut kept: ResMut<Kept>, mut was: Local<Option<bool>>) {
+    let Some(full) = windows.iter().next().map(|window| window.mode != WindowMode::Windowed) else { return; };
+    if was.replace(full).is_some_and(|before| before != full) {
+        kept.screen = Some(full);
+        kept.fresh.insert(FULL_SCREEN.into());
+    }
+}
+
+/// How the mouse turns the view: 1 = as the game was made; below 0 up and down are swapped.
+fn turns(now: &Choices) -> Vec2 {
+    let speed = FASTEST.powf(2.0 * now.get("view_speed") - 1.0);
+    Vec2::new(speed, if now.on("view_upside_down") { -speed } else { speed })
+}
+
+/// Before anybody hears how far the mouse went. The pointer in the menus is another matter and stays as it is.
+fn turn_the_mouse(kept: Res<Kept>, hud: Res<Hud>, mut moves: MessageMutator<MouseMotion>) {
+    let turns = if hud.has("view_upside_down") { turns(&kept.now) } else { Vec2::ONE };
+    for moved in moves.read() {
+        moved.delta *= turns;
+    }
+}
+
+/// Brighter or darker than the game made it, whatever the game makes of it from moment to moment.
+fn brighten(kept: Res<Kept>, mut cameras: Query<(Entity, &mut ColorGrading), With<Camera3d>>, mut before: Local<EntityHashMap<(f32, f32)>>) {
+    let more = (kept.now.get("picture_brightness") * 2.0 - 1.0) * STOPS + crate::title_view::stops();
+    FLAT.store(if cameras.is_empty() { FLAT.load(Ordering::Relaxed).saturating_add(1) } else { 0 }, Ordering::Relaxed);
+    before.retain(|camera, _| cameras.contains(*camera));
+    for (camera, mut grading) in &mut cameras {
+        let now = grading.global.exposure;
+        let (mut made, set) = before.get(&camera).copied().unwrap_or((now, now));
+        if now != set {
+            made = now; // the game has changed it since
+        }
+        if now != made + more {
+            grading.global.exposure = made + more;
+        }
+        before.insert(camera, (made, made + more));
+    }
+}
+
+/// At most once a second, and once more when the game ends. What could not be written is tried again.
+fn keep(time: Res<Time<Real>>, mut exits: MessageReader<AppExit>, mut kept: ResMut<Kept>, mut hud: ResMut<Hud>, mut wait: Local<f32>) {
+    let ends = exits.read().next().is_some();
+    *wait -= time.delta_secs();
+    if kept.fresh.is_empty() || (*wait > 0.0 && !ends) {
+        return;
+    }
+    let mut own = kept.now.write();
+    match kept.screen {
+        Some(full) => own.insert(FULL_SCREEN.into(), full.into()),
+        None => own.remove(FULL_SCREEN),
+    };
+    let Some(file) = kept.file.clone() else { return; };
+    let all = crate::remember::merged(crate::remember::load(&file), &own, &kept.fresh);
+    let written = crate::remember::save(&file, &all);
+    // Who chooses something and finds it gone tomorrow is told today, on the page itself.
+    hud.note(PAGE, if written.is_ok() { "" } else { word("not_kept") });
+    *wait = if written.is_ok() { REST } else { REST_AFTER_FAILURE };
+    match written {
+        Ok(()) => kept.fresh.clear(),
+        Err(error) => warn!("could not keep the settings: {error}"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    use std::fs;
+
+    fn folder(name: &str) -> PathBuf {
+        let folder = std::env::temp_dir().join(format!("dex-settings-{}-{name}", std::process::id()));
+        let _ = fs::remove_dir_all(&folder);
+        fs::create_dir_all(&folder).unwrap();
+        folder
+    }
+
+    /// The part of a game in which choices are heard and kept. `file` is what an earlier start has left behind.
+    fn game(file: Option<PathBuf>) -> App {
+        let told = file.as_deref().map(crate::remember::load).unwrap_or_default();
+        let mut app = App::new();
+        app.add_plugins(bevy::time::TimePlugin).add_message::<HudClick>().add_message::<MouseMotion>()
+            .init_resource::<Hud>().init_resource::<DexFlow>().init_resource::<DexVolume>()
+            .insert_resource(Kept { now: Choices::read(&told), screen: told.get(FULL_SCREEN).and_then(Value::as_bool), file, fresh: BTreeSet::new() })
+            .add_systems(PreUpdate, turn_the_mouse)
+            .add_systems(Update, hear)
+            .add_systems(PostUpdate, note_the_window)
+            .add_systems(Last, (brighten, keep));
+        let spec = Spec::parse(r#"{"settings":{"view":true},"screens":{"settings":{"title":"Settings","items":[]}}}"#).unwrap();
+        let mut hud = app.world_mut().resource_mut::<Hud>();
+        hud.begin(spec);
+        lay_out(&mut hud);
+        carry_out(app.world_mut());
+        app
+    }
+
+    fn click(app: &mut App, id: &str, value: &str) {
+        app.world_mut().write_message(HudClick { id: id.into(), value: value.into() });
+        app.update();
+    }
+
+    fn end(app: &mut App) {
+        app.world_mut().write_message(AppExit::Success);
+        app.update();
+    }
+
+    #[test]
+    fn it_begins_at_friendly_values_and_hears_every_line() {
+        let mut app = game(None);
+        let volume = |app: &App| *app.world().resource::<DexVolume>();
+        let new = volume(&app);
+        assert_eq!((new.all, new.music, new.effects, new.menu, new.ambience, new.voices), (0.8, 0.6, 0.8, 0.8, 0.8, 0.8));
+        for (id, value) in [("all_volume", "0.50"), ("music_volume", "0.10"), ("sound_volume", "0.20"),
+                            ("surroundings_volume", "0.30"), ("speech_volume", "0.40")] {
+            click(&mut app, id, value);
+        }
+        let now = volume(&app);
+        assert_eq!((now.all, now.music, now.effects, now.menu, now.ambience, now.voices), (0.5, 0.1, 0.2, 0.2, 0.3, 0.4));
+        // A click that says no number moves nothing.
+        click(&mut app, "all_volume", "");
+        click(&mut app, "all_volume", "NaN");
+        assert_eq!(volume(&app).all, 0.5);
+        assert!(!app.world().resource::<Hud>().calm);
+        for id in ["picture_shaking", "picture_flashes", "picture_blood"] {
+            click(&mut app, id, "off");
+        }
+        let calm = app.world().resource::<DexCalm>();
+        assert!(!calm.shaking && !calm.flashes && !calm.blood && app.world().resource::<Hud>().calm);
+        assert_eq!(app.world().resource::<DexFlow>().settings["picture_flashes"], json!(false), "a tester can read it");
+    }
+
+    #[test]
+    fn the_mouse_turns_the_view_as_the_player_wants_it() {
+        #[derive(Resource, Default)]
+        struct Went(Vec2);
+        let mut app = game(None);
+        app.init_resource::<Went>().add_systems(Update, |mut moves: MessageReader<MouseMotion>, mut went: ResMut<Went>| {
+            went.0 = moves.read().map(|moved| moved.delta).sum();
+        });
+        let push = |app: &mut App| {
+            app.world_mut().write_message(MouseMotion { delta: Vec2::new(10.0, 4.0) });
+            app.update();
+            app.world().resource::<Went>().0
+        };
+        assert_eq!(push(&mut app), Vec2::new(10.0, 4.0), "nobody has touched it: as the game was made");
+        click(&mut app, "view_speed", "1.00");
+        click(&mut app, "view_upside_down", "on");
+        assert!((push(&mut app) - Vec2::new(30.0, -12.0)).length() < 0.01);
+        click(&mut app, "view_speed", "0.00");
+        assert!((push(&mut app) - Vec2::new(10.0, -4.0) / 3.0).length() < 0.01);
+    }
+
+    #[test]
+    fn it_is_brighter_than_the_game_makes_it_and_not_more_from_picture_to_picture() {
+        let mut app = game(None);
+        let camera = app.world_mut().spawn((Camera3d::default(), ColorGrading::default())).id();
+        let light = |app: &App| app.world().get::<ColorGrading>(camera).unwrap().global.exposure;
+        app.world_mut().get_mut::<ColorGrading>(camera).unwrap().global.exposure = 0.25;
+        app.update();
+        assert_eq!(light(&app), 0.25);
+        click(&mut app, "picture_brightness", "1.00");
+        app.update();
+        app.update();
+        assert!((light(&app) - 0.25 - STOPS).abs() < 0.001);
+        // The game makes it darker: that counts too.
+        app.world_mut().get_mut::<ColorGrading>(camera).unwrap().global.exposure = -1.0;
+        app.update();
+        assert!((light(&app) + 1.0 - STOPS).abs() < 0.001);
+        click(&mut app, "picture_brightness", "0.50");
+        assert!((light(&app) + 1.0).abs() < 0.001);
+        assert_eq!(app.world().entity(camera).archetype().component_count(),
+                   { let one = app.world_mut().spawn((Camera3d::default(), ColorGrading::default())).id();
+                     app.world().entity(one).archetype().component_count() },
+                   "the camera of a round must not look like one of the host's (flow.rs)");
+    }
+
+    #[test]
+    fn the_next_start_begins_as_the_last_one_ended() {
+        let folder = folder("next");
+        let file = folder.join(FILE);
+        let mut app = game(Some(file.clone()));
+        app.update();
+        assert!(!file.exists(), "nobody has chosen anything");
+        click(&mut app, "music_volume", "0.35");
+        click(&mut app, "picture_shaking", "off");
+        end(&mut app);
+        let again = game(Some(file.clone()));
+        assert_eq!(again.world().resource::<DexVolume>().music, 0.35);
+        assert!(!again.world().resource::<DexCalm>().shaking);
+        assert!(!crate::remember::load(&file).contains_key(FULL_SCREEN), "nobody has chosen between window and full screen");
+        // F11, or the switch: either way the window has changed.
+        let mut again = again;
+        let window = again.world_mut().spawn((Window::default(), PrimaryWindow)).id();
+        again.update();
+        again.world_mut().get_mut::<Window>(window).unwrap().mode = mode(true);
+        again.update();
+        end(&mut again);
+        assert_eq!(crate::remember::load(&file)[FULL_SCREEN], true);
+        assert_eq!(game(Some(file)).world().resource::<Kept>().screen, Some(true));
+        let _ = fs::remove_dir_all(folder);
+    }
+
+    /// Two copies of a game, or a file that a newer version of it has written: only what was chosen here is changed.
+    #[test]
+    fn a_choice_leaves_everything_else_in_the_file_alone() {
+        let folder = folder("two");
+        let file = folder.join(FILE);
+        fs::write(&file, b"{\"from_the_future\": [1, 2]}").unwrap();
+        let (mut one, mut other) = (game(Some(file.clone())), game(Some(file.clone())));
+        click(&mut one, "picture_brightness", "0.80");
+        end(&mut one);
+        click(&mut other, "picture_shaking", "off");
+        end(&mut other);
+        let all = crate::remember::load(&file);
+        assert_eq!((&all["picture_brightness"], &all["picture_shaking"], &all["from_the_future"]), (&json!(0.8), &json!(false), &json!([1, 2])));
+        // Another program holds the file: the page says so, and it says nothing any more as soon as it works.
+        let note = |app: &App| app.world().resource::<Hud>().states.get(PAGE).and_then(|state| state.note.clone()).unwrap_or_default();
+        let taken = folder.join("taken.json");
+        fs::create_dir_all(taken.join("full")).unwrap();
+        fs::create_dir_all(taken.with_extension("bak").join("full")).unwrap();
+        let mut app = game(Some(taken.clone()));
+        click(&mut app, "all_volume", "0.10");
+        end(&mut app);
+        assert_eq!(note(&app), word("not_kept"));
+        fs::remove_dir_all(&taken).unwrap();
+        end(&mut app);
+        assert_eq!((note(&app), crate::remember::load(&taken)["all_volume"].clone()), (String::new(), json!(0.1)));
+        let _ = fs::remove_dir_all(folder);
+    }
+
+    #[test]
+    fn no_file_stops_a_game() {
+        let folder = folder("broken");
+        let file = folder.join(FILE);
+        let broken: [&[u8]; 7] = [
+            b"", b"{\"all_volume\": 0.", b"[1, 2]", b"\xff\xfe\x00 no text", b"{\"all_volume\": \"loud\", \"picture_blood\": 7}",
+            b"{\"all_volume\": 1e99, \"view_speed\": -4, \"full_screen\": \"yes\"}", b"null",
+        ];
+        for text in broken {
+            let _ = fs::remove_file(file.with_extension("bak"));
+            fs::write(&file, text).unwrap();
+            let mut app = game(Some(file.clone()));
+            let volume = app.world().resource::<DexVolume>().all;
+            assert!((0.0..=1.0).contains(&volume), "{volume} from {text:?}");
+            assert_eq!(app.world().resource::<Kept>().screen, None);
+            click(&mut app, "all_volume", "0.40");
+            end(&mut app);
+            assert_eq!(game(Some(file.clone())).world().resource::<DexVolume>().all, 0.4);
+        }
+        // Half a file: what was there before it counts.
+        let mut app = game(Some(file.clone()));
+        click(&mut app, "all_volume", "0.70");
+        end(&mut app);
+        fs::write(&file, b"{\"all_vol").unwrap();
+        assert_eq!(game(Some(file)).world().resource::<DexVolume>().all, 0.4);
+        let _ = fs::remove_dir_all(folder);
+    }
+
+    #[test]
+    fn a_game_that_hands_nothing_over_keeps_its_own_ways() {
+        let mut app = App::new();
+        app.init_resource::<Hud>().init_resource::<DexFlow>().init_resource::<DexVolume>().init_resource::<DexFeel>();
+        plugin(&mut app, true, false);
+        assert!(!app.world().contains_resource::<Kept>() && !app.world().contains_resource::<DexCalm>());
+        assert_eq!(app.world().resource::<DexVolume>().all, 1.0);
+    }
+}

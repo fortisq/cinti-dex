@@ -1,0 +1,11 @@
+[package]
+name = "dex_table"
+version = "0.1.4"
+edition = "2021"
+description = "A table one can sit at: seats, cards, pieces, dice and chips for any game whose rules are written with table_core. For Bevy."
+license = "MIT"
+
+[dependencies]
+# Only features the host of a game has as well: any other one would build the whole engine a second time.
+bevy = { version = "0.20", default-features = false, features = ["3d"] }
+table_core = { path = "../table_core" }

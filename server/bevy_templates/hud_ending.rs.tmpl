@@ -1,0 +1,441 @@
+//! The ending of the whole game on the screen: the world with a black edge above and below, two or three sentences of what
+//! became of everyone, then the names out of the credits rolling over it, then "Thank you for playing" and the way back to the
+//! title. Enter, Space, Escape or a click go on to the next part; the arrows and the wheel hold the names and turn them back.
+//!
+//! It is one page like all others, "the_end", with one button. When it comes and what the camera does meanwhile says ending.rs.
+
+use bevy::prelude::*;
+use serde_json::json;
+
+use crate::hud::Hud;
+use crate::hud_menu::{fitting, paint_item, Hands};
+use crate::hud_moment::soft;
+use crate::hud_paint::{boxed, Pen, Sheet, MARGIN, SMALL};
+use crate::hud_spec::{Anchor, Entry, Kind, Screen, Spec};
+use crate::words::word;
+
+/// The page, and how it is laid out.
+pub const PAGE: &str = "the_end";
+/// Its button, and the one that leads to it from the page of a result, of the levels and of the credits.
+pub const ON: &str = "the_end_on";
+pub const BUTTON: &str = "the_ending";
+
+/// Seconds: until it is black, until the world is there again, between two sentences, and how long the last one stays.
+const DARKENS: f32 = 0.35;
+const BRIGHTENS: f32 = 1.3;
+const FIRST_LINE: f32 = 2.0;
+const STAYS: f32 = 3.2;
+/// How fast somebody reads: seconds for one letter.
+const A_LETTER: f32 = 0.055;
+/// The names: points in a second, how long all of them may take, and how fast they may be for it.
+const ROLLS: f32 = 78.0;
+const ALL_NAMES: f32 = 40.0;
+const FASTEST: f32 = 230.0;
+/// Whoever turns them himself reads one: they wait so long.
+const WAITS: f32 = 3.0;
+const EDGE: f32 = 92.0;
+const NAME: f32 = 46.0;
+const HEAD: f32 = 96.0;
+/// So many letters stand in one row.
+const ROW: usize = 74;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Part {
+    #[default]
+    Words,
+    Names,
+    Thanks,
+}
+
+/// How far it is.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Finale {
+    pub part: Part,
+    /// Seconds in this part, and in all.
+    pub since: f32,
+    pub all: f32,
+    pub lines: Vec<String>,
+    /// The names, and which of them are headings.
+    pub names: Vec<(String, bool)>,
+    rolled: f32,
+    held: f32,
+    /// It begins in the dark: the world behind it was built a moment ago.
+    pub cut: bool,
+}
+
+impl Finale {
+    pub fn new(lines: Vec<String>, names: Vec<(String, bool)>, cut: bool) -> Self {
+        Finale { lines, names, cut, ..default() }
+    }
+
+    /// When the sentence with this number comes.
+    fn comes(&self, number: usize) -> f32 {
+        FIRST_LINE + self.lines[..number].iter().map(|line| 1.1 + A_LETTER * line.chars().count() as f32).sum::<f32>()
+    }
+
+    fn height(&self) -> f32 {
+        self.names.iter().map(|(_, head)| if *head { HEAD } else { NAME }).sum()
+    }
+
+    fn step(&mut self, seconds: f32) {
+        self.since += seconds;
+        self.all += seconds;
+        match self.part {
+            Part::Words => {
+                let last = self.lines.last().map_or(0.0, |line| A_LETTER * line.chars().count() as f32);
+                if self.since > self.comes(self.lines.len().saturating_sub(1)) + last + STAYS {
+                    self.go_on();
+                }
+            }
+            Part::Names => {
+                self.held -= seconds;
+                if self.held <= 0.0 {
+                    let way = self.height() + 1080.0;
+                    self.rolled += (way / ALL_NAMES).clamp(ROLLS, FASTEST) * seconds;
+                    if self.rolled > way {
+                        self.go_on();
+                    }
+                }
+            }
+            Part::Thanks => {}
+        }
+    }
+
+    /// To the next part. False when this was the last one.
+    pub fn go_on(&mut self) -> bool {
+        let next = match self.part {
+            Part::Words if !self.names.is_empty() => Part::Names,
+            Part::Words | Part::Names => Part::Thanks,
+            Part::Thanks => return false,
+        };
+        (self.part, self.since) = (next, 0.0);
+        true
+    }
+
+    pub fn name(&self) -> &'static str {
+        match self.part {
+            Part::Words => "words",
+            Part::Names => "names",
+            Part::Thanks => "thanks",
+        }
+    }
+
+    /// Nothing of the world is seen now: whoever puts the camera somewhere else does it here.
+    pub fn is_dark(&self) -> bool {
+        self.black() > 0.97
+    }
+
+    fn black(&self) -> f32 {
+        let darkens = if self.cut { 1.0 } else { soft(self.all / DARKENS) };
+        darkens * (1.0 - soft((self.all - DARKENS - 0.15) / BRIGHTENS))
+    }
+}
+
+pub(crate) fn step(hud: &mut Hud, seconds: f32) {
+    if hud.open.as_deref() == Some(PAGE) {
+        if let Some(finale) = hud.finale.as_mut() {
+            finale.step(seconds);
+        }
+    }
+}
+
+/// The page as flow.rs puts it into every game.
+pub(crate) fn page() -> serde_json::Value {
+    json!({ "title": "", "layout": PAGE, "items": [
+        json!({ "id": ON, "type": "button", "text": word("main_menu"), "icon": "home", "primary": true, "back": true })] })
+}
+
+/// The names out of the page "Credits" of this game, as they roll: what somebody is thanked for, and by whom it is. The
+/// licences stand on that page and in the file beside the game.
+pub(crate) fn names(spec: &Spec) -> Vec<(String, bool)> {
+    let Some(credits) = spec.screens.get("credits") else { return Vec::new(); };
+    let mut out: Vec<(String, bool)> = Vec::new();
+    // Before a game is packed only one sentence stands there, for the names that come (hud_plan.py). Whoever is named in it stays.
+    let empty = !credits.items.iter().any(|item| item.flag("head"));
+    let stands_for_them = |item: &Entry| {
+        let said = format!(" {} ", item.word("text").to_lowercase());
+        empty && item.id == "credits_text" && ![" by ", " von ", "thank", "dank", "©"].iter().any(|word| said.contains(word))
+    };
+    for item in credits.items.iter().filter(|item| item.kind == Kind::Text && !stands_for_them(item)) {
+        let (text, head) = (item.word("text"), item.flag("head"));
+        let text = text.rsplit_once(". ").filter(|(_, last)| !head && is_licence(last)).map_or(text.as_str(), |(name, _)| name).trim();
+        let mut row = String::new();
+        for part in text.split_whitespace() {
+            if !row.is_empty() && row.chars().count() + part.chars().count() >= ROW {
+                out.push((std::mem::take(&mut row), head));
+            }
+            row = if row.is_empty() { part.to_string() } else { format!("{row} {part}") };
+        }
+        if !row.is_empty() && (head || !out.iter().any(|(known, _)| *known == row)) {
+            out.push((row, head));
+        }
+    }
+    out
+}
+
+fn is_licence(text: &str) -> bool {
+    ["CC", "MIT", "OFL", "SIL", "Apache", "BSD", "Zlib", "Public domain", "Free"].iter().any(|name| text.starts_with(name))
+}
+
+/// The arrows and the wheel turn the names. Answers whether they belong to this page now.
+pub(crate) fn turn(hud: &mut Hud, hands: &Hands) -> bool {
+    let on = hud.open.as_deref() == Some(PAGE);
+    let Some(finale) = hud.finale.as_mut().filter(|finale| on && finale.part == Part::Names) else { return on; };
+    if hands.steer.y != 0 || hands.wheel != 0 {
+        finale.rolled = (finale.rolled + hands.steer.y as f32 * 1.5 * NAME + hands.wheel as f32 * 2.0 * NAME).max(200.0);
+        finale.held = WAITS;
+    }
+    true
+}
+
+pub(crate) fn paint(sheet: &mut Sheet, hud: &Hud, screen: &Screen) {
+    let usual = Finale::default();
+    let finale = hud.finale.as_ref().unwrap_or(&usual);
+    let (wide, high) = (sheet.size.x, sheet.size.y);
+    let all = boxed(0.0, 0.0, wide, high);
+    sheet.begin(PAGE, "screen", Anchor::new(0, 0), all);
+    let fade = sheet.fade;
+    // The names and the thanks stand on a darker picture than the sentences.
+    let dim = match finale.part {
+        Part::Words => 0.0,
+        Part::Names => soft(finale.since / 1.2),
+        Part::Thanks => 1.0,
+    };
+    sheet.scrim(all, 0.40 * dim, 0.52 * dim, false);
+    if dim < 1.0 {
+        sheet.fade = 1.0 - dim;
+        sheet.scrim(boxed(0.0, high * 0.45, wide, high * 0.55), 0.0, 0.80, false);
+        words(sheet, finale);
+        sheet.fade = 1.0;
+    }
+    if finale.part == Part::Names {
+        roll(sheet, finale);
+    }
+    let bar = EDGE * soft(finale.all / 0.9);
+    let black = Srgba::new(0.0, 0.0, 0.0, 1.0);
+    sheet.fill(boxed(0.0, 0.0, wide, bar), black, 0.0);
+    sheet.fill(boxed(0.0, high - bar, wide, bar), black, 0.0);
+    if finale.part == Part::Thanks {
+        thanks(sheet, hud, screen, finale);
+    } else {
+        // A click anywhere goes on.
+        sheet.hot(all, ON, "", Kind::Button, false, Some(0));
+        sheet.fade = soft((finale.all - 2.2) / 0.8);
+        hints(sheet, hud, finale);
+    }
+    sheet.fade = fade;
+    let dark = finale.black();
+    if dark > 0.0 {
+        sheet.fill(all, black.with_alpha(dark), 0.0);
+    }
+}
+
+/// The sentences stand below each other and stay until all of them are read.
+fn words(sheet: &mut Sheet, finale: &Finale) {
+    let (step, middle) = (60.0, sheet.size.x / 2.0);
+    let first = sheet.size.y - EDGE - 66.0 - step * finale.lines.len().saturating_sub(1) as f32;
+    let whole = sheet.fade;
+    sheet.stand_on(Some((Srgba::BLACK, 0.75)));
+    let color = Srgba::new(0.97, 0.97, 0.95, 1.0);
+    for (number, line) in finale.lines.iter().enumerate() {
+        let comes = if finale.part == Part::Words { soft((finale.since - finale.comes(number)) / 0.9) } else { 1.0 };
+        sheet.fade = whole * comes;
+        let y = first + number as f32 * step + 12.0 * (1.0 - comes);
+        sheet.write(middle, y, line, Pen::new(38.0, color).center().room(sheet.size.x * 0.84));
+    }
+    sheet.fade = whole;
+}
+
+/// From below upwards; they come and go softly at the black edges.
+fn roll(sheet: &mut Sheet, finale: &Finale) {
+    let (top, bottom, middle) = (EDGE + 10.0, sheet.size.y - EDGE - 10.0, sheet.size.x / 2.0);
+    let mut y = sheet.size.y - finale.rolled;
+    let whole = sheet.fade;
+    sheet.stand_on(Some((Srgba::BLACK, 0.7)));
+    let (bright, loud) = (Srgba::new(0.95, 0.95, 0.93, 1.0), sheet.glowing("accent"));
+    for (text, head) in &finale.names {
+        let high = if *head { HEAD } else { NAME };
+        let at = y + high - NAME / 2.0;
+        y += high;
+        let near = (at - top).min(bottom - at);
+        if near <= 0.0 {
+            continue;
+        }
+        sheet.fade = whole * soft(near / 130.0);
+        let pen = if *head {
+            Pen { caps: sheet.skin.caps, spacing: sheet.skin.spacing * 0.7, ..Pen::new(26.0, loud).bold() }
+        } else {
+            Pen::new(28.0, bright)
+        };
+        sheet.write(middle, at, text, pen.center().room(sheet.size.x * 0.8));
+    }
+    sheet.fade = whole;
+}
+
+fn thanks(sheet: &mut Sheet, hud: &Hud, screen: &Screen, finale: &Finale) {
+    let (middle, high) = (sheet.size.x / 2.0, sheet.size.y);
+    let whole = sheet.fade;
+    sheet.fade = soft(finale.since / 0.9);
+    let color = Srgba::new(0.98, 0.98, 0.96, 1.0);
+    sheet.stand_on(Some((Srgba::BLACK, 0.75)));
+    let small = Pen { caps: sheet.skin.caps, spacing: sheet.skin.spacing, ..Pen::new(26.0, sheet.glowing("accent")).bold() };
+    // The name as it stands on the title; that of the project is only for a game whose title has none.
+    let title = hud.spec.as_ref().and_then(|spec| spec.screens.get("main_menu")).map(|title| title.title.trim()).filter(|title| !title.is_empty());
+    sheet.write(middle, high * 0.40 - 84.0, title.unwrap_or(crate::PRODUCT), small.center().room(sheet.size.x * 0.8));
+    let pen = fitting(sheet, word("thanks"), 84.0, sheet.size.x * 0.84);
+    sheet.write(middle, high * 0.40, word("thanks"), Pen { color, side: 0, ..pen });
+    sheet.band(boxed(middle - 260.0, high * 0.40 + 70.0, 520.0, 3.0), sheet.glowing("accent"), 0.9);
+    let (mut place, usual) = (0, crate::hud::State::default());
+    for item in screen.items.iter().filter(|item| item.kind == Kind::Button).take(1) {
+        let state = hud.states.get(&item.id).unwrap_or(&usual);
+        paint_item(sheet, hud, item, state, boxed(middle - 200.0, high * 0.40 + 118.0, 400.0, 64.0), &mut place, false);
+    }
+    sheet.fade = whole;
+}
+
+/// In the lower black edge: which key goes on.
+fn hints(sheet: &mut Sheet, hud: &Hud, finale: &Finale) {
+    let y = sheet.size.y - EDGE / 2.0;
+    let mut x = sheet.size.x - MARGIN.x;
+    let pen = Pen::new(SMALL, Srgba::new(0.80, 0.80, 0.78, 1.0));
+    let mut keys = vec![(if hud.pad { "A" } else { "Enter" }, word("go_on"))];
+    if finale.part == Part::Names {
+        keys.insert(0, ("Up", word("hold_names")));
+    }
+    sheet.stand_on(Some((Srgba::BLACK, 1.0)));
+    for (key, what) in keys.into_iter().rev() {
+        x -= sheet.width(what, pen);
+        sheet.write(x, y, what, pen);
+        x -= sheet.key_width(key) + 10.0;
+        sheet.key(x, y, key);
+        x -= 28.0;
+    }
+}
+
+/// For a picture of it without a game: "the_end/names" shows that part, with these sentences or some that every game could have.
+pub(crate) fn fill(hud: &mut Hud, part: &str, lines: Vec<String>) {
+    let Some(spec) = hud.spec.as_mut() else { return; };
+    let mut more = serde_json::Map::new();
+    more.insert(PAGE.into(), page());
+    if let Ok(pages) = Spec::parse(&json!({ "screens": more }).to_string()) {
+        spec.add_pages(pages);
+    }
+    let mut finale = Finale::new(lines, names(spec), false);
+    (finale.since, finale.all) = (60.0, 60.0);
+    match part {
+        "names" => (finale.part, finale.rolled) = (Part::Names, 900.0),
+        "thanks" => finale.part = Part::Thanks,
+        _ => {}
+    }
+    hud.finale = Some(finale);
+}
+
+/// A button for the ending on this page, or none; `first` puts it there as the marked one instead of whatever led on.
+pub(crate) fn button(spec: &Spec, text: &str, first: bool) -> Option<Entry> {
+    let icon = ["star", "book", "play"].into_iter().find(|icon| spec.icons.iter().any(|known| known == icon)).unwrap_or("");
+    Entry::make(&json!({ "id": BUTTON, "type": "button", "text": word(text), "icon": icon, "primary": first }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::hud::HudClick;
+    use crate::hud_menu::control;
+    use crate::hud_skin::Skin;
+    use std::collections::BTreeMap;
+    use std::path::Path;
+
+    const PAGES: &str = r#"{"screens":{"credits":{"title":"Credits","layout":"roll","items":[
+        {"id":"a","type":"text","text":"Figures and models","head":true},{"id":"b","type":"text","text":"Rock by Quaternius. CC0 1.0"},
+        {"id":"c","type":"text","text":"Rock by Quaternius. CC BY 4.0"},{"id":"d","type":"text","text":"St. Mary by A. Smith"},
+        {"id":"e","type":"text","text":"Every name, licence and link stands in the file CREDITS.txt beside the game, and that one is a long line"},
+        {"id":"credits_back","type":"button","text":"Back","back":true}]}}}"#;
+
+    fn hud() -> Hud {
+        let mut hud = Hud::default();
+        hud.begin(Spec::parse(PAGES).unwrap());
+        fill(&mut hud, "words", vec!["The last lamp is out.".into(), "It is quiet in the house.".into()]);
+        hud.screen(PAGE);
+        let finale = hud.finale.as_mut().unwrap();
+        (finale.since, finale.all) = (0.0, 0.0);
+        hud
+    }
+
+    fn draw(hud: &mut Hud) -> Vec<String> {
+        let skin = Skin::read(Path::new("no/theme"), &BTreeMap::new());
+        let sheet = crate::hud_draw::paint(hud, &skin, Vec2::new(1920.0, 1080.0), 1.0, &[], &[]);
+        assert!(sheet.drawings.iter().all(|drawing| drawing.rect.min.is_finite() && drawing.rect.max.is_finite()));
+        (hud.seen, hud.hots) = (sheet.seen, sheet.hots);
+        hud.seen.texts.iter().map(|text| text.full.to_lowercase()).collect()
+    }
+
+    fn part(hud: &Hud) -> &'static str {
+        hud.finale.as_ref().unwrap().name()
+    }
+
+    #[test]
+    fn names_are_read_from_the_credits_without_their_licences_and_once() {
+        let found = names(&Spec::parse(PAGES).unwrap());
+        assert_eq!(found[..3], [("Figures and models".into(), true), ("Rock by Quaternius".into(), false), ("St. Mary by A. Smith".into(), false)]);
+        assert!(found.len() == 5 && found.iter().all(|(row, _)| row.chars().count() <= ROW), "{found:?}");
+        let only = |text: &str| names(&Spec::parse(&PAGES.replace(r#""head":true"#, r#""x":1"#).replacen(r#""id":"a""#, r#""id":"credits_text""#, 1).replace("Figures and models", text)).unwrap()).len();
+        assert_eq!((only("The names of everybody whose work is in it"), only("Made by Anna")), (4, 5));
+    }
+
+    #[test]
+    fn it_goes_through_its_three_parts_by_itself() {
+        let mut hud = hud();
+        assert!(!hud.finale.as_ref().unwrap().is_dark());
+        let (mut seen, mut read, mut dark, mut seconds) = (vec![part(&hud)], Vec::new(), false, 0.0);
+        while part(&hud) != "thanks" && seconds < 200.0 {
+            hud.step(0.1);
+            seconds += 0.1;
+            dark |= hud.finale.as_ref().unwrap().is_dark();
+            for text in draw(&mut hud) {
+                if !read.contains(&text) { read.push(text); }
+            }
+            if seen.last() != Some(&part(&hud)) { seen.push(part(&hud)); }
+        }
+        assert_eq!(seen, ["words", "names", "thanks"]);
+        assert!(dark && seconds < 60.0, "{seconds}");
+        for line in ["the last lamp is out.", "it is quiet in the house.", "rock by quaternius", "figures and models"] {
+            assert!(read.iter().any(|text| text == line), "{line} in {read:?}");
+        }
+        hud.step(1.0);
+        assert!(draw(&mut hud).iter().any(|text| text == &word("thanks").to_lowercase()));
+        // There it stays until somebody goes.
+        (0..600).for_each(|_| hud.step(0.25));
+        assert_eq!(part(&hud), "thanks");
+    }
+
+    #[test]
+    fn a_click_anywhere_goes_on_and_the_arrows_hold_the_names() {
+        let mut hud = hud();
+        draw(&mut hud);
+        let on = vec![HudClick { id: ON.into(), value: String::new() }];
+        let at = |x: f32, y: f32| Hands { pointer: Some(Vec2::new(x, y)), pressed: true, released: true, ..default() };
+        assert_eq!(control(&mut hud, &at(300.0, 200.0)), on);
+        assert_eq!(control(&mut hud, &Hands { accept: true, ..default() }), on);
+        assert_eq!(control(&mut hud, &Hands { back: true, ..default() }), on);
+        assert!(hud.finale.as_mut().unwrap().go_on());
+        for _ in 0..80 {
+            hud.step(0.1);
+        }
+        draw(&mut hud);
+        let before = hud.finale.as_ref().unwrap().rolled;
+        assert!(control(&mut hud, &Hands { steer: IVec2::new(0, -1), ..default() }).is_empty());
+        let turned = hud.finale.as_ref().unwrap().rolled;
+        hud.step(0.2);
+        assert!(turned < before && hud.finale.as_ref().unwrap().rolled == turned, "{before} {turned}");
+        for _ in 0..40 {
+            hud.step(0.1);
+        }
+        assert!(hud.finale.as_ref().unwrap().rolled > turned);
+        assert!(hud.finale.as_mut().unwrap().go_on());
+        hud.step(1.0);
+        draw(&mut hud);
+        assert_eq!(control(&mut hud, &at(300.0, 200.0)), [], "at the end only the button leads away");
+        assert_eq!(control(&mut hud, &Hands { accept: true, ..default() }), on);
+        assert!(!hud.finale.as_mut().unwrap().go_on());
+    }
+}

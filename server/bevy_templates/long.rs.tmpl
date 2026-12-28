@@ -1,0 +1,1925 @@
+//! A long game saves itself: a farm, a story, a village. The game says one thing,
+//!
+//! ```ignore
+//! play_rounds(app, new_round).fresh::<Farm>().saves(1);
+//! ```
+//!
+//! and writes `Reflect` beside `Component` and `Resource` on every type of its own. Everything in them is kept (things.rs), in
+//! files a power cut cannot hurt (saves.rs). The host decides when: on the way into the pause, after a level or a day, every
+//! few minutes when nothing is loud, and whenever the player leaves, by the menu, the cross or Alt+F4. "Continue" is the first
+//! button then, the farm stands behind the title as it was left, and a new game is asked for once and keeps the old one.
+//!
+//! `flow.saved_at("Day 5")` only says what stands under "Continue"; with "" there is nothing to go on with any more. The number
+//! is the form of the state. A new field needs no new number: it gets the value a new game gives it. When a value MEANS
+//! something else than before, the number goes up, and `.translate(..)` makes a new state out of an old one. A type or a field
+//! that got another name says so: `.renamed("House", "Building")`, `.renamed("Farm.bag", "Farm.purse")`.
+
+use bevy::app::AppExit;
+use bevy::prelude::*;
+use serde_json::{json, Map, Value};
+use std::any::TypeId;
+use std::collections::BTreeSet;
+use std::path::PathBuf;
+use std::thread::JoinHandle;
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
+
+use crate::carry_on::Way;
+use crate::flow::{begin_round, leads_on, plays_on, settle, with_both, Deed, DexFlow, Ending, Rounds, Stage, ANYWAY, ON_THE_WAY, PAUSE, TITLE};
+use crate::hud::{Hud, HudClick};
+use crate::hud_saved::Shown;
+use crate::moves::DexLoud;
+use crate::saves::{write, Head, Shelf, Trouble, OTHERS};
+use crate::things::{self, Back, Much, Things};
+use crate::words::word;
+
+/// After so many seconds of play it is saved, as soon as nothing was loud for a while, and at the latest after so many.
+const EVERY: f32 = 180.0;
+const LATEST: f32 = 300.0;
+const QUIET: f32 = 4.0;
+/// When the disk took nothing it is tried again after so many.
+const AGAIN: f32 = 30.0;
+/// After so many pictures and seconds the systems of a game have seen everybody who came back with a state.
+const SEEN: u32 = 3;
+const SEEN_FOR: f32 = 0.035;
+/// So many seconds of play later a tester looks whether something is still missing or there twice.
+const SETTLED: f32 = 1.0;
+/// Who has lost goes on from a state that is at least so many seconds older, or he would lose again at once.
+const BEFORE_THE_LOSS: f64 = 30.0;
+
+/// Makes a state of the form before into one of today; false when that cannot be done.
+pub type Translate = fn(&mut Value, u32) -> bool;
+
+impl Rounds<'_> {
+    /// The whole game is one long state, and the host keeps it. `form`: 1, and one more when something that is kept means
+    /// something else than in the version before.
+    pub fn saves(self, form: u32) -> Self {
+        self.0.init_resource::<Things>();
+        if !self.0.world().contains_resource::<Long>() {
+            self.0.init_resource::<Long>().add_systems(PostUpdate, mind.after(settle)).add_systems(Last, hold_on);
+        }
+        self.0.world_mut().resource_mut::<Long>().form = form.max(1);
+        self.0.world_mut().resource_mut::<DexFlow>().long = true;
+        self
+    }
+
+    /// Whoever loses has lost everything and begins anew.
+    pub fn one_life(self) -> Self {
+        let long = self.0.world_mut().get_resource_mut::<Long>().expect("first .saves(1), then .one_life()");
+        long.into_inner().one_life = true;
+        self.0.world_mut().resource_mut::<DexFlow>().one_life = true;
+        self
+    }
+
+    /// This need not be kept: it is worked out again every time.
+    pub fn forgets<T: 'static>(self) -> Self {
+        self.0.world_mut().get_resource_or_init::<Things>().forgets.insert(TypeId::of::<T>());
+        self
+    }
+
+    /// A type of the game or a field of one has another name now: `.renamed("House", "Building")`, `.renamed("Farm.bag", "Farm.purse")`.
+    /// With "" as the new name it was taken out on purpose. Without a word about it the player loses what was in it.
+    pub fn renamed(self, before: &'static str, now: &'static str) -> Self {
+        let long = self.0.world_mut().get_resource_mut::<Long>().expect("first .saves(1), then .renamed(..)");
+        long.into_inner().renamed.push((before, now));
+        self
+    }
+
+    /// What was saved in an older form becomes one of today, with the names of today: `|state, form| { state["resources"]["Farm"]["coins"] = 5.into(); true }`.
+    pub fn translate(self, how: Translate) -> Self {
+        let long = self.0.world_mut().get_resource_mut::<Long>().expect("first .saves(2), then .translate(..)");
+        long.into_inner().translate = Some(how);
+        self
+    }
+}
+
+/// A state on its way to the disk.
+struct Work {
+    thread: JoinHandle<Written>,
+    number: u64,
+    head: Head,
+    gone: Vec<u64>,
+    told: Map<String, Value>,
+}
+
+struct Written {
+    done: std::io::Result<()>,
+    /// The state itself, for a game that keeps everything in memory.
+    body: String,
+    bytes: usize,
+    left: BTreeSet<String>,
+}
+
+#[derive(Resource, Default)]
+pub(crate) struct Long {
+    form: u32,
+    one_life: bool,
+    translate: Option<Translate>,
+    /// What was called otherwise in an earlier version, and what it is called now.
+    renamed: Vec<(&'static str, &'static str)>,
+    /// The number of the state the game goes on from.
+    from: u64,
+    /// Another place than usual, for trying it out.
+    place: Option<PathBuf>,
+    shelf: Shelf,
+    /// Which new game this is, how long it was played, and what the game has said about where it is.
+    run: u64,
+    played: f64,
+    line: String,
+    /// It has come to its end: there is nothing to save until a new one begins.
+    over: bool,
+    /// Seconds of play since the last time, and seconds without a noise.
+    since: f32,
+    calm: f32,
+    /// Something is worth being saved soon.
+    wish: bool,
+    work: Option<Work>,
+    /// The disk took nothing the last time: what stands there now lies nowhere else.
+    fails: bool,
+    /// Seconds on a page, since somebody looked last whether the disk takes it or a held state is free.
+    waits: f32,
+    /// What is put back when the next round is built, and whether this very version has written it.
+    waiting: Option<(Value, bool)>,
+    placing: Option<(Value, bool)>,
+    /// The resources of the game before anybody had played, and as they were when each level began, by its name.
+    begun: Value,
+    chapters: Map<String, Value>,
+    /// The same when the title opened: what is something else now was chosen there for a new game.
+    shown: Value,
+    /// What the player has to know, the name of a sentence, and the one that stands on the title now.
+    news: Option<&'static str>,
+    noted: Option<&'static str>,
+    /// For a tester.
+    last: Value,
+    back: Value,
+    left: BTreeSet<String>,
+    /// A state that was put back a moment ago, and what a tester has said since.
+    resting: Option<Back>,
+    inbox: Vec<String>,
+    /// The same later on, for a tester.
+    again: Option<(Back, f32)>,
+    before: (Option<Stage>, Option<String>),
+}
+
+fn is_on(world: &World) -> bool {
+    world.contains_resource::<Long>() && !world.resource::<DexFlow>().film
+}
+
+fn now() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |time| time.as_millis() as u64)
+}
+
+fn version() -> String {
+    crate::program::VERSION.unwrap_or("").to_string()
+}
+
+impl Long {
+    fn begin_a_run(&mut self) {
+        // Two in one moment are two all the same.
+        self.run = now().max(self.run + 1);
+        (self.played, self.since, self.over, self.wish, self.fails) = (0.0, 0.0, false, false, false);
+        self.line.clear();
+    }
+
+    /// The newest state one can go on with. What is broken or too old is put aside on the way, and the player hears of it.
+    /// `before`: one of this game that is not younger than so many seconds of play, if there is one.
+    fn find(&mut self, before: Option<f64>) -> Option<(Head, Value)> {
+        let (mut broken, mut other, mut first) = (std::mem::take(&mut self.shelf.broken), false, None);
+        let found = loop {
+            let own: Vec<&(u64, Head)> = self.shelf.known.iter().filter(|(_, head)| head.run == self.run).collect();
+            let old = before.and_then(|played| own.iter().find(|(_, head)| head.played <= played).or(own.last()).copied());
+            let Some((number, head)) = old.or(self.shelf.newest()).cloned() else { break None; };
+            if !head.game.is_empty() && crate::program::ID.is_some_and(|id| id != head.game) {
+                // Two games of one name share a folder.
+                self.shelf.known.retain(|(known, _)| *known != number);
+                continue;
+            }
+            first.get_or_insert(head.run);
+            if head.form > self.form {
+                // A newer version of the game may still read it.
+                self.shelf.known.retain(|(known, _)| *known != number);
+                other = true;
+                continue;
+            }
+            let mut state = match self.shelf.read(number) {
+                Ok(state) => state,
+                Err(trouble) => {
+                    warn!("DEX_SAVES state {number} cannot be read: {trouble:?}");
+                    match trouble {
+                        Trouble::Broken => {
+                            broken = true;
+                            self.shelf.put_aside(number, "damaged");
+                        }
+                        Trouble::Closed => {
+                            self.shelf.known.retain(|(known, _)| *known != number);
+                            self.shelf.held.push(number);
+                        }
+                        Trouble::Gone => self.shelf.known.retain(|(known, _)| *known != number),
+                    }
+                    continue;
+                }
+            };
+            self.renamed.iter().for_each(|(before, now)| things::rename(&mut state, before, now));
+            if head.form < self.form && !self.translate.is_some_and(|translate| translate(&mut state, head.form)) {
+                self.shelf.put_aside(number, "older");
+                other = true;
+                continue;
+            }
+            self.from = number;
+            break Some((head, state));
+        };
+        let news = match &found {
+            _ if !self.shelf.held.is_empty() => Some("save_held"),
+            Some(_) if other => Some("save_older"),
+            None if other => Some("save_other"),
+            Some((head, _)) if broken => Some(if first == Some(head.run) { "save_earlier" } else { "save_before" }),
+            None if broken => Some("save_lost"),
+            _ => None,
+        };
+        self.news = news.or(self.news);
+        found
+    }
+
+    /// How long that is, as a player says it.
+    fn minutes(played: f64) -> String {
+        let minutes = (played / 60.0).ceil().max(1.0) as u64;
+        match minutes / 60 {
+            0 => word("played_minutes").replace("{}", &minutes.to_string()),
+            hours => word("played_hours").replacen("{}", &hours.to_string(), 1).replacen("{}", &(minutes % 60).to_string(), 1),
+        }
+    }
+
+    fn says(&self, flow: &DexFlow, number: usize, between: bool) -> bool {
+        !self.line.is_empty() && !(between && flow.levels.get(number).is_some())
+    }
+
+    /// What stands under "Continue". `between`: what the game has said was said in the level that is over.
+    fn words(&self, flow: &DexFlow, number: usize, between: bool) -> String {
+        if self.says(flow, number, between) {
+            return self.line.clone();
+        }
+        if let Some(level) = flow.levels.get(number) {
+            return level.name.into();
+        }
+        Long::minutes(self.played)
+    }
+}
+
+/// Under which name the beginning of a level is kept: an update may put another one before it.
+fn chapter_of(flow: &DexFlow, number: usize) -> String {
+    flow.levels.get(number).map_or(number.to_string(), |level| level.name.into())
+}
+
+/// What the player has done stands here and perhaps nowhere else: his game, not only a picture of what lies on the disk.
+fn in_hand(world: &World) -> bool {
+    let (flow, long) = (world.resource::<DexFlow>(), world.resource::<Long>());
+    !long.over && match flow.stage {
+        Stage::Playing => flow.told.is_none(),
+        Stage::Title => long.fails && flow.continued,
+        // Who has lost goes on from what lies there.
+        Stage::Over(ending) => ending != Ending::Lost && (long.fails || long.wish),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The way through the game (flow.rs)
+// ---------------------------------------------------------------------------
+
+/// The first round: the one the player left, if there is one. False when there is nothing to go on with.
+pub(crate) fn first(world: &mut World) -> bool {
+    if !is_on(world) {
+        return false;
+    }
+    // A type is known to the world as soon as some system asks for it, and none of them has run yet.
+    fn meet(world: &mut World, name: impl bevy::ecs::schedule::ScheduleLabel) {
+        let _ = world.try_schedule_scope(name, |world, all| all.initialize(world).map(|_| ()));
+    }
+    meet(world, First);
+    meet(world, PreUpdate);
+    meet(world, Update);
+    meet(world, FixedUpdate);
+    meet(world, PostUpdate);
+    let types = world.resource::<AppTypeRegistry>().clone();
+    world.resource_mut::<Things>().learn(&types.read());
+    let begun = things::resources(world);
+    let folder = world.resource::<Long>().place.clone().or_else(crate::remember::place);
+    let mut long = world.resource_mut::<Long>();
+    (long.shelf, long.begun) = (Shelf::open(folder), begun);
+    long.begin_a_run();
+    load(world, None)
+}
+
+/// Builds the round the player has left. False when there is none.
+fn load(world: &mut World, before: Option<f64>) -> bool {
+    finish(world, true);
+    let Some((head, state)) = world.resource_mut::<Long>().find(before) else {
+        tell_the_way(world);
+        return false;
+    };
+    let levels = &world.resource::<DexFlow>().levels;
+    let number = match levels.count() {
+        0 => head.number,
+        // An update may have put another level there, or called it something else.
+        count => levels.called(&head.level).unwrap_or(head.number.min(count - 1)),
+    };
+    let same = head.version == version() && head.form == world.resource::<Long>().form;
+    let mut long = world.resource_mut::<Long>();
+    let line = if head.said { head.line.clone() } else { String::new() };
+    (long.run, long.played, long.line, long.over) = (head.run, head.played, line, false);
+    (long.since, long.wish, long.fails) = (0.0, false, false);
+    long.waiting = Some((state, same));
+    begin_round(world, number, true);
+    let mut flow = world.resource_mut::<DexFlow>();
+    flow.goes_on = head.goes_on;
+    flow.has_played();
+    tell_the_way(world);
+    true
+}
+
+/// flow.rs, after "Main menu": what the player goes on with stands behind the title again. False when there is nothing, and then
+/// the next round is a new beginning.
+pub(crate) fn load_again(world: &mut World) -> bool {
+    if !is_on(world) {
+        return false;
+    }
+    // Who has just lost does not want to stand there where it was lost already.
+    let lost = world.resource::<DexFlow>().stage == Stage::Over(Ending::Lost);
+    let before = world.resource::<Long>().played - BEFORE_THE_LOSS;
+    if load(world, Some(before).filter(|_| lost)) {
+        return true;
+    }
+    from_nothing(world);
+    false
+}
+
+/// The next round begins a new game.
+pub(crate) fn from_nothing(world: &mut World) {
+    if is_on(world) {
+        let begun = world.resource::<Long>().begun.clone();
+        begin_with(world, begun);
+        let mut long = world.resource_mut::<Long>();
+        long.chapters.clear();
+        long.begin_a_run();
+    }
+}
+
+/// The next round is built from nothing, with these resources.
+fn begin_with(world: &mut World, resources: Value) {
+    world.resource_mut::<Long>().waiting = Some((json!({ "between": true, "resources": resources }), true));
+}
+
+/// A round is about to be built, and what is fresh in it is new already.
+pub(crate) fn before_the_round(world: &mut World) {
+    if !is_on(world) {
+        return;
+    }
+    things::name_the_born(world);
+    let mut long = world.resource_mut::<Long>();
+    (long.resting, long.again) = (None, None);
+    long.inbox.clear();
+    let mut in_the_middle = false;
+    if let Some((mut state, same)) = world.resource_mut::<Long>().waiting.take() {
+        in_the_middle = state["between"] != true;
+        if let Value::Object(chapters) = state["host"]["chapters"].take() {
+            world.resource_mut::<Long>().chapters = chapters;
+        }
+        things::set_the_clock(world, &state);
+        if state["things"].is_array() && state["between"] == true {
+            let odd = things::put_things(world, &state, same).odd;
+            say_the_odd(world, &odd, same);
+        } else {
+            // `new_round` may build from what a resource says. Who is who comes later.
+            things::put_resources(world, &state["resources"], &Value::Null, &[], None);
+        }
+        world.resource_mut::<Long>().placing = Some((state, same));
+    }
+    let flow = world.resource::<DexFlow>();
+    if flow.levels.count() > 0 && !in_the_middle {
+        // What one has when this level begins: "Again" and its card on the page of levels lead back to it.
+        let (name, now) = (chapter_of(flow, flow.number), things::resources(world));
+        world.resource_mut::<Long>().chapters.insert(name, now);
+    }
+}
+
+/// It is built. Now everybody goes where he was.
+pub(crate) fn after_the_round(world: &mut World) {
+    if !is_on(world) {
+        return;
+    }
+    things::name_the_born(world);
+    // What it says while it builds counts for a new beginning; a game that goes on has its own words.
+    let mut flow = world.resource_mut::<DexFlow>();
+    let continued = flow.continued;
+    flow.said = flow.said.take().filter(|line| !continued && !line.is_empty());
+    if !continued && flow.levels.count() > 0 {
+        // What was said in the last level says nothing about this one.
+        world.resource_mut::<Long>().line.clear();
+    }
+    let Some((state, same)) = world.resource_mut::<Long>().placing.take() else { return; };
+    if state["between"] == true {
+        return;
+    }
+    let began = Instant::now();
+    let done = things::put_things(world, &state, same);
+    things::set_the_dice(world, &state);
+    let seconds = began.elapsed().as_secs_f32();
+    let differs = if world.resource::<Long>().tests() { things::differs(world, &state, &done) } else { Vec::new() };
+    say_the_odd(world, &done.odd, same);
+    info!("DEX_SAVES back again: {} found, {} made, {} gone, {:.0} ms", done.found, done.made, done.went, seconds * 1000.0);
+    let told = json!({ "found": done.found, "made": done.made, "went": done.went, "odd": done.odd, "differs": differs, "same_version": same });
+    let back = Back::new(world, state, done, same);
+    let mut long = world.resource_mut::<Long>();
+    (long.back, long.resting) = (told, Some(back));
+}
+
+/// The state was put back a few pictures ago, and since then the systems of the game have met everybody as if they were new, on the
+/// title and again when the game runs. Whatever they have done to them because of that is undone (things.rs). `now`: at once.
+fn come_to_rest(world: &mut World, step: f32, now: bool) {
+    let playing = world.resource::<DexFlow>().playing();
+    let mut long = world.resource_mut::<Long>();
+    let Some(mut back) = long.resting.take() else { return; };
+    let done = if now {
+        false
+    } else if playing {
+        (back.played, back.seconds) = (back.played + 1, back.seconds + step);
+        // A game may stop its clock itself.
+        back.played >= SEEN && back.seconds >= SEEN_FOR || back.played > 10 * SEEN
+    } else {
+        back.shown += 1;
+        false
+    };
+    if !(done || now || !playing && back.shown == SEEN) {
+        long.resting = Some(back);
+        return;
+    }
+    let tests = long.tests();
+    things::come_to_rest(world, &mut back);
+    let differs = if tests { things::differs(world, &back.state, &back.done) } else { Vec::new() };
+    let mut long = world.resource_mut::<Long>();
+    long.back["differs"] = json!(differs);
+    if done {
+        long.again = tests.then_some((back, SETTLED));
+        let held = std::mem::take(&mut long.inbox);
+        world.resource_mut::<crate::DexPlaytest>().inbox.splice(0..0, held);
+    } else {
+        long.resting = Some(back);
+    }
+    tell_the_way(world);
+}
+
+/// flow.rs: what a tester does in the first pictures of a game that goes on would be undone with the rest, so it waits for them.
+pub(crate) fn holds_the_tester(world: &mut World) {
+    if !is_on(world) || world.resource::<Long>().resting.is_none() {
+        return;
+    }
+    let said = std::mem::take(&mut world.resource_mut::<crate::DexPlaytest>().inbox);
+    world.resource_mut::<Long>().inbox.extend(said);
+}
+
+/// Something in the state has no place in this version of the game. The player hears of it, and the old state stays as it was.
+fn say_the_odd(world: &mut World, odd: &BTreeSet<String>, same: bool) {
+    if odd.is_empty() {
+        return;
+    }
+    warn!("DEX_SAVES this did not fit, and what it was is lost or has its usual value now: {odd:?}");
+    let mut long = world.resource_mut::<Long>();
+    if !same {
+        long.shelf.keep_a_copy(long.from, "update");
+        long.news = long.news.or(Some("save_partly"));
+    }
+}
+
+/// flow.rs asks before it does what a button says. True when all of it is done here. `said`: whatever else is known about the
+/// step, `ON_THE_WAY` when the game itself leads to another place and nobody has asked for a new beginning.
+pub(crate) fn act(world: &mut World, deed: Deed, said: &str) -> bool {
+    if !is_on(world) {
+        return false;
+    }
+    let (anyway, said) = match said.strip_prefix(ANYWAY) {
+        Some(rest) => (true, rest),
+        None => (false, said),
+    };
+    let flow = world.resource::<DexFlow>();
+    // The card of the chapter the player is in: he goes on there as he left it.
+    let deed = if flow.goes_on_there(deed) { Deed::Continue } else { deed };
+    let (stage, plays) = (flow.stage, flow.stage == Stage::Playing && flow.told.is_none());
+    let title = stage == Stage::Title;
+    let anew = flow.begins_anew(deed);
+    let long = world.resource::<Long>();
+    // What stands behind the title is what the button wants: the player's game, or a new one that was built for it.
+    let stands = title && flow.continued && (flow.untouched || long.fails);
+    let is_new = title && flow.untouched && !flow.continued && flow.number == flow.chosen;
+    let has_own = long.shelf.known.iter().any(|(_, head)| head.run == long.run);
+    // Whoever goes away from his game has it on the disk before, or has read that it cannot be saved. Behind the title it still stands.
+    let goes = matches!(deed, Deed::Menu | Deed::Quit | Deed::Before) || anew;
+    if goes && said != ON_THE_WAY && in_hand(world) && !leave(world) && !anyway && !(deed == Deed::Menu && plays) {
+        with_both(world, |flow, hud| flow.ask(hud, (deed, said.to_string())));
+        return true;
+    }
+    match deed {
+        Deed::Start if said == ON_THE_WAY => {
+            world.resource_mut::<Long>().wish = true;
+            false
+        }
+        Deed::Menu if plays => {
+            // It stands there already: "Continue" only lets it run.
+            with_both(world, |flow, hud| {
+                (flow.untouched, flow.continued) = (true, true);
+                flow.to_title(hud);
+            });
+            true
+        }
+        Deed::Menu | Deed::Quit => {
+            finish(world, true);
+            false
+        }
+        Deed::Continue if stands => {
+            with_both(world, |flow, hud| flow.play(hud));
+            true
+        }
+        // A game with levels that has no state goes the way they all go.
+        Deed::Continue if title && world.resource::<DexFlow>().way_there.is_none() => false,
+        Deed::Continue if title => {
+            if load(world, None) {
+                with_both(world, |flow, hud| flow.play(hud));
+            } else {
+                from_nothing(world);
+                begin_round(world, 0, false);
+                with_both(world, |flow, hud| flow.to_title(hud));
+            }
+            true
+        }
+        Deed::Again if stage == Stage::Over(Ending::Lost) && has_own => {
+            let played = world.resource::<Long>().played;
+            if !load(world, Some(played - BEFORE_THE_LOSS)) {
+                return false;
+            }
+            with_both(world, |flow, hud| flow.play(hud));
+            true
+        }
+        Deed::Start | Deed::Chosen | Deed::Again if anew => {
+            if is_new {
+                return false;
+            }
+            finish(world, true);
+            // A chapter begins with what the player had when he came into it; the game he has now stays beside the new one.
+            let chapter = chapter_of(world.resource::<DexFlow>(), world.resource::<DexFlow>().chosen);
+            let had = world.resource::<Long>().chapters.get(&chapter).filter(|_| deed == Deed::Chosen).cloned();
+            if had.is_none() {
+                world.resource_mut::<Long>().chapters.clear();
+            }
+            let new = had.unwrap_or_else(|| new_beginning(world));
+            begin_with(world, new);
+            world.resource_mut::<Long>().begin_a_run();
+            let mut flow = world.resource_mut::<DexFlow>();
+            // What stands behind the title is the old game: nobody may let it run instead of a new one.
+            flow.untouched = false;
+            if deed == Deed::Again {
+                flow.number = 0;
+            }
+            tell_the_way(world);
+            false
+        }
+        // The same chapter once more, with what one had when it began.
+        Deed::Again => {
+            let flow = world.resource::<DexFlow>();
+            let chapter = world.resource::<Long>().chapters.get(&chapter_of(flow, flow.number)).cloned().unwrap_or(Value::Null);
+            begin_with(world, chapter);
+            false
+        }
+        Deed::Next | Deed::PlayOn => {
+            world.resource_mut::<Long>().wish = true;
+            false
+        }
+        Deed::Save => {
+            if plays {
+                save(world, false);
+            }
+            true
+        }
+        Deed::Before => {
+            finish(world, true);
+            let mut long = world.resource_mut::<Long>();
+            // "game_before_2" is the second one in the settings.
+            let which = said.rsplit('_').next().and_then(|number| number.parse::<usize>().ok()).unwrap_or(1).max(1) - 1;
+            let Some(number) = long.shelf.others(long.run).get(which).map(|(number, _)| *number) else { return true; };
+            // The other one is the newest from now on, and this one stays beside it.
+            let Some(at) = long.shelf.known.iter().position(|(known, _)| *known == number) else { return true; };
+            let other = long.shelf.known.remove(at);
+            long.shelf.known.insert(0, other);
+            if load(world, None) {
+                world.resource_mut::<Long>().wish = true;
+                with_both(world, |flow, hud| flow.play(hud));
+            }
+            true
+        }
+        Deed::Erase => {
+            finish(world, true);
+            world.resource_mut::<Long>().shelf.erase();
+            from_nothing(world);
+            tell_the_way(world);
+            false
+        }
+        _ => false,
+    }
+}
+
+/// The resources as before anybody had played. What was chosen since the title opened, a name or a farmer, is for the new game.
+fn new_beginning(world: &mut World) -> Value {
+    let at_the_title = world.resource::<DexFlow>().stage == Stage::Title;
+    let now = things::resources(world);
+    let long = world.resource::<Long>();
+    let mut new = long.begun.clone();
+    for (name, value) in now.as_object().into_iter().flatten().filter(|_| at_the_title && long.shown.is_object()) {
+        let before = &long.shown[name];
+        match (value.as_object(), new.get_mut(name)) {
+            (Some(fields), Some(new)) if new.is_object() => {
+                fields.iter().filter(|(field, value)| before[*field] != **value).for_each(|(field, value)| new[field] = value.clone());
+            }
+            (_, Some(new)) if before != value => *new = value.clone(),
+            _ => {}
+        }
+    }
+    new
+}
+
+/// The player goes: everything is on the disk before he is gone. False when the disk takes nothing, however often he has heard it.
+fn leave(world: &mut World) -> bool {
+    let (stage, long) = (world.resource::<DexFlow>().stage, world.resource::<Long>());
+    match stage {
+        // Something was bought on the page of a result.
+        Stage::Over(_) => save_the_result(world),
+        _ if !long.over && (long.since > 0.0 || long.wish || long.fails) => save(world, false),
+        _ => {}
+    }
+    // Also the one from a moment ago, when the pause opened.
+    finish(world, true);
+    !world.resource::<Long>().fails
+}
+
+/// The cross of the window: true when the player should stay and read that nothing can be saved.
+pub(crate) fn holds_the_window(world: &mut World) -> bool {
+    is_on(world) && in_hand(world) && !leave(world)
+}
+
+/// Where "Continue" leads, and which other game lies there: for the title and for the settings.
+fn tell_the_way(world: &mut World) {
+    let long = world.resource::<Long>();
+    let flow = world.resource::<DexFlow>();
+    let newest = long.shelf.newest().map(|(_, head)| Way { line: head.line.clone(), number: head.number, own: true, page: false });
+    // It could not be saved, but it still stands there.
+    let stands = long.fails && !long.over && (flow.stage == Stage::Playing || flow.stage == Stage::Title && flow.continued);
+    let way = if stands { Some(Way { line: long.words(flow, flow.number, false), number: flow.number, own: true, page: false }) } else { newest };
+    let before = long.shelf.others(long.run).into_iter().take(OTHERS).map(|(_, head)| {
+        let played = Long::minutes(head.played);
+        let place = if head.said || !head.level.is_empty() { head.line.clone() } else { played.clone() };
+        (place, played)
+    }).collect();
+    let told = json!({
+        "form": long.form, "line": way.as_ref().map(|way| &way.line), "kept": long.shelf.known.len(), "last": long.last,
+        "back": long.back, "left": long.left, "news": long.news.unwrap_or(""), "one_life": long.one_life, "fails": long.fails,
+    });
+    with_both(world, |flow, hud| {
+        (hud.has_state, hud.games_before) = (way.is_some(), before);
+        (flow.way_there, flow.saves) = (way, told);
+    });
+}
+
+// ---------------------------------------------------------------------------
+// Saving
+// ---------------------------------------------------------------------------
+
+impl Long {
+    /// Somebody looks whether everything comes back.
+    fn tests(&self) -> bool {
+        cfg!(test) || std::env::var_os("DEX_BRIDGE_PORT").is_some()
+    }
+}
+
+/// `between`: the round is over, and the next one begins with what outlives it.
+fn save(world: &mut World, between: bool) {
+    if !is_on(world) || world.resource::<Long>().over {
+        return;
+    }
+    world.resource_mut::<DexFlow>().levels.keep_the_names();
+    // One after the other: two that are written at once would not know of each other.
+    finish(world, true);
+    if world.resource::<Long>().resting.as_ref().is_some_and(|back| back.played > 0 || back.shown < SEEN) {
+        come_to_rest(world, 0.0, true);
+    }
+    let began = Instant::now();
+    let mut shot = things::take(world, if between { Much::Between } else { Much::All }, None);
+    let flow = world.resource::<DexFlow>();
+    let number = if between { flow.next().unwrap_or(flow.number) } else { flow.number };
+    let long = world.resource::<Long>();
+    if !long.chapters.is_empty() {
+        shot.with("chapters", Value::Object(long.chapters.clone()));
+    }
+    let head = Head {
+        game: crate::program::ID.unwrap_or("").into(), version: version(), form: long.form, line: long.words(flow, number, between),
+        said: long.says(flow, number, between), number,
+        level: flow.levels.get(number).map_or("", |level| level.name).into(), goes_on: flow.goes_on, run: long.run, played: long.played, saved: now() / 1000,
+    };
+    let (many, resources) = shot.count();
+    let told = json!({ "things": many, "resources": resources, "between": between });
+    let mut long = world.resource_mut::<Long>();
+    let (name, gone, folder) = (long.shelf.next_number(), long.shelf.leaving(&head), long.shelf.folder());
+    let (own, leaves) = (head.clone(), gone.clone());
+    let work = move || {
+        let (body, left) = shot.write();
+        let bytes = body.len();
+        match folder {
+            Some(folder) => Written { done: write(&folder, name, &own, &body, &leaves), body: String::new(), bytes, left },
+            None => Written { done: Ok(()), body, bytes, left },
+        }
+    };
+    let desk = std::thread::Builder::new().name("saving".into()).stack_size(8 << 20);
+    let Ok(thread) = std::thread::Builder::spawn(desk, work) else { return; };
+    let Value::Object(mut told) = told else { return; };
+    // How long the picture has waited for it.
+    told.insert("ms".into(), json!((began.elapsed().as_secs_f64() * 100_000.0).round() / 100.0));
+    long.work = Some(Work { thread, number: name, head, gone, told });
+    (long.since, long.wish) = (0.0, false);
+}
+
+/// On the page of a result: does the farm go on as it stands, does something come next, or was this all of it?
+fn save_the_result(world: &mut World) {
+    let Stage::Over(ending) = world.resource::<DexFlow>().stage else { return; };
+    let (on, next) = with_both(world, |flow, hud| {
+        let page = ending.page(hud);
+        (page.is_some_and(|page| plays_on(hud, page)), page.is_some_and(|page| leads_on(hud, page)) && flow.next().is_some())
+    });
+    if ending == Ending::Lost {
+        // The next start of the program leads where "Again" leads, and not to the moment before the end.
+        finish(world, true);
+        let mut long = world.resource_mut::<Long>();
+        let (run, before) = (long.run, long.played - BEFORE_THE_LOSS);
+        long.shelf.back_to(run, before);
+        return tell_the_way(world);
+    }
+    if on {
+        // It is won only once.
+        let before = std::mem::replace(&mut world.resource_mut::<DexFlow>().goes_on, true);
+        save(world, false);
+        world.resource_mut::<DexFlow>().goes_on = before;
+    } else if next {
+        save(world, true);
+    } else {
+        the_end(world, false);
+    }
+}
+
+/// There is nothing to go on with any more. With `gone` nothing is left of it either.
+fn the_end(world: &mut World, gone: bool) {
+    finish(world, true);
+    let mut long = world.resource_mut::<Long>();
+    (long.over, long.wish, long.fails) = (true, false, false);
+    let run = long.run;
+    long.shelf.end(run, gone);
+    tell_the_way(world);
+}
+
+/// The state lies on the disk, or it does not. `wait`: until that is known.
+fn finish(world: &mut World, wait: bool) {
+    let playing = world.resource::<DexFlow>().playing();
+    let mut long = world.resource_mut::<Long>();
+    if long.work.as_ref().is_none_or(|work| !wait && !work.thread.is_finished()) {
+        return;
+    }
+    let work = long.work.take().unwrap();
+    let done = work.thread.join().unwrap_or_else(|_| Written { done: Err(std::io::Error::other("it fell over")), body: String::new(), bytes: 0, left: BTreeSet::new() });
+    let sign = match done.done {
+        Ok(()) => {
+            let mut told = work.told;
+            told.insert("bytes".into(), done.bytes.into());
+            let all = Value::Object(told.clone());
+            info!("DEX_SAVES {}: {all}", work.head.line);
+            if long.left != done.left && !done.left.is_empty() {
+                warn!("DEX_SAVES this is not kept: {:?}", done.left);
+            }
+            (long.left, long.last, long.fails) = (done.left, Value::Object(told), false);
+            if long.shelf.folder().is_none() {
+                long.shelf.keep_in_memory(work.number, done.body, &work.gone);
+            }
+            long.shelf.is_there(work.number, work.head, &work.gone);
+            Some(Shown { text: word("saved").into(), ..default() })
+        }
+        Err(error) => {
+            warn!("DEX_SAVES the disk took nothing: {error}");
+            // It tries again and again by itself, but who plays has read it once.
+            let heard = long.fails && playing;
+            (long.fails, long.since, long.waits) = (true, long.since.max(LATEST - AGAIN), 0.0);
+            (!heard).then(|| Shown { text: word("save_failed").into(), bad: true, ..default() })
+        }
+    };
+    if sign.is_some() {
+        world.resource_mut::<Hud>().saved = sign;
+    }
+    if let Some(folder) = crate::remember::place() {
+        crate::remember::sign(&folder);
+    }
+    tell_the_way(world);
+}
+
+/// Every frame, after the pages have turned.
+fn mind(world: &mut World) {
+    if !is_on(world) || world.resource::<DexFlow>().round == 0 {
+        return;
+    }
+    finish(world, false);
+    things::look(world);
+    let (step, real) = (world.resource::<Time<Virtual>>().delta_secs(), world.resource::<Time<Real>>().delta_secs());
+    let loud = world.get_resource::<Messages<DexLoud>>().is_some_and(|all| !all.is_empty());
+    let clicked = world.get_resource::<Messages<HudClick>>().is_some_and(|all| !all.is_empty());
+    let mut flow = world.resource_mut::<DexFlow>();
+    let (said, stage, page, playing) = (flow.said.take(), flow.stage, flow.page.clone(), flow.playing());
+    let mut long = world.resource_mut::<Long>();
+    long.calm = if loud { 0.0 } else { long.calm + real };
+    let before = std::mem::replace(&mut long.before, (Some(stage), page.clone()));
+    let (new_page, new_stage) = (before.1 != page, before.0 != Some(stage));
+    match said {
+        Some(line) if line.is_empty() => the_end(world, false),
+        // It goes on after all.
+        Some(line) if line != long.line => (long.line, long.wish, long.over) = (line, true, false),
+        _ => {}
+    }
+    let mut long = world.resource_mut::<Long>();
+    if clicked && page.is_some() && stage != Stage::Title {
+        // A cow was bought while the clock stood still.
+        (long.since, long.wish) = (long.since.max(0.01), long.wish || stage != Stage::Playing);
+    }
+    if let Some(again) = long.again.as_mut().filter(|_| playing) {
+        again.1 -= step;
+        if again.1 <= 0.0 {
+            let (back, _) = long.again.take().unwrap();
+            let (lacks, twice) = (things::lacks(world, &back.done.again, &back.state["kinds"]), things::twice(world, &back));
+            let mut long = world.resource_mut::<Long>();
+            (long.back["lacks"], long.back["twice"]) = (json!(lacks), json!(twice));
+            tell_the_way(world);
+        }
+    }
+    come_to_rest(world, step, false);
+    let mut long = world.resource_mut::<Long>();
+    if playing {
+        long.since += step;
+        long.played += step as f64;
+        long.waits += real;
+        let (since, calm) = (long.since, long.calm);
+        let wants = long.wish && calm > 0.5 && since > 0.5 || since >= EVERY && calm >= QUIET || since >= LATEST;
+        // A disk that took nothing a moment ago is not asked in every picture.
+        if wants && long.work.is_none() && (!long.fails || long.waits > AGAIN) {
+            save(world, false);
+        }
+    } else if new_page && page.as_deref() == Some(PAUSE) && stage == Stage::Playing && long.since > 1.0 {
+        save(world, false);
+    } else {
+        try_again(world, real, page.as_deref() == Some(TITLE));
+    }
+    if new_stage {
+        match stage {
+            Stage::Over(Ending::Lost) if world.resource::<Long>().one_life => the_end(world, true),
+            Stage::Over(_) => save_the_result(world),
+            Stage::Title => {
+                let shown = things::resources(world);
+                world.resource_mut::<Long>().shown = shown;
+            }
+            Stage::Playing => {}
+        }
+    }
+    say_the_news(world, stage == Stage::Title, page.as_deref() == Some(TITLE));
+}
+
+/// While the player reads a page: the disk may take his game by now, and what another program held may be free.
+fn try_again(world: &mut World, real: f32, title: bool) {
+    let in_hand = in_hand(world);
+    let over = matches!(world.resource::<DexFlow>().stage, Stage::Over(_));
+    let mut long = world.resource_mut::<Long>();
+    long.waits += real;
+    if long.work.is_some() {
+        return;
+    }
+    if long.fails && in_hand {
+        if long.waits > AGAIN {
+            long.waits = 0.0;
+            if over { save_the_result(world) } else { save(world, false) }
+        }
+    } else if title && !long.shelf.held.is_empty() && long.waits > 1.0 {
+        long.waits = 0.0;
+        if long.shelf.is_free_again() {
+            (long.shelf, long.news) = (long.shelf.open_again(), None);
+            if load(world, None) {
+                with_both(world, |flow, hud| flow.to_title(hud));
+            }
+        }
+    }
+}
+
+/// One sentence on the title about a state that could not be opened or written, as long as that is so and the player is there.
+fn say_the_news(world: &mut World, title: bool, page: bool) {
+    let mut long = world.resource_mut::<Long>();
+    if !title {
+        long.news = None;
+    }
+    let news = if title && long.fails { Some("save_waits") } else { long.news };
+    let before = if page || !title { std::mem::replace(&mut long.noted, news) } else { news };
+    let failed = !long.fails && world.resource::<Hud>().saved.as_ref().is_some_and(|sign| sign.bad);
+    let mut hud = world.resource_mut::<Hud>();
+    if let Some(news) = news.filter(|_| page) {
+        hud.note(TITLE, word(news));
+    } else if let Some(page) = hud.states.get_mut(TITLE).filter(|_| before.is_some() && news.is_none()) {
+        page.note = None;
+    }
+    if failed {
+        hud.saved = None; // that game is saved by now, or it is another one
+    }
+}
+
+/// The program ends, whoever wanted that: first everything is on the disk.
+fn hold_on(world: &mut World) {
+    if !is_on(world) || world.get_resource::<Messages<AppExit>>().is_none_or(|all| all.is_empty()) {
+        return;
+    }
+    if in_hand(world) {
+        leave(world);
+    }
+    finish(world, true);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::flow::play_rounds;
+    use crate::flow::trial::{at, click, end, state, tap, world, PAGES};
+    use std::path::Path;
+    use std::time::Duration;
+
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Reflect)]
+    enum Crop {
+        #[default]
+        None,
+        Wheat,
+        Mixed { rows: u32, dry: bool },
+    }
+    #[derive(Component, Clone, Debug, Default, PartialEq, Reflect)]
+    struct Bed {
+        crop: Crop,
+        grown: f32,
+        /// Who works here.
+        by: Option<Entity>,
+    }
+    #[derive(Component, Default, Reflect)]
+    struct Tree;
+    #[derive(Component, Default, Reflect)]
+    struct Hero {
+        tired: Timer,
+    }
+    #[derive(Component, Reflect)]
+    struct Cow(String);
+    /// Made in `Startup`, so it stays from round to round.
+    #[derive(Component, Default, Reflect)]
+    struct Gate {
+        open: bool,
+    }
+    #[derive(Resource, Default, Reflect)]
+    struct Farm {
+        day: u32,
+        coins: i64,
+        beds: Vec<(u8, Crop)>,
+        chosen: Option<Entity>,
+    }
+    /// One day, from morning to evening.
+    #[derive(Resource, Default, Reflect)]
+    struct Day {
+        light: f32,
+    }
+    /// Nobody can write it down.
+    #[derive(Resource, Default)]
+    struct Wire(#[allow(dead_code)] Option<std::sync::Mutex<std::sync::mpsc::Receiver<u8>>>);
+
+    /// Pictures come faster here than a file is written.
+    fn wait(app: &mut App, seconds: f32) {
+        crate::flow::trial::wait(app, seconds);
+        if app.world().contains_resource::<Long>() {
+            finish(app.world_mut(), true);
+        }
+    }
+
+    /// All tests share one memory, and one of them erases it.
+    fn alone() -> std::sync::MutexGuard<'static, ()> {
+        let guard = crate::levels::ALONE.lock().unwrap_or_else(|broken| broken.into_inner());
+        crate::remember::forget_all();
+        guard
+    }
+
+    fn folder(name: &str) -> PathBuf {
+        let folder = std::env::temp_dir().join(format!("dex-long-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&folder);
+        folder
+    }
+
+    fn new_round(mut commands: Commands, mut dice: ResMut<crate::dice::DexDice>, mut farm: ResMut<Farm>, flow: Res<DexFlow>) {
+        farm.day = farm.day.max(1);
+        // Where the beds lie is chance, and the hero has a bag.
+        for number in 0..4 {
+            commands.spawn((Bed { grown: dice.roll(), ..default() }, Transform::from_xyz(number as f32 * 3.0, 0.0, dice.range(0.0, 9.0))));
+        }
+        for place in [Vec3::new(20.0, 0.0, 0.0), Vec3::new(24.0, 0.0, 0.0)] {
+            commands.spawn((Tree, Transform::from_translation(place)));
+        }
+        commands.spawn((Hero::default(), Transform::from_xyz(0.0, 0.0, flow.number() as f32 * -5.0))).with_child((Transform::from_xyz(0.0, 1.0, 0.0), Name::new("bag")));
+        // A fence, which nobody ever touches.
+        commands.spawn((Transform::from_xyz(-5.0, 0.0, 0.0), Name::new("fence")));
+    }
+
+    fn pages(more: &str) -> String {
+        let pause = r#""pause":{"title":"Pause","items":[{"id":"resume","type":"button","text":"On","back":true},{"id":"restart","type":"button","text":"Again"},
+            {"id":"pause_save","type":"button","text":"Save"},{"id":"to_main_menu","type":"button","text":"Menu"}]},"#;
+        PAGES.replace(r#""market":"#, &format!(r#"{pause}{more}"market":"#))
+    }
+
+    /// The game is started: `place` is where it keeps its states.
+    fn start(place: &Path, how: fn(Rounds) -> Rounds, pages: &str) -> App {
+        let mut app = world(pages);
+        app.init_resource::<Farm>().add_systems(Startup, |mut commands: Commands| { commands.spawn((Gate::default(), Transform::from_xyz(1.0, 0.0, 1.0))); });
+        how(play_rounds(&mut app, new_round).fresh::<Day>().saves(1));
+        app.add_systems(Update, |_: Query<&Bed>, _: Query<&Cow>, _: Query<&Tree>, _: Query<&Hero>, _: Query<&Gate>| {});
+        app.world_mut().resource_mut::<Long>().place = Some(place.to_path_buf());
+        app.update();
+        app
+    }
+
+    fn plain(rounds: Rounds) -> Rounds {
+        rounds
+    }
+
+    fn farm(app: &App) -> &Farm {
+        app.world().resource::<Farm>()
+    }
+
+    fn all<T: Component, R>(app: &mut App, read: impl Fn(&T, &Transform) -> R) -> Vec<R> {
+        let mut all: Vec<(i32, R)> = app.world_mut().query::<(&T, &Transform)>().iter(app.world()).map(|(one, at)| ((at.translation.x * 10.0) as i32, read(one, at))).collect();
+        all.sort_by_key(|one| one.0);
+        all.into_iter().map(|one| one.1).collect()
+    }
+
+    fn told(app: &App) -> Value {
+        app.world().resource::<DexFlow>().saves.clone()
+    }
+
+    /// Some work on the farm: a bed is sown, a tree is felled, a cow is bought, the hero walks and is tired.
+    fn work(app: &mut App) {
+        let world = app.world_mut();
+        let hero = world.query_filtered::<Entity, With<Hero>>().single(world).unwrap();
+        for (number, (mut bed, _)) in world.query::<(&mut Bed, &Transform)>().iter_mut(world).enumerate() {
+            if number % 2 == 0 {
+                *bed = Bed { crop: if number == 0 { Crop::Wheat } else { Crop::Mixed { rows: 3, dry: true } }, grown: 0.123_456_7, by: Some(hero) };
+            }
+        }
+        let tree = world.query_filtered::<(Entity, &Transform), With<Tree>>().iter(world).find(|(_, at)| at.translation.x > 22.0).unwrap().0;
+        world.despawn(tree);
+        world.spawn((Cow("Berta".into()), Transform::from_xyz(7.0, 0.5, 3.25).with_scale(Vec3::splat(1.5))));
+        *world.get_mut::<Transform>(hero).unwrap() = Transform::from_xyz(2.5, 0.0, 4.0).with_rotation(Quat::from_rotation_y(0.7));
+        world.get_mut::<Hero>(hero).unwrap().tired = Timer::from_seconds(9.0, TimerMode::Once);
+        world.get_mut::<Hero>(hero).unwrap().tired.tick(Duration::from_secs(4));
+        world.query::<&mut Gate>().single_mut(world).unwrap().open = true;
+        let mut farm = world.resource_mut::<Farm>();
+        (farm.day, farm.coins, farm.chosen) = (5, 1_234_567_890_123, Some(hero));
+        farm.beds = vec![(1, Crop::Wheat), (2, Crop::None)];
+        world.resource_mut::<Day>().light = 0.375;
+    }
+
+    #[test]
+    fn a_farm_is_there_tomorrow_as_it_was_left() {
+        let (_alone, place) = (alone(), folder("farm"));
+        let mut app = start(&place, plain, &pages(""));
+        assert!(app.world().resource::<DexFlow>().way_there.is_none(), "a new player has nothing to go on with");
+        let beds_were = all::<Bed, _>(&mut app, |bed, at| (bed.grown, at.translation));
+        click(&mut app, "start");
+        wait(&mut app, 2.0);
+        work(&mut app);
+        app.world_mut().resource_mut::<DexFlow>().saved_at("Day 5");
+        wait(&mut app, 1.0);
+        tap(&mut app, KeyCode::Escape);
+        assert_eq!(at(&app), ("paused", Some("pause".into())));
+        wait(&mut app, 1.0);
+        let saved = told(&app);
+        assert!(saved["line"] == "Day 5" && saved["fails"] == false && saved["left"] == json!([]), "{saved}");
+        assert_eq!(saved["last"]["things"], 8, "four beds, one tree, the hero, his cow and the gate, and nobody writes down a fence: {saved}");
+        let there = (all::<Bed, _>(&mut app, |bed, at| (bed.crop, bed.grown, at.translation)), all::<Hero, _>(&mut app, |hero, at| (hero.tired.elapsed(), *at)));
+        drop(app); // the program is gone from one moment to the next
+
+        let mut app = start(&place, plain, &pages(""));
+        assert_eq!(at(&app), ("title", Some("main_menu".into())));
+        assert_eq!(app.world().resource::<DexFlow>().way_there.as_ref().unwrap().line, "Day 5");
+        let saves = told(&app);
+        assert!(saves["back"]["differs"] == json!([]) && saves["back"]["odd"] == json!([]), "{saves}");
+        assert_eq!((&saves["back"]["found"], &saves["back"]["made"], &saves["back"]["went"]), (&json!(7), &json!(1), &json!(1)), "{saves}");
+        click(&mut app, "continue");
+        assert_eq!(at(&app), ("playing", None));
+        let hero = app.world_mut().query_filtered::<Entity, With<Hero>>().single(app.world()).unwrap();
+        assert_eq!((farm(&app).day, farm(&app).coins, farm(&app).chosen, farm(&app).beds.clone()), (5, 1_234_567_890_123, Some(hero), vec![(1, Crop::Wheat), (2, Crop::None)]));
+        assert_eq!(app.world().resource::<Day>().light, 0.375, "what belongs to one round is there too");
+        assert_eq!(all::<Bed, _>(&mut app, |bed, at| (bed.crop, bed.grown, at.translation)), there.0);
+        assert_eq!(all::<Bed, _>(&mut app, |bed, _| bed.by), [Some(hero), None, Some(hero), None]);
+        assert_eq!(all::<Bed, _>(&mut app, |bed, at| (bed.grown, at.translation))[1], beds_were[1], "chance fell as it did the first time");
+        assert_eq!(all::<Hero, _>(&mut app, |hero, at| (hero.tired.elapsed(), *at)), there.1);
+        assert_eq!(all::<Tree, _>(&mut app, |_, at| at.translation.x), [20.0]);
+        assert_eq!(all::<Cow, _>(&mut app, |cow, at| (cow.0.clone(), at.scale)), [("Berta".to_string(), Vec3::splat(1.5))]);
+        assert_eq!(all::<Gate, _>(&mut app, |gate, _| gate.open), [true], "what stands since the beginning counts too");
+        assert!(app.world_mut().get::<Children>(hero).is_some_and(|all| all.len() == 1), "he has his bag");
+        let _ = std::fs::remove_dir_all(place);
+    }
+
+    #[test]
+    fn whoever_leaves_is_asked_nothing_and_loses_nothing() {
+        let (_alone, place) = (alone(), folder("leaves"));
+        let mut app = start(&place, plain, &pages(""));
+        click(&mut app, "start");
+        wait(&mut app, 30.0);
+        work(&mut app);
+        app.update();
+        // The cross of the window.
+        app.world_mut().write_message(bevy::window::WindowCloseRequested { window: Entity::PLACEHOLDER });
+        app.update();
+        assert_eq!(at(&app), ("playing", None), "no question");
+        assert_eq!(told(&app)["line"], "One", "a game that says nothing about it has the name of its place");
+        let nowhere = DexFlow::default();
+        let mut long = app.world_mut().resource_mut::<Long>();
+        assert_eq!(long.words(&nowhere, 0, false), "1 min played", "or its minutes");
+        let played = std::mem::replace(&mut long.played, 7_500.0);
+        assert_eq!(long.words(&nowhere, 0, false), "2 h 5 min played");
+        long.played = played;
+        // The main menu: the farm stands behind the title, and "Continue" only lets it run.
+        wait(&mut app, 2.0);
+        app.world_mut().resource_mut::<Farm>().coins = 7;
+        tap(&mut app, KeyCode::Escape);
+        click(&mut app, "to_main_menu");
+        assert_eq!((at(&app).0, farm(&app).coins), ("title", 7));
+        let round = app.world().resource::<DexFlow>().round;
+        click(&mut app, "continue");
+        assert_eq!((at(&app).0, farm(&app).coins, app.world().resource::<DexFlow>().round), ("playing", 7, round));
+        // Something is bought on a page while the clock stands, and then the program is closed.
+        tap(&mut app, KeyCode::Escape);
+        app.world_mut().resource_mut::<Farm>().coins = 6;
+        click(&mut app, "buy_seeds");
+        app.world_mut().write_message(AppExit::Success);
+        app.update();
+        drop(app);
+        let app = start(&place, plain, &pages(""));
+        assert_eq!(farm(&app).coins, 6);
+        let _ = std::fs::remove_dir_all(place);
+    }
+
+    #[test]
+    fn a_new_game_is_asked_for_once_and_the_old_one_comes_back() {
+        let (_alone, place) = (alone(), folder("new"));
+        let mut app = start(&place, plain, &pages(""));
+        // Before the first state nobody asks anything.
+        click(&mut app, "start");
+        assert_eq!(at(&app).0, "playing");
+        wait(&mut app, 3.0);
+        work(&mut app);
+        app.world_mut().resource_mut::<DexFlow>().saved_at("Day 5");
+        wait(&mut app, 1.0);
+        tap(&mut app, KeyCode::Escape);
+        click(&mut app, "to_main_menu");
+        click(&mut app, "start");
+        assert_eq!(at(&app).0, "question");
+        assert_eq!(state(&app, "are_you_sure").note.as_deref(), Some(word("ask_new_line")));
+        click(&mut app, "ask_stay");
+        assert_eq!(at(&app), ("title", Some("main_menu".into())));
+        click(&mut app, "start");
+        click(&mut app, "ask_go");
+        assert_eq!((at(&app).0, farm(&app).day, farm(&app).coins), ("playing", 1, 0), "as on the first day");
+        assert!(all::<Cow, _>(&mut app, |_, _| ()).is_empty() && all::<Tree, _>(&mut app, |_, _| ()).len() == 2);
+        wait(&mut app, 3.0);
+        app.world_mut().resource_mut::<Farm>().coins = 11;
+        app.world_mut().resource_mut::<DexFlow>().saved_at("Day 1");
+        tap(&mut app, KeyCode::Escape);
+        wait(&mut app, 1.0);
+        click(&mut app, "open_settings");
+        assert_eq!(others(&app), ["Day 5"]);
+        click(&mut app, "game_before");
+        assert_eq!((at(&app).0, farm(&app).day, all::<Cow, _>(&mut app, |_, _| ()).len()), ("playing", 5, 1));
+        assert_eq!(others(&app), ["Day 1"], "and this one lies there now");
+        // Somebody presses "New game" once more, and again: the long one is there still, and the settings lead to each of them.
+        for day in ["Day 7", "Day 8"] {
+            wait(&mut app, 2.0);
+            tap(&mut app, KeyCode::Escape);
+            click(&mut app, "to_main_menu");
+            click(&mut app, "start");
+            assert_eq!((at(&app).0, state(&app, "are_you_sure").note.as_deref()), ("question", Some(word("ask_new_line"))));
+            click(&mut app, "ask_go");
+            app.world_mut().resource_mut::<DexFlow>().saved_at(day);
+            wait(&mut app, 2.0);
+        }
+        assert_eq!(others(&app), ["Day 7", "Day 5", "Day 1"]);
+        tap(&mut app, KeyCode::Escape);
+        click(&mut app, "open_settings");
+        click(&mut app, "game_before_2");
+        assert_eq!((at(&app).0, farm(&app).day, all::<Cow, _>(&mut app, |_, _| ()).len()), ("playing", 5, 1));
+        assert_eq!(others(&app), ["Day 8", "Day 7", "Day 1"]);
+        // Everything erased: nothing is left, and the files are gone too.
+        wait(&mut app, 2.0);
+        tap(&mut app, KeyCode::Escape);
+        click(&mut app, "open_settings");
+        click(&mut app, "erase_progress");
+        click(&mut app, "ask_go");
+        assert_eq!((at(&app).0, farm(&app).day, farm(&app).coins), ("title", 1, 0));
+        assert!(app.world().resource::<DexFlow>().way_there.is_none());
+        assert_eq!(std::fs::read_dir(place.join("saved")).unwrap().count(), 0);
+        let _ = std::fs::remove_dir_all(place);
+    }
+
+    /// The rows of the settings that lead to other games.
+    fn others(app: &App) -> Vec<String> {
+        app.world().resource::<Hud>().games_before.iter().map(|(line, _)| line.clone()).collect()
+    }
+
+    #[test]
+    fn who_has_lost_goes_on_from_a_while_before() {
+        let (_alone, place) = (alone(), folder("lost"));
+        let mut app = start(&place, plain, &pages(""));
+        click(&mut app, "start");
+        for (coins, seconds) in [(1, 40.0), (2, 70.0), (3, 40.0)] {
+            app.world_mut().resource_mut::<Farm>().coins = coins;
+            wait(&mut app, seconds);
+            app.world_mut().resource_mut::<Farm>().coins = coins * 10;
+            app.world_mut().resource_mut::<DexFlow>().saved_at(format!("Coins {coins}"));
+            wait(&mut app, 1.0);
+        }
+        end(&mut app, |flow| flow.lost("The winter came"));
+        assert_eq!(at(&app).0, "lost");
+        click(&mut app, "try_again");
+        assert_eq!((at(&app).0, farm(&app).coins), ("playing", 20), "not a second before it happened");
+        // The second life is shorter than the first one was, and nothing of the first one is found again.
+        wait(&mut app, 45.0);
+        end(&mut app, |flow| flow.lost("And the next one"));
+        // The program is closed on the page of the result: the next start leads where "Again" leads.
+        drop(app);
+        let mut app = start(&place, plain, &pages(""));
+        assert_eq!((farm(&app).coins, files(&place).len()), (20, 2));
+        click(&mut app, "continue");
+        assert_eq!((at(&app).0, farm(&app).coins), ("playing", 20));
+        // With one life there is nothing left.
+        let other = folder("one");
+        let mut app = start(&other, |rounds| rounds.one_life(), &pages(""));
+        click(&mut app, "start");
+        wait(&mut app, 12.0);
+        work(&mut app);
+        app.world_mut().resource_mut::<DexFlow>().saved_at("Day 5");
+        wait(&mut app, 1.0);
+        assert!(app.world().resource::<DexFlow>().way_there.is_some());
+        end(&mut app, |flow| flow.lost(""));
+        assert!(app.world().resource::<DexFlow>().way_there.is_none());
+        click(&mut app, "try_again");
+        assert_eq!((at(&app).0, farm(&app).day, farm(&app).coins), ("playing", 1, 0));
+        let _ = (std::fs::remove_dir_all(place), std::fs::remove_dir_all(other));
+    }
+
+    fn files(place: &Path) -> Vec<PathBuf> {
+        let mut all: Vec<PathBuf> = std::fs::read_dir(place.join("saved")).unwrap().map(|one| one.unwrap().path()).collect();
+        all.sort();
+        all
+    }
+
+    /// Two states of one farm, with 10 and then 20 coins.
+    fn two_states(place: &Path) {
+        let mut app = start(place, plain, &pages(""));
+        click(&mut app, "start");
+        for coins in [10, 20] {
+            wait(&mut app, 70.0);
+            app.world_mut().resource_mut::<Farm>().coins = coins;
+            app.world_mut().resource_mut::<DexFlow>().saved_at(format!("Coins {coins}"));
+            wait(&mut app, 1.0);
+        }
+        finish(app.world_mut(), true);
+        assert_eq!(files(place).len(), 2);
+    }
+
+    #[test]
+    fn a_damaged_state_costs_only_the_last_minutes_and_one_sentence() {
+        let (_alone, place) = (alone(), folder("damaged"));
+        two_states(&place);
+        // The power went, and the disk has only half of it.
+        let newest = files(&place).pop().unwrap();
+        let text = std::fs::read(&newest).unwrap();
+        std::fs::write(&newest, &text[..text.len() / 2]).unwrap();
+        let mut app = start(&place, plain, &pages(""));
+        assert_eq!((at(&app).0, farm(&app).coins), ("title", 10));
+        assert_eq!(state(&app, "main_menu").note.as_deref(), Some(word("save_earlier")));
+        assert!(files(&place).iter().any(|file| file.file_name().unwrap().to_string_lossy().starts_with("damaged-")), "nobody has thrown it away");
+        click(&mut app, "continue");
+        app.update();
+        assert_eq!(state(&app, "main_menu").note, None);
+        drop(app);
+        // As long as it should be, but with another letter in it; and the other one is gone too.
+        let _ = std::fs::remove_dir_all(&place);
+        two_states(&place);
+        for file in files(&place) {
+            let text = std::fs::read_to_string(&file).unwrap().replace("\"coins\":20", "\"coins\":90").replace("\"coins\":10", "\"coins\":90");
+            std::fs::write(&file, text).unwrap();
+        }
+        let app = start(&place, plain, &pages(""));
+        assert_eq!((farm(&app).coins, state(&app, "main_menu").note.as_deref()), (0, Some(word("save_lost"))));
+        assert!(app.world().resource::<DexFlow>().way_there.is_none());
+        let _ = std::fs::remove_dir_all(place);
+    }
+
+    /// Writes the files again as another version of the game would have.
+    fn change(place: &Path, how: impl Fn(&mut Head, &mut Value)) {
+        let mut shelf = Shelf::open(Some(place.to_path_buf()));
+        for (number, mut head) in std::mem::take(&mut shelf.known) {
+            let mut body = shelf.read(number).unwrap();
+            how(&mut head, &mut body);
+            write(&place.join("saved"), number, &head, &body.to_string(), &[]).unwrap();
+        }
+    }
+
+    #[test]
+    fn an_older_state_is_translated_or_put_aside_with_one_sentence() {
+        let (_alone, place) = (alone(), folder("older"));
+        two_states(&place);
+        // An update brings a field, another crop is gone, and everything is still called the same.
+        change(&place, |head, body| {
+            head.version = "0".into();
+            body["resources"]["Farm"].as_object_mut().unwrap().remove("day");
+            body["resources"]["Farm"]["beds"] = json!([[7, "Potatoes"]]);
+            body["resources"]["Mill"] = json!({ "wheels": 3 });
+        });
+        let app = start(&place, plain, &pages(""));
+        assert_eq!((farm(&app).coins, farm(&app).day), (20, 1), "a new field has the value of a new game");
+        assert_eq!(farm(&app).beds.clone(), vec![(7, Crop::None)]);
+        assert_eq!(state(&app, "main_menu").note.as_deref(), Some(word("save_partly")), "nobody loses his mill without a word");
+        assert!(files(&place).iter().any(|file| file.to_string_lossy().contains("update-")), "and the state is there as it was");
+        drop(app);
+        std::fs::remove_file(files(&place).into_iter().find(|file| file.to_string_lossy().contains("update-")).unwrap()).unwrap();
+        change(&place, |_, body| {
+            body["resources"].as_object_mut().unwrap().remove("Mill");
+            body["resources"]["Farm"]["beds"] = json!([]);
+        });
+        // The next one counts in pennies and can say so.
+        let mut app = start(&place, |rounds| rounds.saves(2).translate(|state, form| {
+            let coins = state["resources"]["Farm"]["coins"].as_i64().unwrap_or(0);
+            state["resources"]["Farm"]["coins"] = (coins * 100).into();
+            form == 1
+        }), &pages(""));
+        assert_eq!((farm(&app).coins, state(&app, "main_menu").note.clone()), (2000, None));
+        assert_eq!(told(&app)["back"]["same_version"], false);
+        click(&mut app, "continue");
+        assert_eq!(at(&app).0, "playing");
+        drop(app);
+        // One that cannot, and one that is older than the state.
+        let app = start(&place, |rounds| rounds.saves(3), &pages(""));
+        assert_eq!((farm(&app).coins, state(&app, "main_menu").note.as_deref()), (0, Some(word("save_other"))));
+        assert!(files(&place).iter().all(|file| file.file_name().unwrap().to_string_lossy().starts_with("older-")), "{:?}", files(&place));
+        drop(app);
+        let _ = std::fs::remove_dir_all(&place);
+        two_states(&place);
+        change(&place, |head, _| if head.line == "Coins 20" { head.form = 9 });
+        let app = start(&place, plain, &pages(""));
+        assert_eq!((farm(&app).coins, state(&app, "main_menu").note.as_deref()), (10, Some(word("save_older"))), "nobody begins anew here");
+        drop(app);
+        change(&place, |head, _| head.form = 9);
+        let app = start(&place, plain, &pages(""));
+        assert_eq!(state(&app, "main_menu").note.as_deref(), Some(word("save_other")));
+        assert_eq!(files(&place).len(), 2, "the newer game finds them where they were");
+        let _ = std::fs::remove_dir_all(place);
+    }
+
+    #[test]
+    fn another_name_costs_nothing_when_the_game_says_it() {
+        let (_alone, place) = (alone(), folder("names"));
+        let mut app = start(&place, plain, &pages(""));
+        click(&mut app, "start");
+        wait(&mut app, 2.0);
+        work(&mut app);
+        app.world_mut().resource_mut::<DexFlow>().saved_at("Day 5");
+        wait(&mut app, 1.0);
+        drop(app);
+        // In the version before a bed was a plot, a crop in it a plant, and the farm counted money.
+        let old = |_: &mut Head, body: &mut Value| {
+            for (now, before) in [("Bed", "Plot"), ("Plot.crop", "Plot.plant"), ("Farm.coins", "Farm.money")] {
+                things::rename(body, now, before);
+            }
+        };
+        change(&place, |head, body| { head.version = "0".into(); old(head, body); });
+        let text = std::fs::read_to_string(&files(&place)[0]).unwrap();
+        assert!(text.contains("\"Plot@") && text.contains("\"plant\"") && !text.contains("\"Bed") && !text.contains("\"coins\""));
+        let mut app = start(&place, |rounds| rounds.renamed("Plot", "Bed").renamed("Bed.plant", "Bed.crop").renamed("Farm.money", "Farm.coins"), &pages(""));
+        assert_eq!((farm(&app).coins, state(&app, "main_menu").note.clone()), (1_234_567_890_123, None));
+        assert_eq!(all::<Bed, _>(&mut app, |bed, _| bed.crop), [Crop::Wheat, Crop::None, Crop::Mixed { rows: 3, dry: true }, Crop::None]);
+        drop(app);
+        // One that forgot to say it: the player reads it, and nothing is thrown away.
+        change(&place, old);
+        let mut app = start(&place, plain, &pages(""));
+        assert_eq!((farm(&app).coins, state(&app, "main_menu").note.as_deref()), (0, Some(word("save_partly"))));
+        assert_eq!(all::<Bed, _>(&mut app, |bed, _| bed.crop), [Crop::None; 4]);
+        assert!(told(&app)["back"]["odd"].as_array().unwrap().iter().any(|name| name == "Farm.money"));
+        drop(app);
+        // One that took it out on purpose.
+        let _ = std::fs::remove_dir_all(place.join("saved").join("none"));
+        for file in files(&place).into_iter().filter(|file| file.to_string_lossy().contains("update-")) { std::fs::remove_file(file).unwrap(); }
+        let app = start(&place, |rounds| rounds.renamed("Plot", "").renamed("Farm.money", ""), &pages(""));
+        assert_eq!(state(&app, "main_menu").note, None);
+        let _ = std::fs::remove_dir_all(place);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_state_another_program_holds_comes_as_soon_as_it_is_free() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let (_alone, place) = (alone(), folder("holds"));
+        two_states(&place);
+        let held = std::fs::OpenOptions::new().read(true).share_mode(0).open(files(&place).pop().unwrap()).unwrap();
+        let mut app = start(&place, plain, &pages(""));
+        assert_eq!((farm(&app).coins, state(&app, "main_menu").note.as_deref()), (10, Some(word("save_held"))));
+        wait(&mut app, 3.0);
+        assert_eq!(farm(&app).coins, 10);
+        drop(held);
+        wait(&mut app, 1.6);
+        assert_eq!((at(&app).0, farm(&app).coins, state(&app, "main_menu").note), ("title", 20, None));
+        click(&mut app, "continue");
+        assert_eq!((at(&app).0, farm(&app).coins, files(&place).len()), ("playing", 20, 2));
+        let _ = std::fs::remove_dir_all(place);
+    }
+
+    #[test]
+    fn between_two_chapters_only_what_outlives_a_chapter_is_kept() {
+        fn story(rounds: Rounds) -> Rounds {
+            rounds.levels(&[("The well", ""), ("The cave", ""), ("The king", "")])
+        }
+        let (_alone, place) = (alone(), folder("story"));
+        let mut app = start(&place, story, &pages(""));
+        click(&mut app, "start");
+        wait(&mut app, 3.0);
+        app.world_mut().resource_mut::<Farm>().coins = 5;
+        app.world_mut().resource_mut::<Day>().light = 0.5;
+        app.world_mut().query::<&mut Gate>().single_mut(app.world_mut()).unwrap().open = true;
+        end(&mut app, |flow| flow.won(""));
+        assert_eq!(at(&app).0, "won");
+        // Something is taken along on the page of the result, and the window is closed.
+        app.world_mut().resource_mut::<Farm>().coins = 4;
+        click(&mut app, "buy_seeds");
+        app.world_mut().write_message(AppExit::Success);
+        app.update();
+        drop(app);
+        let mut app = start(&place, story, &pages(""));
+        let way = app.world().resource::<DexFlow>().way_there.clone().unwrap();
+        assert_eq!((way.line.as_str(), way.number), ("The cave", 1));
+        assert_eq!((farm(&app).coins, app.world().resource::<Day>().light), (4, 0.0));
+        assert_eq!(all::<Gate, _>(&mut app, |gate, _| gate.open), [true]);
+        click(&mut app, "continue");
+        assert_eq!((at(&app).0, app.world().resource::<DexFlow>().number()), ("playing", 1));
+        // In the middle of the chapter: again, with what one had when it began.
+        app.world_mut().resource_mut::<Farm>().coins = 50;
+        wait(&mut app, 12.0);
+        tap(&mut app, KeyCode::Escape);
+        wait(&mut app, 0.4);
+        drop(app);
+        let mut app = start(&place, story, &pages(""));
+        assert_eq!(farm(&app).coins, 50);
+        click(&mut app, "continue");
+        wait(&mut app, 0.4);
+        tap(&mut app, KeyCode::Escape);
+        click(&mut app, "restart");
+        assert_eq!(state(&app, "are_you_sure").note.as_deref(), Some(word("ask_line")));
+        click(&mut app, "ask_go");
+        assert_eq!((at(&app).0, farm(&app).coins, app.world().resource::<DexFlow>().number()), ("playing", 4, 1));
+        // The card of the chapter one is in leads there as "Continue" does.
+        wait(&mut app, 12.0);
+        app.world_mut().resource_mut::<Farm>().coins = 60;
+        tap(&mut app, KeyCode::Escape);
+        click(&mut app, "to_main_menu");
+        click(&mut app, "open_map_select");
+        click(&mut app, "map_2");
+        assert_eq!((at(&app).0, farm(&app).coins, app.world().resource::<DexFlow>().number()), ("playing", 60, 1), "nothing is asked and nothing is lost");
+        // Another one begins with what one had when it began, and the story one is in stays beside it.
+        wait(&mut app, 2.0);
+        tap(&mut app, KeyCode::Escape);
+        click(&mut app, "to_main_menu");
+        click(&mut app, "open_map_select");
+        click(&mut app, "map_1");
+        click(&mut app, "map_1");
+        assert_eq!((at(&app).0, state(&app, "are_you_sure").note.as_deref()), ("question", Some(word("ask_new_line"))));
+        click(&mut app, "ask_go");
+        assert_eq!((at(&app).0, farm(&app).coins, app.world().resource::<DexFlow>().number()), ("playing", 0, 0));
+        wait(&mut app, 2.0);
+        tap(&mut app, KeyCode::Escape);
+        wait(&mut app, 0.4);
+        assert_eq!(others(&app), ["The cave"]);
+        click(&mut app, "to_main_menu");
+        click(&mut app, "open_map_select");
+        click(&mut app, "map_2");
+        click(&mut app, "map_2");
+        click(&mut app, "ask_go");
+        assert_eq!((at(&app).0, farm(&app).coins, app.world().resource::<DexFlow>().number()), ("playing", 4, 1), "as it was when the cave began");
+        wait(&mut app, 2.0);
+        tap(&mut app, KeyCode::Escape);
+        click(&mut app, "open_settings");
+        click(&mut app, "game_before_2");
+        assert_eq!((at(&app).0, farm(&app).coins, app.world().resource::<DexFlow>().number()), ("playing", 60, 1));
+        wait(&mut app, 0.8);
+        app.world_mut().resource_mut::<Farm>().coins = 4;
+        // After the last one there is nothing to go on with, once the other stories are gone too.
+        let long = app.world_mut().resource_mut::<Long>().into_inner();
+        let others: Vec<u64> = long.shelf.others(long.run).iter().map(|(_, head)| head.run).collect();
+        others.into_iter().for_each(|run| long.shelf.end(run, true));
+        app.world_mut().resource_mut::<DexFlow>().begin(2);
+        app.update();
+        assert_eq!((at(&app).0, farm(&app).coins, app.world().resource::<DexFlow>().number()), ("playing", 4, 2), "on the way nobody loses anything");
+        // Back again, and the cave is done; a button of the game's own leads on from the page of the result.
+        app.world_mut().resource_mut::<DexFlow>().begin(1);
+        app.update();
+        wait(&mut app, 2.0);
+        end(&mut app, |flow| flow.won(""));
+        wait(&mut app, 0.4);
+        assert_eq!(app.world().resource::<DexFlow>().way_there.as_ref().map(|way| way.line.as_str()), Some("The king"), "its name is found anew, not the one from before");
+        app.world_mut().resource_mut::<DexFlow>().begin(2);
+        app.update();
+        assert_eq!((at(&app).0, farm(&app).coins, app.world().resource::<DexFlow>().number()), ("playing", 4, 2), "and here neither");
+        wait(&mut app, 2.0);
+        end(&mut app, |flow| flow.won(""));
+        assert!(app.world().resource::<DexFlow>().way_there.is_none());
+        drop(app);
+        let app = start(&place, story, &pages(""));
+        assert_eq!((farm(&app).coins, state(&app, "main_menu").note), (0, None));
+        assert!(app.world().resource::<DexFlow>().way_there.is_none());
+        let _ = std::fs::remove_dir_all(place);
+    }
+
+    #[test]
+    fn the_game_says_when_it_is_over_and_what_cannot_be_kept_is_named() {
+        let (_alone, place) = (alone(), folder("over"));
+        let mut app = start(&place, |rounds| {
+            rounds.0.init_resource::<Wire>();
+            rounds
+        }, &pages(""));
+        click(&mut app, "start");
+        app.world_mut().resource_mut::<DexFlow>().saved_at("Day 1");
+        wait(&mut app, 2.0);
+        let saves = told(&app);
+        assert_eq!(saves["left"], json!(["Wire (without Reflect)"]), "a tester hears of it");
+        app.world_mut().resource_mut::<DexFlow>().saved_at("");
+        app.update();
+        assert!(app.world().resource::<DexFlow>().way_there.is_none());
+        wait(&mut app, 2.0);
+        tap(&mut app, KeyCode::Escape);
+        wait(&mut app, 1.0);
+        assert!(told(&app)["line"].is_null(), "and nothing is saved any more");
+        drop(app);
+        // The game may say that it needs no keeping.
+        let app = start(&place, |rounds| {
+            rounds.0.init_resource::<Wire>();
+            rounds.forgets::<Wire>()
+        }, &pages(""));
+        assert_eq!(told(&app)["left"], json!([]));
+        let _ = std::fs::remove_dir_all(place);
+    }
+
+    #[test]
+    fn when_the_disk_takes_nothing_the_player_hears_of_it_and_decides() {
+        let (_alone, place) = (alone(), folder("full"));
+        std::fs::create_dir_all(&place).unwrap();
+        std::fs::write(place.join("saved"), "no folder").unwrap();
+        let mut app = start(&place, plain, &pages(""));
+        click(&mut app, "start");
+        wait(&mut app, 12.0);
+        let cross = |app: &mut App| {
+            app.world_mut().write_message(bevy::window::WindowCloseRequested { window: Entity::PLACEHOLDER });
+            app.update();
+        };
+        let bad = |app: &App| app.world().resource::<Hud>().saved.as_ref().is_some_and(|sign| sign.bad);
+        let asked = |app: &App| at(app).0 == "question" && state(app, "are_you_sure").note.as_deref() == Some(word("ask_unsaved_line"));
+        // However often he wants to go and whatever he has read already: each time he is told that he would lose something.
+        for minutes in [0.0, 60.0, 120.0] {
+            wait(&mut app, minutes);
+            cross(&mut app);
+            assert!(asked(&app) && bad(&app), "after {minutes} seconds more");
+            click(&mut app, "ask_stay");
+            assert_eq!(at(&app).0, "playing");
+        }
+        // The menu takes nothing away: the farm still stands there, and the title says how it is.
+        app.world_mut().resource_mut::<Farm>().coins = 3;
+        tap(&mut app, KeyCode::Escape);
+        click(&mut app, "to_main_menu");
+        app.update();
+        assert_eq!((at(&app).0, farm(&app).coins, state(&app, "main_menu").note.as_deref()), ("title", 3, Some(word("save_waits"))));
+        assert!(app.world().resource::<DexFlow>().way_there.is_some());
+        // From there he would lose it by the button, by the cross and by a new game, and nobody promises that it is kept.
+        for button in ["quit", "", "start"] {
+            if button.is_empty() { cross(&mut app) } else { click(&mut app, button) }
+            assert!(asked(&app), "{button:?}: {:?} {:?}", at(&app), state(&app, "are_you_sure").note);
+            click(&mut app, "ask_stay");
+            assert_eq!((at(&app).0, farm(&app).coins), ("title", 3));
+        }
+        // What is looked at on the title changes nothing about it either.
+        click(&mut app, "open_map_select");
+        click(&mut app, "map_3");
+        click(&mut app, "zurueck");
+        click(&mut app, "continue");
+        assert_eq!((at(&app).0, farm(&app).coins), ("playing", 3));
+        // It tries again by itself, also while a page is open, and the sign stays as long as it is so.
+        let tried = |app: &mut App| app.world_mut().resource_mut::<Long>().shelf.next_number();
+        let before = tried(&mut app);
+        for _ in 0..80 {
+            wait(&mut app, 1.0);
+            assert!(bad(&app));
+        }
+        let times = tried(&mut app) - before - 1;
+        assert!((2..=3).contains(&times), "it tries now and then and not in every picture: {times} times in 80 seconds");
+        tap(&mut app, KeyCode::Escape);
+        wait(&mut app, 40.0);
+        assert!(bad(&app));
+        // There is room again.
+        std::fs::remove_file(place.join("saved")).unwrap();
+        wait(&mut app, 32.0);
+        assert!(!app.world().resource::<Long>().fails && files(&place).len() == 1 && !bad(&app));
+        click(&mut app, "to_main_menu");
+        app.update();
+        assert_eq!(state(&app, "main_menu").note, None);
+        cross(&mut app);
+        assert_eq!(at(&app).0, "title", "nothing is lost now");
+        let _ = std::fs::remove_dir_all(place);
+    }
+
+    /// Whoever has read it and goes all the same is not held.
+    #[test]
+    fn who_wants_to_go_without_saving_may_go() {
+        let (_alone, place) = (alone(), folder("goes"));
+        std::fs::create_dir_all(&place).unwrap();
+        std::fs::write(place.join("saved"), "no folder").unwrap();
+        let mut app = start(&place, plain, &pages(""));
+        click(&mut app, "start");
+        wait(&mut app, 12.0);
+        app.world_mut().resource_mut::<Farm>().coins = 3;
+        tap(&mut app, KeyCode::Escape);
+        wait(&mut app, 1.0);
+        click(&mut app, "to_main_menu");
+        click(&mut app, "start");
+        assert_eq!(state(&app, "are_you_sure").note.as_deref(), Some(word("ask_unsaved_line")));
+        click(&mut app, "ask_go");
+        assert_eq!((at(&app).0, farm(&app).coins, farm(&app).day), ("playing", 0, 1));
+        assert!(!app.world().resource::<Long>().fails, "of the new game nothing is lost yet");
+        wait(&mut app, 12.0);
+        tap(&mut app, KeyCode::Escape);
+        wait(&mut app, 1.0);
+        click(&mut app, "to_main_menu");
+        click(&mut app, "quit");
+        click(&mut app, "ask_go");
+        assert!(app.world().resource::<Messages<AppExit>>().len() == 1);
+        let _ = std::fs::remove_dir_all(place);
+    }
+
+    /// As somebody writes it who knows nothing of saving: a hat for every new guest, and he sits down by the door.
+    #[derive(Component, Clone, Debug, Default, PartialEq, Reflect)]
+    struct Guest {
+        name: String,
+        hunger: f32,
+    }
+    #[derive(Component, Clone, Debug, Default, PartialEq, Reflect)]
+    struct Hat(u8);
+    /// Whoever has a hat gets a feather one picture later.
+    #[derive(Component, Default, Reflect)]
+    struct Feather;
+
+    fn dress(mut commands: Commands, mut guests: Query<(Entity, &mut Guest, &mut Transform), Added<Guest>>, beds: Query<Entity, Added<Bed>>, hats: Query<Entity, Added<Hat>>,
+             mut farm: ResMut<Farm>) {
+        for (one, mut guest, mut at) in &mut guests {
+            guest.hunger = 100.0;
+            at.translation.z = 9.0;
+            farm.coins += 1;
+            commands.entity(one).with_child((Hat(1), Transform::from_xyz(0.0, 1.7, 0.0)));
+        }
+        beds.iter().for_each(|bed| { commands.entity(bed).with_child((Name::new("cloth"), Transform::from_xyz(0.0, 0.5, 0.0))); });
+        hats.iter().for_each(|hat| { commands.entity(hat).with_child((Feather, Transform::from_xyz(0.1, 0.1, 0.0))); });
+    }
+
+    #[test]
+    fn whoever_greets_new_ones_greets_nobody_twice() {
+        fn town(place: &Path, always: bool) -> App {
+            let mut app = start(place, plain, &pages(""));
+            app.add_systems(Update, (|_: Query<&Guest>, _: Query<&Hat>, _: Query<&Feather>| {}, dress.run_if(move |flow: Res<DexFlow>| always || flow.playing())));
+            app
+        }
+        fn count<T: Component>(app: &mut App) -> usize {
+            app.world_mut().query::<&T>().iter(app.world()).count()
+        }
+        fn cloths(app: &mut App) -> usize {
+            app.world_mut().query::<(&Name, &ChildOf)>().iter(app.world()).filter(|(name, _)| name.as_str() == "cloth").count()
+        }
+        for always in [true, false] {
+            let (_alone, place) = (alone(), folder(if always { "greets" } else { "greets2" }));
+            let mut app = town(&place, always);
+            click(&mut app, "start");
+            for (number, name) in ["Ida", "Tom", "Mira"].into_iter().enumerate() {
+                app.world_mut().spawn((Guest { name: name.into(), ..default() }, Transform::from_xyz(30.0 + number as f32, 0.0, 0.0)));
+            }
+            wait(&mut app, 2.0);
+            assert_eq!((count::<Hat>(&mut app), count::<Feather>(&mut app), cloths(&mut app), farm(&app).coins), (3, 3, 4, 3));
+            // They have eaten and gone for a walk; Ida has another hat, and Tom has lost his.
+            let world = app.world_mut();
+            let guests: Vec<Entity> = world.query_filtered::<Entity, With<Guest>>().iter(world).collect();
+            for (number, one) in guests.into_iter().enumerate() {
+                let hat = world.get::<Children>(one).unwrap()[0];
+                world.get_mut::<Guest>(one).unwrap().hunger = 12.5;
+                world.get_mut::<Transform>(one).unwrap().translation.z = -4.0;
+                if number == 0 { world.get_mut::<Hat>(hat).unwrap().0 = 7 }
+                if number == 1 { world.entity_mut(hat).despawn(); }
+            }
+            tap(&mut app, KeyCode::Escape);
+            wait(&mut app, 1.0);
+            assert_eq!(told(&app)["left"], json!([]));
+            for time in 0..3 {
+                drop(app);
+                app = town(&place, always);
+                wait(&mut app, 1.0);
+                assert_eq!(told(&app)["back"]["differs"], json!([]), "opened again {time}, on the title");
+                click(&mut app, "continue");
+                wait(&mut app, 3.0);
+                assert_eq!((count::<Hat>(&mut app), count::<Feather>(&mut app), cloths(&mut app), farm(&app).coins), (2, 2, 4, 3), "opened again {time}");
+                assert_eq!(all::<Guest, _>(&mut app, |guest, at| (guest.name.clone(), guest.hunger, at.translation.z)),
+                           [("Ida".to_string(), 12.5, -4.0), ("Tom".to_string(), 12.5, -4.0), ("Mira".to_string(), 12.5, -4.0)]);
+                let mut hats: Vec<u8> = app.world_mut().query::<&Hat>().iter(app.world()).map(|hat| hat.0).collect();
+                hats.sort();
+                assert_eq!(hats, [1, 7]);
+                let back = &told(&app)["back"];
+                assert!(back["differs"] == json!([]) && back["twice"] == json!([]) && back["lacks"] == json!([]), "{back}");
+                tap(&mut app, KeyCode::Escape);
+                wait(&mut app, 1.0);
+            }
+            // Somebody who comes now is greeted.
+            click(&mut app, "resume");
+            app.world_mut().spawn((Guest::default(), Transform::default()));
+            wait(&mut app, 1.0);
+            assert_eq!((count::<Hat>(&mut app), farm(&app).coins), (3, 4));
+            let _ = std::fs::remove_dir_all(place);
+        }
+    }
+
+    #[derive(Component, Default, Reflect)]
+    struct Wall;
+    #[derive(Component, Default, Reflect)]
+    struct Rack {
+        books: u8,
+        /// Nobody can copy it, so nobody writes it down.
+        #[reflect(ignore)]
+        reader: Option<std::sync::Arc<std::sync::Mutex<u8>>>,
+    }
+
+    /// What the player changes about a thing that was built, without a word in any field: its paint, its shape, its lamp, its name.
+    #[test]
+    fn a_painted_wall_and_a_lit_lamp_are_there_tomorrow() {
+        fn house(mut commands: Commands, mut shapes: ResMut<Assets<Mesh>>, mut paints: ResMut<Assets<StandardMaterial>>) {
+            let (shape, paint) = (shapes.add(Cuboid::new(4.0, 3.0, 0.3)), paints.add(Color::WHITE));
+            for number in 0..2 {
+                commands.spawn((Wall, Mesh3d(shape.clone()), MeshMaterial3d(paint.clone()), Transform::from_xyz(number as f32, 0.0, 0.0)));
+            }
+            // Three lamps nobody has a type for, one of them on already, and a sign.
+            for (number, light) in [0.0, 0.0, 500.0].into_iter().enumerate() {
+                commands.spawn((PointLight { intensity: light, ..default() }, Transform::from_xyz(number as f32, 3.0, 0.0)));
+            }
+            commands.spawn((Name::new("The Willow Inn"), Mesh3d(shapes.add(Cuboid::new(2.0, 0.6, 0.1))), MeshMaterial3d(paints.add(Color::BLACK)), Transform::from_xyz(0.0, 5.0, 0.0)));
+        }
+        fn begin(place: &Path) -> App {
+            let mut app = world(&pages(""));
+            app.add_plugins(bevy::asset::AssetPlugin::default()).init_asset::<Mesh>().init_asset::<StandardMaterial>().init_asset::<Image>();
+            play_rounds(&mut app, house).saves(1);
+            app.add_systems(Update, |_: Query<&Wall>, _: Query<&Rack>| {});
+            // As the title does it until its page is there.
+            app.add_systems(Update, |mut commands: Commands, new: Query<Entity, Added<PointLight>>| new.iter().for_each(|one| { commands.entity(one).insert(crate::title::KeptOut); }));
+            app.world_mut().resource_mut::<Long>().place = Some(place.to_path_buf());
+            app.update();
+            app
+        }
+        fn paint_of(app: &App, one: Entity) -> Srgba {
+            let paint = app.world().get::<MeshMaterial3d<StandardMaterial>>(one).unwrap();
+            app.world().resource::<Assets<StandardMaterial>>().get(&paint.0).unwrap().base_color.to_srgba()
+        }
+        fn found<T: Component>(app: &mut App) -> Vec<Entity> {
+            let mut all: Vec<(f32, Entity)> = app.world_mut().query_filtered::<(&Transform, Entity), With<T>>().iter(app.world()).map(|(at, one)| (at.translation.x, one)).collect();
+            all.sort_by(|a, b| a.0.total_cmp(&b.0));
+            all.into_iter().map(|one| one.1).collect()
+        }
+        let (_alone, place) = (alone(), folder("house"));
+        let mut app = begin(&place);
+        click(&mut app, "start");
+        wait(&mut app, 2.0);
+        tap(&mut app, KeyCode::Escape);
+        wait(&mut app, 1.0);
+        assert_eq!(told(&app)["last"]["things"], 2, "nothing was changed: only the walls are written down, {}", told(&app));
+        click(&mut app, "resume");
+        let (walls, lamps) = (found::<Wall>(&mut app), found::<PointLight>(&mut app));
+        let sign = app.world_mut().query::<(Entity, &Name)>().iter(app.world()).find(|(_, name)| name.as_str() == "The Willow Inn").unwrap().0;
+        let (paint, shape) = (app.world().get::<MeshMaterial3d<StandardMaterial>>(walls[0]).unwrap().0.id(), app.world().get::<Mesh3d>(sign).unwrap().0.id());
+        app.world_mut().resource_mut::<Assets<StandardMaterial>>().get_mut(paint).unwrap().base_color = Color::srgb(1.0, 0.0, 0.0);
+        *app.world_mut().resource_mut::<Assets<Mesh>>().get_mut(shape).unwrap() = Mesh::from(Sphere::new(1.0));
+        let corners = app.world().resource::<Assets<Mesh>>().get(shape).unwrap().count_vertices();
+        app.world_mut().get_mut::<PointLight>(lamps[0]).unwrap().intensity = 900.0;
+        app.world_mut().entity_mut(lamps[2]).remove::<PointLight>();
+        app.world_mut().entity_mut(walls[1]).insert(SpotLight { intensity: 7.0, ..default() });
+        app.world_mut().get_mut::<Name>(sign).unwrap().set("The Red Willow");
+        // And something new, with a shape out of a file and a field that cannot be written down.
+        let file = app.world().resource::<bevy::asset::AssetServer>().load::<Mesh>("models/cloth.glb#Mesh0/Primitive0");
+        app.world_mut().spawn((Rack { books: 3, reader: Some(default()) }, Mesh3d(file), Transform::from_xyz(9.0, 0.0, 0.0)));
+        wait(&mut app, 2.0);
+        for time in 0..3 {
+            tap(&mut app, KeyCode::Escape);
+            wait(&mut app, 1.0);
+            assert_eq!(told(&app)["left"], json!(["Rack.reader (reflect(ignore))"]), "a tester hears of the field");
+            let text = std::fs::read_to_string(files(&place).pop().unwrap()).unwrap();
+            assert!(text.contains(r#""shape":"models/cloth.glb#Mesh0/Primitive0""#), "a shape out of a file is known by its file");
+            drop(app);
+            app = begin(&place);
+            assert_eq!(told(&app)["back"]["differs"], json!([]), "opened again {time}");
+            click(&mut app, "continue");
+            wait(&mut app, 2.0);
+            let walls = found::<Wall>(&mut app);
+            assert_eq!((paint_of(&app, walls[0]), paint_of(&app, walls[1])), (Srgba::RED, Srgba::RED), "opened again {time}");
+            assert_eq!(app.world().get::<SpotLight>(walls[1]).map(|light| light.intensity), Some(7.0));
+            let lights: Vec<f32> = found::<PointLight>(&mut app).into_iter().map(|one| app.world().get::<PointLight>(one).unwrap().intensity).collect();
+            assert_eq!(lights, [900.0, 0.0], "one is on, one was as it was, and one is gone");
+            let sign = app.world_mut().query::<(&Name, &Mesh3d)>().iter(app.world()).find(|(name, _)| name.as_str() == "The Red Willow").unwrap().1.0.id();
+            assert_eq!(app.world().resource::<Assets<Mesh>>().get(sign).unwrap().count_vertices(), corners);
+            assert_eq!(all::<Rack, _>(&mut app, |shelf, _| shelf.books), [3]);
+        }
+        let _ = std::fs::remove_dir_all(place);
+    }
+
+    #[test]
+    fn a_film_and_a_game_in_rounds_know_nothing_of_all_this() {
+        let (_alone, place) = (alone(), folder("film"));
+        two_states(&place);
+        let before: Vec<Vec<u8>> = files(&place).iter().map(|file| std::fs::read(file).unwrap()).collect();
+        let mut app = world(&pages(""));
+        app.init_resource::<Farm>();
+        play_rounds(&mut app, new_round).fresh::<Day>().saves(1);
+        app.world_mut().resource_mut::<crate::film::DexFilm>().filming = true;
+        app.world_mut().resource_mut::<Long>().place = Some(place.clone());
+        app.update();
+        assert_eq!(farm(&app).coins, 0, "a film begins at the beginning");
+        wait(&mut app, 200.0);
+        app.world_mut().write_message(AppExit::Success);
+        app.update();
+        assert_eq!(files(&place).iter().map(|file| std::fs::read(file).unwrap()).collect::<Vec<_>>(), before);
+        // A battle: no state, no sign, and its own button "Save" is its own.
+        let mut app = world(&pages(""));
+        app.init_resource::<Farm>();
+        play_rounds(&mut app, new_round).fresh::<Day>();
+        app.update();
+        click(&mut app, "start");
+        wait(&mut app, 12.0);
+        tap(&mut app, KeyCode::Escape);
+        click(&mut app, "pause_save");
+        assert_eq!(at(&app), ("paused", Some("pause".into())));
+        assert!(app.world().resource::<Hud>().saved.is_none());
+        assert!(!app.world().resource::<DexFlow>().tell("{}".into(), None).contains("saves"));
+        click(&mut app, "to_main_menu");
+        assert_eq!((at(&app).0, state(&app, "are_you_sure").note.as_deref()), ("question", Some(word("ask_line"))), "it asks as it always did");
+        let _ = std::fs::remove_dir_all(place);
+    }
+
+    #[test]
+    fn it_saves_by_itself_when_nothing_is_loud() {
+        let (_alone, place) = (alone(), folder("alone"));
+        let mut app = start(&place, plain, &pages(""));
+        app.add_message::<DexLoud>();
+        click(&mut app, "start");
+        wait(&mut app, EVERY - 5.0);
+        assert!(told(&app)["line"].is_null());
+        // A fight: it waits, but not for ever.
+        for _ in 0..((LATEST - EVERY) / 0.2) as usize {
+            app.world_mut().write_message(DexLoud { at: Vec3::ZERO, radius: 9.0 });
+            app.update();
+        }
+        assert!(told(&app)["line"].is_null());
+        wait(&mut app, 6.0);
+        finish(app.world_mut(), true);
+        assert!(!told(&app)["line"].is_null());
+        assert_eq!(app.world().resource::<Hud>().saved.as_ref().map(|sign| (sign.text.as_str(), sign.bad)), Some((word("saved"), false)));
+        let _ = std::fs::remove_dir_all(place);
+    }
+
+    #[test]
+    #[ignore = "a measurement: cargo test --release -- --ignored how_long --nocapture"]
+    fn how_long_it_takes_with_five_thousand_things() {
+        let (_alone, place) = (alone(), folder("many"));
+        let mut app = start(&place, plain, &pages(""));
+        click(&mut app, "start");
+        for number in 0..5000 {
+            let at = Transform::from_xyz((number % 70) as f32, 0.0, (number / 70) as f32);
+            app.world_mut().spawn((Bed { crop: Crop::Mixed { rows: number, dry: true }, grown: 0.5, by: None }, at, Visibility::Inherited));
+        }
+        for _ in 0..12 {
+            save(app.world_mut(), false);
+            let began = Instant::now();
+            finish(app.world_mut(), true);
+            println!("{} written after {:.1} ms", told(&app)["last"], began.elapsed().as_secs_f64() * 1000.0);
+        }
+        for _ in 0..5 {
+            let began = Instant::now();
+            assert!(load(app.world_mut(), None));
+            println!("back after {:.1} ms: {}", began.elapsed().as_secs_f64() * 1000.0, told(&app)["back"]);
+        }
+        let _ = std::fs::remove_dir_all(place);
+    }
+}

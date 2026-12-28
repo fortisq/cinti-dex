@@ -1,0 +1,797 @@
+//! The settings page, the same in every game that hands its rounds over (flow.rs), and two pages one can roll through:
+//! the list of keys and the credits. This file says which lines there are, what they are worth before anybody touched
+//! them, and how the pages look. settings.rs carries the lines out and keeps them.
+//!
+//! The page has groups, and one of them is open: sound, picture, controls, and help. Only lines that do something in
+//! this game are on it. Lines of the game's own, from hud.json, stand there too, and their clicks go to the game.
+
+use bevy::prelude::*;
+use serde_json::{json, Map, Value};
+
+use crate::hud::{Hud, HudClick, State};
+use crate::hud_menu::{fitting, head_of_page, paint_item, row_ground, Words};
+use crate::hud_paint::{boxed, square, Hot, Pen, Sheet, BODY};
+use crate::hud_skin::{Draw, Strokes};
+use crate::hud_spec::{Anchor, Entry, Kind, Screen, Spec};
+use crate::words::word;
+
+pub const PAGE: &str = "settings";
+pub const KEYS: &str = "controls";
+pub const CREDITS: &str = "credits";
+const PAUSE: &str = "pause";
+/// The row of groups on the page; its value is the name of the open one.
+pub const GROUPS: &str = "settings_groups";
+pub const ERASE: &str = "erase_progress";
+const BEFORE: &str = "game_before";
+pub const STEPS: &str = "first_steps_again";
+/// Layouts of a screen that are drawn here.
+pub const TABS: &str = "tabs";
+pub const ROLL: &str = "roll";
+
+// ---------------------------------------------------------------------------
+// The lines
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Group {
+    Sound,
+    Picture,
+    Controls,
+    /// Lines the game has itself.
+    Game,
+    Help,
+}
+
+const ALL_GROUPS: [(Group, &str, &str); 5] = [
+    (Group::Sound, "group_sound", "sound"), (Group::Picture, "group_picture", "eye"), (Group::Controls, "controls", "gamepad"),
+    (Group::Game, "group_game", "flag"), (Group::Help, "group_help", "question"),
+];
+
+/// One thing a player can set. The word of its name and "<word>_line", when there is one, stand in words.rs.
+struct Line {
+    id: &'static str,
+    group: Group,
+    /// On or off; else 0 to 1.
+    switch: bool,
+    word: &'static str,
+    /// Before anybody touched it: friendly, not at full volume.
+    usual: f32,
+}
+
+const fn slider(id: &'static str, group: Group, word: &'static str, usual: f32) -> Line {
+    Line { id, group, switch: false, word, usual }
+}
+
+const fn switch(id: &'static str, group: Group, word: &'static str, on: bool) -> Line {
+    Line { id, group, switch: true, word, usual: if on { 1.0 } else { 0.0 } }
+}
+
+/// Every line of the host, in the order of the page.
+const LINES: [Line; 12] = [
+    slider("all_volume", Group::Sound, "everything", 0.8),
+    slider("music_volume", Group::Sound, "music", 0.6),
+    slider("sound_volume", Group::Sound, "effects", 0.8),
+    slider("surroundings_volume", Group::Sound, "surroundings", 0.8),
+    slider("speech_volume", Group::Sound, "speech", 0.8),
+    switch("full_screen", Group::Picture, "full_screen", false),
+    // Here comes how fine the picture is: item 47 of docs/ROADMAP.md.
+    slider("picture_brightness", Group::Picture, "brightness", 0.5),
+    switch("picture_shaking", Group::Picture, "shaking", true),
+    switch("picture_flashes", Group::Picture, "flashes", true),
+    switch("picture_blood", Group::Picture, "blood", true),
+    slider("view_speed", Group::Controls, "view_speed", 0.5),
+    switch("view_upside_down", Group::Controls, "upside_down", false),
+];
+
+/// Names under which a game may have such a line itself. Where the host has it, that one goes.
+const SAME: &[(&str, &[&str])] = &[
+    ("all_volume", &["volume", "master", "sound", "mute"]),
+    ("music_volume", &["music"]),
+    ("sound_volume", &["sounds", "effects", "sfx"]),
+    ("surroundings_volume", &["ambience", "ambient"]),
+    ("speech_volume", &["voice", "voices", "speech", "dialogue"]),
+    ("full_screen", &["fullscreen"]),
+    ("picture_brightness", &["brightness", "gamma"]),
+    ("picture_shaking", &["shake", "screen_shake", "camera_shake"]),
+    ("picture_flashes", &["flash", "flashes"]),
+    ("picture_blood", &["blood", "gore"]),
+    ("view_upside_down", &["invert_y", "invert", "invert_mouse", "invert_camera"]),
+];
+
+/// The line of the host that does what the game's own line `id` is there for.
+fn same_as(id: &str) -> Option<&'static str> {
+    let short = ["_volume", "_on", "_enabled", "_mode"].iter().find_map(|end| id.strip_suffix(end)).unwrap_or(id);
+    let plain = |id: &str| if line(id).is_some() { Some(line(id)?.1.id) } else { None };
+    plain(id).or_else(|| SAME.iter().find(|(_, names)| names.contains(&short) || names.contains(&id)).map(|(own, _)| *own))
+}
+
+/// A line of the host that slides: sound.rs lets it be heard.
+pub(crate) fn slides(id: &str) -> bool {
+    line(id).is_some_and(|(_, line)| !line.switch)
+}
+
+fn line(id: &str) -> Option<(usize, &'static Line)> {
+    LINES.iter().enumerate().find(|(_, line)| line.id == id)
+}
+
+/// What the player has chosen, line by line.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Choices([f32; LINES.len()]);
+
+impl Default for Choices {
+    fn default() -> Self {
+        Choices(std::array::from_fn(|number| LINES[number].usual))
+    }
+}
+
+impl Choices {
+    pub fn get(&self, id: &str) -> f32 {
+        line(id).map_or(0.0, |(number, _)| self.0[number])
+    }
+
+    pub fn on(&self, id: &str) -> bool {
+        self.get(id) > 0.5
+    }
+
+    /// Takes what a click says, "0.65", "on" or "off". False when that is none of these lines, or says nothing.
+    pub fn hear(&mut self, id: &str, value: &str) -> bool {
+        let Some((number, line)) = line(id) else { return false; };
+        let now = match (line.switch, value) {
+            (true, "on") => 1.0,
+            (true, "off") => 0.0,
+            (true, _) => return false,
+            (false, _) => match value.parse::<f32>() {
+                Ok(part) if part.is_finite() => part.clamp(0.0, 1.0),
+                _ => return false,
+            },
+        };
+        self.0[number] = now;
+        true
+    }
+
+    /// Every line as the page shows it.
+    pub fn shown(&self) -> impl Iterator<Item = (&'static str, String)> + '_ {
+        LINES.iter().zip(self.0).map(|(line, now)| (line.id, match line.switch {
+            true => if now > 0.5 { "on".to_string() } else { "off".to_string() },
+            false => format!("{now:.2}"),
+        }))
+    }
+
+    /// From a file. What is missing there, or is no such value, is as in a new game.
+    pub fn read(all: &Map<String, Value>) -> Self {
+        let mut own = Choices::default();
+        for (number, line) in LINES.iter().enumerate() {
+            let told = all.get(line.id).and_then(|value| if line.switch {
+                value.as_bool().map(|on| if on { 1.0 } else { 0.0 })
+            } else {
+                value.as_f64().map(|part| part as f32).filter(|part| part.is_finite()).map(|part| part.clamp(0.0, 1.0))
+            });
+            own.0[number] = told.unwrap_or(line.usual);
+        }
+        own
+    }
+
+    pub fn write(&self) -> Map<String, Value> {
+        LINES.iter().zip(self.0).map(|(line, now)| {
+            let value = if line.switch { json!(now > 0.5) } else { json!((f64::from(now) * 100.0).round() / 100.0) };
+            (line.id.to_string(), value)
+        }).collect()
+    }
+}
+
+/// What this game has. A line that does nothing here is not on the page.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Offers {
+    pub sound: bool,
+    pub music: bool,
+    pub surroundings: bool,
+    pub speech: bool,
+    /// The mouse turns the view.
+    pub view: bool,
+    /// The owner wanted blood in this game.
+    pub blood: bool,
+    /// The game has kept something that could be erased.
+    pub progress: bool,
+    /// Beside this long game lie the ones that were played before it.
+    pub before: Vec<(String, String)>,
+    /// The game shows a new player its first steps.
+    pub steps: bool,
+    /// No camera looks into a space: cards on a flat table, a puzzle. Nothing shakes there, and no light is too dark.
+    pub flat: bool,
+}
+
+impl Offers {
+    /// As far as hud.json knows it, before there is a game.
+    pub fn planned(spec: &Spec) -> Self {
+        let (view, blood) = spec.settings.unwrap_or((mouse_turns(spec), false));
+        Offers { sound: true, music: true, view, blood, ..default() }
+    }
+
+    fn has(&self, id: &str) -> bool {
+        match id {
+            "all_volume" => self.sound && (self.music || self.surroundings || self.speech),
+            "sound_volume" => self.sound,
+            "music_volume" => self.music,
+            "surroundings_volume" => self.surroundings,
+            "speech_volume" => self.speech,
+            "picture_blood" => self.blood,
+            "view_speed" | "view_upside_down" => self.view,
+            "picture_brightness" | "picture_shaking" => !self.flat,
+            _ => true,
+        }
+    }
+}
+
+/// A hud.json from before there was a word about it: the list of keys tells what the mouse does.
+fn mouse_turns(spec: &Spec) -> bool {
+    spec.controls.iter().any(|(key, what)| {
+        let (key, what) = (key.to_lowercase(), what.to_lowercase());
+        let turns = ["look", "view", "camera", "umsehen", "umschauen", "blick", "sicht", "kamera"];
+        (key == "mouse" || key == "maus" || key.contains("move mouse")) && turns.iter().any(|word| what.contains(word))
+    })
+}
+
+/// A slider like that is in games whose coder did it himself: then the host has none of its own.
+fn is_view_speed(id: &str) -> bool {
+    ["camera", "view", "look", "mouse"].iter().any(|word| id.contains(word)) && (id.contains("speed") || id.contains("sensitivity"))
+}
+
+// ---------------------------------------------------------------------------
+// The pages
+// ---------------------------------------------------------------------------
+
+/// Makes the page of settings for this game out of the one in hud.json, puts "Controls" into the pause, and lets the two long
+/// lists roll. Again and again it does no harm.
+pub fn dress(hud: &mut Hud, offers: &Offers) {
+    let Some(spec) = hud.spec.as_mut() else { return; };
+    let keys = page_of_keys(spec);
+    let old = spec.screens.get(PAGE).cloned();
+    let page = page(spec, old.as_ref(), offers);
+    spec.put_page(PAGE, page);
+    for name in [KEYS, CREDITS] {
+        if let Some(screen) = spec.screens.get_mut(name) {
+            screen.layout = ROLL.into();
+        }
+    }
+    keys_in_the_pause(spec);
+    for (number, key) in keys.iter().enumerate() {
+        hud.text(&format!("key_{number}"), key);
+    }
+    let open = hud.chosen(GROUPS);
+    show_group(hud, &open);
+}
+
+/// Opens one group; an unknown one is the first.
+pub fn show_group(hud: &mut Hud, name: &str) {
+    let Some(screen) = hud.spec.as_mut().and_then(|spec| spec.screens.get_mut(PAGE)) else { return; };
+    let Some(row) = screen.items.iter().find(|item| item.id == GROUPS).map(Entry::options) else { return; };
+    let Some(open) = row.iter().find(|group| group.name == name).or(row.first()).map(|group| group.name.clone()) else { return; };
+    for item in &mut screen.items {
+        let group = item.word("group");
+        item.away = !group.is_empty() && group != open;
+    }
+    hud.choose(GROUPS, open);
+}
+
+fn opens_keys(id: &str) -> bool {
+    [KEYS, "keys", "help"].iter().any(|name| id == *name || id.ends_with(&format!("_{name}")))
+}
+
+fn sign(spec: &Spec, icon: &str) -> Value {
+    if spec.icons.iter().any(|known| known == icon) { icon.into() } else { "".into() }
+}
+
+/// The keys the game has, if hud.json has no page of its own for them. Answers what stands on the plates of the keys.
+fn page_of_keys(spec: &mut Spec) -> Vec<String> {
+    if spec.controls.is_empty() || spec.screens.contains_key(KEYS) {
+        return Vec::new();
+    }
+    let mut items: Vec<Entry> = spec.controls.iter().enumerate()
+        .filter_map(|(number, (_, what))| Entry::make(&json!({ "id": format!("key_{number}"), "type": "stat", "text": what }))).collect();
+    items.extend(Entry::make(&json!({ "id": "controls_back", "type": "button", "text": word("back"), "back": true })));
+    spec.put_page(KEYS, Screen::plain(word("controls"), ROLL, items));
+    spec.controls.iter().map(|(key, _)| key.clone()).collect()
+}
+
+/// Between two starts of a round one wants to look up a key: the pause has a button for it.
+fn keys_in_the_pause(spec: &mut Spec) {
+    let Some(pause) = spec.screens.get(PAUSE).filter(|_| spec.screens.contains_key(KEYS)) else { return; };
+    if pause.items.iter().any(|item| opens_keys(&item.id)) {
+        return;
+    }
+    let button = json!({ "id": "pause_controls", "type": "button", "text": word("controls"), "icon": sign(spec, "gamepad") });
+    let place = pause.items.iter().position(|item| item.id.contains(PAGE)).unwrap_or(pause.items.len());
+    let mut pause = pause.clone();
+    pause.items.extend(Entry::make(&button));
+    pause.items[place..].rotate_right(1);
+    spec.put_page(PAUSE, pause);
+}
+
+fn page(spec: &Spec, old: Option<&Screen>, offers: &Offers) -> Screen {
+    let was: Vec<&Entry> = old.iter().flat_map(|screen| &screen.items).collect();
+    // The page was made here before: only what came from hud.json is taken from it again.
+    let own = |item: &&&Entry| !item.flag("host") && same_as(&item.id).is_none_or(|line| !offers.has(line) && !item.id.ends_with("volume"));
+    let turned_by_game = was.iter().any(|item| item.kind == Kind::Slider && is_view_speed(&item.id) && line(&item.id).is_none());
+    let mut rows: Vec<(Group, Value)> = Vec::new();
+    for line in LINES.iter().filter(|line| offers.has(line.id) && !(line.id == "view_speed" && turned_by_game)) {
+        // Without surroundings and speech of its own a game has "Sounds", not "Effects".
+        let name = if line.id == "sound_volume" && !offers.surroundings && !offers.speech { "sounds" } else { line.word };
+        let said = was.iter().find(|item| item.id == line.id && ["music", "sounds", "full_screen"].contains(&name)).map(|item| item.word("text"));
+        rows.push((line.group, json!({
+            "id": line.id, "type": if line.switch { "toggle" } else { "slider" }, "text": said.filter(|text| !text.is_empty()).unwrap_or(word(name).into()),
+            "line": word_or_none(&format!("{}_line", line.word)), "value": if line.switch { json!(line.usual > 0.5) } else { json!(line.usual) }, "usual": line.usual,
+        })));
+    }
+    let given: Vec<&Entry> = was.iter().filter(own).copied().collect();
+    for item in given.iter().filter(|item| !item.flag("back")) {
+        let group = if turned_by_game && is_view_speed(&item.id) { Group::Controls } else { Group::Game };
+        rows.push((group, item.raw().clone()));
+    }
+    if spec.screens.contains_key(KEYS) {
+        rows.push((Group::Controls, json!({ "id": "settings_controls", "type": "button", "text": word("all_keys"), "icon": sign(spec, "gamepad") })));
+    }
+    if offers.steps {
+        rows.push((Group::Help, json!({ "id": STEPS, "type": "button", "text": word("steps_again"), "line": word("steps_again_line") })));
+    }
+    for (number, (place, played)) in offers.before.iter().enumerate() {
+        let id = if number == 0 { BEFORE.to_string() } else { format!("{BEFORE}_{}", number + 1) };
+        rows.push((Group::Help, json!({ "id": id, "type": "button", "text": word("game_before").replace("{}", place), "line": played })));
+    }
+    if offers.progress {
+        rows.push((Group::Help, json!({ "id": ERASE, "type": "button", "text": word("erase"), "line": word("erase_line") })));
+    }
+    let groups: Vec<_> = ALL_GROUPS.iter().filter(|(group, ..)| rows.iter().any(|(of, _)| of == group)).collect();
+    let options: Vec<Value> = groups.iter().map(|(_, name, icon)| json!({ "name": word(name), "icon": sign(spec, icon) })).collect();
+    let mut items = vec![json!({ "id": GROUPS, "type": "choice", "text": "", "options": options, "host": true })];
+    for (group, name, _) in &groups {
+        for (_, row) in rows.iter().filter(|(of, _)| of == group) {
+            let mut row = row.clone();
+            row["group"] = word(name).into();
+            row["host"] = (!given.iter().any(|item| row["id"] == item.id.as_str())).into();
+            items.push(row);
+        }
+    }
+    let back = given.iter().find(|item| item.flag("back")).map(|item| item.raw().clone());
+    items.push(back.unwrap_or_else(|| json!({ "id": "settings_back", "type": "button", "text": word("back"), "back": true })));
+    if spec.screens.contains_key(CREDITS) {
+        items.push(json!({ "id": "settings_credits", "type": "button", "text": word("credits"), "small": true, "host": true }));
+    }
+    let title = old.map(|screen| screen.title.clone()).filter(|title| !title.is_empty()).unwrap_or(word("settings").into());
+    let see_through = old.is_some_and(|screen| screen.see_through);
+    Screen { see_through, ..Screen::plain(&title, TABS, items.iter().filter_map(Entry::make).collect()) }
+}
+
+fn word_or_none(name: &str) -> &'static str {
+    if crate::words::knows(name) { word(name) } else { "" }
+}
+
+/// Left and right stay in their row on this page: from group to group, and between the two buttons at its foot.
+pub(crate) fn beside(from: &Hot, places: &[Hot], steer: IVec2) -> Vec<Hot> {
+    let on_the_page = places.iter().any(|hot| hot.id == GROUPS);
+    let same_row = |hot: &&Hot| (hot.rect.center().y - from.rect.center().y).abs() < 2.0;
+    places.iter().filter(|hot| !on_the_page || steer.x == 0 || same_row(hot)).cloned().collect()
+}
+
+/// With keys one walks along the groups and each of them opens at once. Whoever comes back up from the lines is on the open one.
+pub(crate) fn along_the_groups(hud: &mut Hud, from: &Hot, places: &[Hot]) -> Option<HudClick> {
+    let to = places.iter().find(|hot| hot.place == Some(hud.focus) && hot.id == GROUPS)?;
+    let open = hud.chosen(GROUPS);
+    if from.id != GROUPS {
+        hud.focus = places.iter().find(|hot| hot.id == GROUPS && hot.value == open).and_then(|hot| hot.place).unwrap_or(hud.focus);
+        return None;
+    }
+    (to.value != open).then(|| {
+        hud.choose(GROUPS, to.value.clone());
+        HudClick { id: GROUPS.into(), value: to.value.clone() }
+    })
+}
+
+// ---------------------------------------------------------------------------
+// How they look
+// ---------------------------------------------------------------------------
+
+const WIDE: f32 = 1060.0;
+const EDGE: f32 = 48.0;
+const TAB: f32 = 62.0;
+const ROW: f32 = 66.0;
+const ROW_GAP: f32 = 10.0;
+/// The page keeps its size from group to group, and is never lower than so many lines.
+const FEWEST: usize = 4;
+/// Under the lines stands in a few words what the one does on which the player is.
+const HELP: f32 = 62.0;
+const FOOT: f32 = 62.0;
+
+/// The page of settings: the groups on top, below them the few lines of the open one.
+pub(crate) fn tabs_screen(sheet: &mut Sheet, hud: &Hud, name: &str, screen: &Screen, words: &Words) {
+    let [top_pad, _, bottom_pad, _] = sheet.padding();
+    let usual = State::default();
+    let state = |item: &Entry| hud.states.get(&item.id).unwrap_or(&usual).clone();
+    let count = |group: &str| screen.items.iter().filter(|item| item.word("group") == group).count();
+    let most = screen.items.iter().map(|item| item.word("group")).filter(|group| !group.is_empty()).map(|group| count(&group)).max().unwrap_or(0).max(FEWEST);
+    let title = fitting(sheet, &words.title, 48.0, WIDE - 2.0 * EDGE - 32.0);
+    let lines_high = most as f32 * (ROW + ROW_GAP) - ROW_GAP;
+    let high = top_pad + bottom_pad + 36.0 + title.size + 34.0 + TAB + 26.0 + lines_high + HELP + FOOT;
+    let plate = Rect::from_center_size(sheet.size / 2.0, Vec2::new(WIDE, high));
+    sheet.begin(name, "screen", Anchor::new(0, 0), plate);
+    sheet.plate(plate, sheet.color("line"));
+    let (left, room) = (plate.min.x + EDGE, WIDE - 2.0 * EDGE);
+    let mut y = head_of_page(sheet, left, plate.min.y + top_pad + 18.0, room, words, title);
+    let mut place = 0;
+    let mut said = String::new();
+    let end = plate.max.y - bottom_pad - 18.0 - FOOT;
+    for item in screen.items.iter().filter(|item| !item.away) {
+        let here = (place..place + item.places()).contains(&hud.focus);
+        if item.id == GROUPS {
+            groups(sheet, hud, item, boxed(left, y, room, TAB), place);
+            place += item.places();
+            y += TAB + 26.0;
+        } else if !item.word("group").is_empty() {
+            // A button is as wide as its words need, the lines go all the way across.
+            let wide = if item.kind == Kind::Button { room * 0.62 } else { room };
+            paint_item(sheet, hud, item, &state(item), boxed(left, y, wide, ROW), &mut place, item.kind == Kind::Button);
+            y += ROW + ROW_GAP;
+            said = if here { state(item).note.clone().unwrap_or_else(|| item.word("line")) } else { said };
+        } else if item.flag("small") {
+            small_button(sheet, item, left + room, end + FOOT / 2.0, here, place);
+            place += 1;
+        } else {
+            paint_item(sheet, hud, item, &state(item), boxed(left, end, 300.0, FOOT), &mut place, false);
+        }
+    }
+    sheet.begin("settings_line", "text", Anchor::new(0, 0), boxed(left, end - HELP, room, HELP));
+    sheet.stand_on(Some((sheet.color("panel"), 0.9)));
+    // That a choice could not be saved is more important than what the line does.
+    let (said, tone) = if words.line.is_empty() { (said, sheet.color("muted")) } else { (words.line.clone(), sheet.color("text")) };
+    let pen = Pen::new(BODY, tone).room(room - 36.0);
+    sheet.write_around(left + 18.0, end - HELP / 2.0 - 4.0, &said, pen);
+}
+
+/// The names of the groups beside each other; the open one is filled.
+fn groups(sheet: &mut Sheet, hud: &Hud, item: &Entry, rect: Rect, first: usize) {
+    let (all, open) = (item.options(), hud.chosen(&item.id));
+    let pen = Pen { caps: sheet.skin.caps, spacing: sheet.skin.spacing * 0.7, ..Pen::new(24.0, sheet.color("text")).bold() };
+    let words: Vec<f32> = all.iter().map(|group| sheet.width(&group.name, pen)).collect();
+    let apart = 10.0;
+    let free = rect.width() - words.iter().sum::<f32>() - apart * all.len().saturating_sub(1) as f32;
+    // The signs only where all of them find room.
+    let signs = all.iter().all(|group| !group.icon.is_empty()) && free > all.len() as f32 * 84.0;
+    let more = free / all.len().max(1) as f32;
+    let (panel, accent, line) = (sheet.color("panel"), sheet.color("accent"), sheet.color("line"));
+    sheet.begin(&item.id, item.kind.name(), Anchor::new(0, 0), rect);
+    let mut x = rect.min.x;
+    for (number, (group, words)) in all.iter().zip(&words).enumerate() {
+        let tab = boxed(x, rect.min.y, words + more, rect.height());
+        x = tab.max.x + apart;
+        let (is_open, focused) = (group.name == open, hud.focus == first + number);
+        let ground = if is_open { accent } else { crate::hud_paint::mix(panel, sheet.color("text"), 0.07) };
+        let rim = match (focused, is_open) {
+            (true, _) => crate::hud_paint::mix(accent, Srgba::WHITE, 0.55),
+            (_, true) => accent,
+            _ => line,
+        };
+        sheet.tile(tab, ground, rim, if focused { 4.0 } else { 2.0 }, 12.0);
+        let ink = sheet.readable_on(ground);
+        let before = sheet.stand_on(Some((ground, 1.0)));
+        let shift = if signs { 21.0 } else { 0.0 };
+        if signs {
+            sheet.icon(&group.icon, square(tab.center().x - words / 2.0 - 10.0, tab.center().y, 30.0), ink);
+        }
+        sheet.write(tab.center().x + shift, tab.center().y, &group.name, Pen { color: ink, ..pen.center().room(tab.width() - 16.0) });
+        sheet.stand_on(before);
+        sheet.hot(tab, &item.id, &group.name, Kind::Choice, false, Some(first + number));
+    }
+}
+
+/// A quiet word at the foot of the page that can be pressed.
+fn small_button(sheet: &mut Sheet, item: &Entry, right: f32, y: f32, focused: bool, place: usize) {
+    let pen = Pen::new(BODY, sheet.color(if focused { "text" } else { "muted" }));
+    let text = item.word("text");
+    let wide = sheet.width(&text, pen) + 40.0;
+    let rect = boxed(right - wide, y - 23.0, wide, 46.0);
+    sheet.begin(&item.id, item.kind.name(), Anchor::new(0, 0), rect);
+    sheet.stand_on(Some((sheet.color("panel"), 0.9)));
+    if focused {
+        row_ground(sheet, rect, true);
+    }
+    sheet.write(rect.center().x, y, &text, pen.center());
+    sheet.fill(boxed(rect.min.x + 20.0, y + 15.0, wide - 40.0, 1.5), sheet.color("line"), 0.0);
+    sheet.hot(rect, &item.id, "", item.kind, false, Some(place));
+}
+
+const LIST_WIDE: f32 = 980.0;
+const LIST_ROW: f32 = 54.0;
+
+/// A long list: as many rows as find room, the wheel, the arrows and a gamepad roll it on.
+pub(crate) fn roll_screen(sheet: &mut Sheet, hud: &Hud, name: &str, screen: &Screen, words: &Words) {
+    let [top_pad, _, bottom_pad, _] = sheet.padding();
+    let room = LIST_WIDE - 2.0 * EDGE;
+    let usual = State::default();
+    let state = |item: &Entry| hud.states.get(&item.id).unwrap_or(&usual).clone();
+    let title = fitting(sheet, &words.title, 48.0, room - 32.0);
+    let rows: Vec<&Entry> = screen.items.iter().filter(|item| item.places() == 0).collect();
+    let key_wide = rows.iter().filter(|item| item.kind == Kind::Stat).map(|item| sheet.key_width(&hud.stat(item, &state(item)))).fold(0.0, f32::max);
+    let text = |item: &Entry| state(item).text.unwrap_or_else(|| item.word("text"));
+    let body = Pen::new(24.0, sheet.color("text")).room(room - 30.0);
+    let heights: Vec<f32> = rows.iter().map(|item| match item.kind {
+        Kind::Stat => LIST_ROW,
+        _ if item.flag("head") => LIST_ROW + 8.0,
+        _ => sheet.letters(false).lines(&text(item), sheet.real_size(24.0), room - 30.0, 6).0.len() as f32 * sheet.real_size(24.0) * 1.35 + 8.0,
+    }).collect();
+    let around = top_pad + bottom_pad + 36.0 + title.size + 34.0 + 28.0 + FOOT;
+    let whole: f32 = heights.iter().sum();
+    let view = whole.min(sheet.size.y - around - 150.0);
+    // The last row that may stand on top: from there on the rest fits.
+    let fits_from = |first: usize| heights[first..].iter().sum::<f32>() <= view + 0.5;
+    let last = (0..rows.len()).find(|first| fits_from(*first)).unwrap_or(0);
+    let first = hud.roll.min(last);
+    let plate = Rect::from_center_size(sheet.size / 2.0, Vec2::new(LIST_WIDE, around + view));
+    sheet.begin(name, "screen", Anchor::new(0, 0), plate);
+    sheet.plate(plate, sheet.color("line"));
+    let left = plate.min.x + EDGE;
+    let top = head_of_page(sheet, left, plate.min.y + top_pad + 18.0, room, words, title);
+    let mut y = top;
+    for (item, high) in rows.iter().zip(&heights).skip(first) {
+        if y + high > top + view + 0.5 {
+            break;
+        }
+        sheet.begin(&item.id, item.kind.name(), Anchor::new(0, 0), boxed(left, y, room - 30.0, *high));
+        sheet.stand_on(Some((sheet.color("panel"), 0.9)));
+        if item.kind == Kind::Stat {
+            let key = hud.stat(item, &state(item));
+            sheet.key(left + key_wide - sheet.key_width(&key), y + high / 2.0, &key);
+            sheet.write_around(left + key_wide + 26.0, y + high / 2.0, &item.word("text"), Pen { size: 24.0, ..body.room(room - 30.0 - key_wide - 26.0) });
+        } else if item.flag("head") {
+            let pen = Pen { caps: sheet.skin.caps, spacing: sheet.skin.spacing * 0.7, ..Pen::new(26.0, sheet.legible("accent")).bold() };
+            sheet.write(left, y + high - 24.0, &text(item), pen.room(room - 30.0));
+        } else {
+            sheet.paragraph(left, y, &text(item), body, 6);
+        }
+        y += high;
+    }
+    sheet.seen.roll = last;
+    if last > 0 {
+        let track = boxed(left + room - 10.0, top + 14.0, 8.0, view - 28.0);
+        let part = (view / whole).clamp(0.08, 1.0);
+        let at = track.min.y + (1.0 - part) * track.height() * first as f32 / last as f32;
+        sheet.fill(track, sheet.trough(), 4.0);
+        sheet.fill(boxed(track.min.x, at, 8.0, part * track.height()), sheet.color("accent"), 4.0);
+        // Small signs that there is more, above or below.
+        let faint = |more: bool| sheet.color("text").with_alpha(if more { 0.9 } else { 0.25 });
+        for (up, ink) in [(true, faint(first > 0)), (false, faint(first < last))] {
+            let middle = Vec2::new(track.center().x, if up { track.min.y - 16.0 } else { track.max.y + 16.0 });
+            let (tip, foot) = if up { (-5.0, 5.0) } else { (5.0, -5.0) };
+            for side in [-7.0, 7.0] {
+                let around = square(middle.x, middle.y, 20.0);
+                sheet.strokes(around, Strokes::new(Draw::Stroke, ink).p(10.0, 10.0 + tip, 10.0 + side, 10.0 + foot).q(3.0, 0.0, 0.0, 0.0));
+            }
+        }
+    }
+    let mut place = 0;
+    let mut x = left;
+    for item in screen.items.iter().filter(|item| item.places() > 0) {
+        paint_item(sheet, hud, item, &state(item), boxed(x, plate.max.y - bottom_pad - 18.0 - FOOT, 300.0, FOOT), &mut place, false);
+        x += 316.0;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::hud_menu::{control, Hands};
+    use crate::hud_skin::Skin;
+    use std::collections::BTreeMap;
+    use std::path::Path;
+
+    const PAGES: &str = r#"{"settings":{"view":true,"blood":false},"controls":[["Mouse","Look around"],["W","Walk"],["Space","Jump"]],
+        "icons":["sound","eye"],
+        "screens":{"main_menu":{"title":"T","items":[{"id":"start","type":"button","text":"Start"}]},
+        "pause":{"title":"Paused","items":[{"id":"resume","type":"button","text":"Resume","back":true},
+            {"id":"pause_settings","type":"button","text":"Settings"},{"id":"to_main_menu","type":"button","text":"Menu"}]},
+        "settings":{"title":"Settings","items":[{"id":"music_volume","type":"slider","text":"Music, softly","value":1.0},
+            {"id":"sfx","type":"toggle","text":"Sounds"},{"id":"rain","type":"toggle","text":"Rain today","value":true},
+            {"id":"settings_back","type":"button","text":"Back","back":true}]},
+        "credits":{"title":"Credits","items":[{"id":"credits_text","type":"text","text":"Models: many"},
+            {"id":"credits_back","type":"button","text":"Back","back":true}]}}}"#;
+
+    fn hud(pages: &str, change: impl Fn(&mut Offers)) -> Hud {
+        let spec = Spec::parse(pages).unwrap();
+        let mut offers = Offers::planned(&spec);
+        change(&mut offers);
+        let mut hud = Hud::default();
+        hud.begin(spec);
+        dress(&mut hud, &offers);
+        hud
+    }
+
+    fn ids(hud: &Hud, page: &str) -> Vec<String> {
+        hud.spec.as_ref().unwrap().screens[page].items.iter().filter(|item| !item.away).map(|item| item.id.clone()).collect()
+    }
+
+    fn draw(hud: &mut Hud, size: Vec2) {
+        let skin = Skin::read(Path::new("nowhere"), &BTreeMap::new());
+        let sheet = crate::hud_draw::paint(hud, &skin, size, 1.0, &[], &[]);
+        let (hots, seen) = (sheet.hots.clone(), sheet.seen);
+        (hud.hots, hud.seen) = (hots, seen);
+        for item in &hud.seen.widgets {
+            let screen = Rect { min: Vec2::splat(-0.5), max: size + 0.5 };
+            assert!(screen.contains(item.rect.min) && screen.contains(item.rect.max), "{} leaves the picture: {:?}", item.id, item.rect);
+        }
+        assert!(hud.seen.texts.iter().all(|text| !text.cut), "{:?}", hud.seen.texts.iter().filter(|text| text.cut).collect::<Vec<_>>());
+    }
+
+    fn steer(hud: &mut Hud, x: i32, y: i32) -> Vec<HudClick> {
+        control(hud, &Hands { steer: IVec2::new(x, y), ..default() })
+    }
+
+    #[test]
+    fn only_lines_that_do_something_here_are_on_the_page() {
+        let hud = hud(PAGES, |_| {});
+        assert_eq!(ids(&hud, PAGE), [GROUPS, "all_volume", "music_volume", "sound_volume", "settings_back", "settings_credits"]);
+        let page = &hud.spec.as_ref().unwrap().screens[PAGE];
+        let groups: Vec<String> = page.items[0].options().iter().map(|group| group.name.clone()).collect();
+        assert_eq!(groups, ["Sound", "Picture", "Controls", "Game"], "without something to erase there is no help");
+        let all: Vec<&str> = page.items.iter().map(|item| item.id.as_str()).collect();
+        assert!(all.contains(&"view_speed") && all.contains(&"rain") && !all.contains(&"picture_blood") && !all.contains(&"sfx"), "{all:?}");
+        assert!(!all.contains(&"speech_volume") && !all.contains(&ERASE));
+        assert_eq!(page.items.iter().find(|item| item.id == "music_volume").unwrap().word("text"), "Music, softly", "the game's own word");
+        // A game in which no mouse turns the view, for adults, with people who speak, and something it has kept.
+        let other = super::tests::hud(&PAGES.replace("\"view\":true,\"blood\":false", "\"view\":false,\"blood\":true"), |offers| {
+            (offers.speech, offers.surroundings, offers.progress) = (true, true, true);
+        });
+        let page = &other.spec.as_ref().unwrap().screens[PAGE];
+        let all: Vec<&str> = page.items.iter().map(|item| item.id.as_str()).collect();
+        assert!(["speech_volume", "surroundings_volume", "picture_blood", ERASE].iter().all(|id| all.contains(id)), "{all:?}");
+        assert!(!all.contains(&"view_speed") && !all.contains(&"view_upside_down"));
+        // Cards on a flat table: nothing shakes there, and no light can be too dark.
+        let flat = super::tests::hud(PAGES, |offers| offers.flat = true);
+        let lines = |hud: &Hud| hud.spec.as_ref().unwrap().screens[PAGE].items.iter().filter(|item| ["picture_brightness", "picture_shaking"].contains(&item.id.as_str())).count();
+        assert_eq!((lines(&flat), lines(&hud)), (0, 2));
+        // A silent game has nothing to set about sound.
+        let silent = super::tests::hud(PAGES, |offers| offers.sound = false);
+        assert_eq!(ids(&silent, PAGE)[1], "music_volume");
+        let silent = super::tests::hud(PAGES, |offers| (offers.sound, offers.music) = (false, false));
+        assert_eq!(ids(&silent, PAGE)[1], "full_screen");
+    }
+
+    /// Games made before had a slider for it, and their code turns the camera with it.
+    #[test]
+    fn what_the_code_of_a_game_does_already_is_not_there_twice() {
+        let old = PAGES.replace(r#"{"id":"rain","type":"toggle","text":"Rain today","value":true}"#,
+            r#"{"id":"camera_speed","type":"slider","text":"Camera","value":0.5},{"id":"invert_y","type":"toggle","text":"Invert"}"#);
+        let mut hud = hud(&old, |_| {});
+        for _ in 0..2 {
+            show_group(&mut hud, "Controls");
+            assert_eq!(ids(&hud, PAGE), [GROUPS, "view_upside_down", "camera_speed", "settings_controls", "settings_back", "settings_credits"]);
+            let offers = Offers::planned(hud.spec.as_ref().unwrap());
+            dress(&mut hud, &offers);
+        }
+        assert!(is_view_speed("mouse_sensitivity") && is_view_speed("look_speed") && !is_view_speed("game_speed") && !is_view_speed("camera_shake"));
+    }
+
+    #[test]
+    fn a_file_without_a_word_about_it_is_read_from_its_keys() {
+        for (key, what, turns) in [("Mouse", "Look around", true), ("Maus", "Umsehen", true), ("Move mouse", "Turn the camera", true),
+                                   ("Mouse", "Aim", false), ("Left mouse", "Look at a house", false), ("Q/E", "Turn the camera", false)] {
+            let spec = Spec::parse(&json!({ "controls": [[key, what]], "screens": {} }).to_string()).unwrap();
+            assert_eq!(Offers::planned(&spec).view, turns, "{key}: {what}");
+        }
+    }
+
+    #[test]
+    fn the_pause_shows_the_keys_and_the_long_lists_roll() {
+        let hud = hud(PAGES, |_| {});
+        assert_eq!(ids(&hud, PAUSE), ["resume", "pause_controls", "pause_settings", "to_main_menu"]);
+        let spec = hud.spec.as_ref().unwrap();
+        assert_eq!((spec.screens[KEYS].layout.as_str(), spec.screens[CREDITS].layout.as_str()), (ROLL, ROLL));
+        assert_eq!(hud.states["key_1"].text.as_deref(), Some("W"));
+        // A game that has a button for it already keeps that one, and one without keys gets none.
+        let own = PAGES.replace(r#""id":"pause_settings""#, r#""id":"open_help","type":"button","text":"Keys"},{"id":"pause_settings""#);
+        assert_eq!(ids(&super::tests::hud(&own, |_| {}), PAUSE), ["resume", "open_help", "pause_settings", "to_main_menu"]);
+        let none = PAGES.replace(r#"["Mouse","Look around"],["W","Walk"],["Space","Jump"]"#, "");
+        assert_eq!(ids(&super::tests::hud(&none, |_| {}), PAUSE), ["resume", "pause_settings", "to_main_menu"]);
+    }
+
+    /// With the arrows alone: along the groups, down into the lines, and up again onto the group that is open.
+    #[test]
+    fn it_can_be_used_with_keys_alone() {
+        let mut hud = hud(PAGES, |_| {});
+        hud.screen(PAGE);
+        let size = Vec2::new(1920.0, 1080.0);
+        let at = |hud: &Hud| hud.hots.iter().find(|hot| hot.place == Some(hud.focus)).map(|hot| (hot.id.clone(), hot.value.clone())).unwrap();
+        draw(&mut hud, size);
+        assert_eq!(at(&hud), (GROUPS.to_string(), "Sound".to_string()));
+        let clicks = steer(&mut hud, 1, 0);
+        assert_eq!(clicks, [HudClick { id: GROUPS.into(), value: "Picture".into() }]);
+        show_group(&mut hud, "Picture");
+        draw(&mut hud, size);
+        assert!(hud.hots.iter().any(|hot| hot.id == "picture_shaking") && !hud.hots.iter().any(|hot| hot.id == "music_volume"));
+        steer(&mut hud, 0, 1);
+        assert_eq!(at(&hud).0, "full_screen");
+        steer(&mut hud, 0, 1);
+        assert_eq!(at(&hud).0, "picture_brightness");
+        let clicks = steer(&mut hud, 1, 0);
+        assert!(clicks.len() == 1 && clicks[0].id == "picture_brightness" && clicks[0].number() > 0.5, "{clicks:?}");
+        steer(&mut hud, 0, -1);
+        steer(&mut hud, 0, -1);
+        assert_eq!(at(&hud), (GROUPS.to_string(), "Picture".to_string()), "not onto the group that happens to be above");
+        // All the way down stands "Back", and beside it the small line for the credits.
+        for _ in 0..5 {
+            steer(&mut hud, 0, 1);
+        }
+        assert_eq!(at(&hud).0, "settings_back");
+        steer(&mut hud, 1, 0);
+        assert_eq!(at(&hud).0, "settings_credits");
+        let clicks = control(&mut hud, &Hands { accept: true, ..default() });
+        assert_eq!(clicks[0].id, "settings_credits");
+    }
+
+    #[test]
+    fn a_long_list_rolls_and_stops_at_its_end() {
+        let mut document: Value = serde_json::from_str(PAGES).unwrap();
+        document["controls"] = (0..40).map(|number| json!([format!("F{number}"), format!("Does the thing with the number {number}")])).collect();
+        let mut hud = hud(&document.to_string(), |_| {});
+        for size in [Vec2::new(1920.0, 1080.0), Vec2::new(1440.0, 810.0)] {
+            hud.screen(KEYS);
+            draw(&mut hud, size);
+            let last = hud.seen.roll;
+            assert!(last > 10 && last < 40, "{last}");
+            let shown = |hud: &Hud, name: &str| hud.seen.widgets.iter().any(|widget| widget.id == name);
+            assert!(shown(&hud, "key_0") && !shown(&hud, "key_39"));
+            steer(&mut hud, 0, 1);
+            control(&mut hud, &Hands { wheel: 2, ..default() });
+            assert_eq!(hud.roll, 5);
+            control(&mut hud, &Hands { wheel: 90, ..default() });
+            draw(&mut hud, size);
+            assert_eq!(hud.roll, last);
+            assert!(shown(&hud, "key_39") && !shown(&hud, "key_0"));
+            control(&mut hud, &Hands { wheel: -90, ..default() });
+            assert_eq!(hud.roll, 0);
+            // The button is always there, and Enter presses it.
+            assert_eq!(control(&mut hud, &Hands { accept: true, ..default() })[0].id, "controls_back");
+        }
+        // A short one does not roll: the arrows are free.
+        let mut short = super::tests::hud(PAGES, |_| {});
+        short.screen(KEYS);
+        draw(&mut short, Vec2::new(1920.0, 1080.0));
+        assert_eq!(short.seen.roll, 0);
+    }
+
+    /// In both languages, with every line there can be, at the size of a small window and of a large one.
+    #[test]
+    fn every_group_fits_its_plate() {
+        for language in ["en", "de"] {
+            let mut document: Value = serde_json::from_str(PAGES).unwrap();
+            document["language"] = language.into();
+            document["settings"]["blood"] = true.into();
+            let spec = Spec::parse(&document.to_string()).unwrap();
+            crate::words::in_language(&spec, || {
+                let mut hud = hud(&document.to_string(), |offers| (offers.speech, offers.surroundings, offers.progress) = (true, true, true));
+                let groups: Vec<String> = hud.entry(GROUPS).unwrap().options().iter().map(|group| group.name.clone()).collect();
+                assert_eq!(groups.len(), 5);
+                for size in [Vec2::new(1920.0, 1080.0), Vec2::new(1440.0, 1080.0), Vec2::new(1920.0, 810.0)] {
+                    for group in &groups {
+                        hud.screen(PAGE);
+                        show_group(&mut hud, group);
+                        draw(&mut hud, size);
+                        assert!(hud.seen.widgets.iter().any(|widget| widget.id == "settings_back"));
+                    }
+                }
+            });
+        }
+    }
+
+    #[test]
+    fn choices_are_heard_line_by_line_and_nonsense_is_not() {
+        let mut now = Choices::default();
+        assert!(now.hear("music_volume", "0.30") && now.hear("picture_blood", "off") && now.hear("view_speed", "7"));
+        assert_eq!((now.get("music_volume"), now.on("picture_blood"), now.get("view_speed")), (0.3, false, 1.0));
+        for (id, value) in [("music_volume", ""), ("music_volume", "on"), ("music_volume", "inf"), ("picture_blood", "0.4"), ("rain", "on")] {
+            assert!(!now.hear(id, value), "{id} {value}");
+        }
+        assert_eq!(Choices::read(&now.write()), now);
+        let names: std::collections::BTreeSet<&str> = LINES.iter().map(|line| line.id).collect();
+        assert_eq!(names.len(), LINES.len());
+        assert!(LINES.iter().all(|line| crate::words::knows(line.word)));
+        assert!(LINES.iter().filter(|line| line.group == Group::Sound).all(|line| line.usual < 0.9), "nobody is frightened by the first start");
+    }
+}

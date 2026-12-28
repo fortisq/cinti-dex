@@ -1,0 +1,1453 @@
+//! Films the running game without a visible window: every frame is one exact game step,
+//! drawn into a picture and written as frame-00001.png, frame-00002.png and so on.
+//!
+//! --film-out DIR --film-kind fly|play --film-frames N --film-fps F [--film-size 1920x1080]
+//! [--film-actions FILE]  (lines "seconds action", given to the game as if a player did them)
+//! [--film-shots FILE]  several pieces of one run, a JSON list of {"from": second, "frames": how many, "view": "game" (as
+//! the player sees it), "clean" (the same without the panels), "near" (a camera beside "at": [x, y, z], where something of
+//! "size" metres happens) or "fly"}. "way": [[second of the shot, x, y, z], ...] is where somebody goes whom a "near" camera
+//! accompanies. "crowd": [[second of the shot, [[x, y, z, half width, half height, half length, turn], ...]], ...] says who
+//! will be where. Both come from a rehearsal: the cameras of the film keep clear of them. In between the game goes on unseen. The pictures of the first shot are
+//! take-01/frame-00001.png and on, those of the second take-02/frame-00001.png. "looks": [[x, y, z, ahead x, y, z, angle, metres], ...] is how
+//! the game's own camera looked at its world in the rehearsal: by that views.rs knows a room from a battlefield. "cut": the second of
+//! the shot at which another film begins. "turn": 1 = another flight than the one before. "show": ["role", ...] what it should show.
+//! [--film-until SECOND]  the game goes on until then; with --film-frames 0 it is only watched and nothing is drawn.
+//!
+//! What happens meanwhile is written down beside the pictures by witness.rs, also for a game that knows nothing of it.
+
+use bevy::app::RunFixedMainLoop;
+use bevy::camera::{primitives::Aabb, visibility::VisibilitySystems, CameraUpdateSystems, ImageRenderTarget, RenderTarget};
+use bevy::ecs::schedule::{Schedule, Schedules, SingleThreadedExecutor};
+use bevy::ecs::system::SystemParam;
+use bevy::light::NotShadowCaster;
+use bevy::prelude::*;
+use bevy::render::render_resource::{PollType, TextureFormat};
+use bevy::render::renderer::RenderDevice;
+use bevy::render::view::screenshot::{Screenshot, ScreenshotCaptured};
+use bevy::render::{Render, RenderApp, RenderSystems};
+use bevy::time::TimeUpdateStrategy;
+use bevy::ui::IsDefaultUiCamera;
+use bevy::window::{PresentMode, PrimaryWindow, WindowRef};
+use std::f32::consts::TAU;
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::mpsc::{sync_channel, Receiver, SyncSender};
+use std::sync::{Arc, Mutex};
+use std::{fs, path::PathBuf, thread, time::{Duration, Instant}};
+
+use crate::actors::{model, DexAssets, DexNumber};
+use crate::look::DexSky;
+use crate::scene::{DexActor, DexGround, MODELS};
+use crate::actors::{DexModelIndex, DexTextured};
+use crate::land::{ground_height, Road};
+use crate::look::DexAir;
+use crate::moves::{DexAct, Fallen};
+use crate::views::{habit, is_small, Look, Place, Stage, Views, HIDDEN, LENS};
+use crate::witness::BUILT;
+use crate::witness::{self, Witness};
+use crate::{deliver, number, value, DexInput, DexPlaytest};
+
+/// A fly-through starts after the game has run this long, so the world is already alive.
+const FLY_PREROLL_SECONDS: f32 = 4.0;
+/// And at most this much longer, until everybody has taken his place and nobody stands inside somebody else.
+const FLY_WAITS_SECONDS: f32 = 10.0;
+/// Nobody has taken his place earlier than this.
+const SETTLES_SECONDS: f32 = 1.5;
+/// A camera of the film looks for so many frames before the first picture is taken.
+const WARM_FRAMES: u32 = 8;
+/// Between two shots nothing is drawn, that is much faster. So long before the next one it begins again: light, exposure
+/// and smooth edges need some frames until they are right.
+const DRAWN_BEFORE_SECONDS: f32 = 0.6;
+const WRITERS: usize = 6;
+const FRAMES_IN_MEMORY: usize = 12;
+/// A game that fell over and has not moved for so long will not get up again.
+const FELL_OVER_SECONDS: u64 = 15;
+
+/// So many frames the game has to build its world. Then it stands still until everything is
+/// loaded: how long that takes is different every time, and a film made twice is the same film.
+const FRAMES_TO_BUILD: u32 = 3;
+/// What the clock of the game shows when a film begins.
+const CLOCK_AT_START: Duration = Duration::from_millis(100);
+
+/// The game while its models load: its systems are laid aside, and its clock stands still. Before that,
+/// while the game builds its world, what brings the models in is laid aside.
+#[derive(Resource, Default)]
+struct Held {
+    frames: u32,
+    schedules: Vec<Schedule>,
+}
+
+/// Tells game code that nobody plays: DEX films or photographs the game.
+#[derive(Resource, Default)]
+pub struct DexFilm {
+    /// True while DEX films or photographs: skip title screens and show the action.
+    pub filming: bool,
+    /// Optional: where the most interesting place is. Otherwise the host looks for it.
+    pub focus: Option<Vec3>,
+    /// Optional: how many metres around the focus are worth seeing.
+    pub radius: Option<f32>,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Kind {
+    Fly,
+    Play,
+}
+
+/// Whose eyes a shot is seen with.
+#[derive(Clone, Copy, PartialEq, Debug, Default)]
+enum View {
+    #[default]
+    Game,
+    /// The game's own camera without the panels of the screen.
+    Clean,
+    /// A camera beside the place where something happens.
+    Near,
+    Fly,
+}
+
+impl View {
+    fn named(name: &str) -> Self {
+        match name {
+            "clean" => View::Clean,
+            "near" => View::Near,
+            "fly" => View::Fly,
+            _ => View::Game,
+        }
+    }
+
+    /// The film looks with a camera of its own.
+    fn own(self) -> bool {
+        matches!(self, View::Near | View::Fly)
+    }
+}
+
+/// Who is where at a second of a shot. A rehearsal has seen it, so a camera can stand where nobody is going to be in the way.
+pub(crate) type Crowd = Vec<(f32, Vec<Block>)>;
+
+/// One piece of a film: from this second on so many frames.
+#[derive(Clone, PartialEq, Debug, Default)]
+struct Shot {
+    from: f32,
+    frames: u32,
+    view: View,
+    at: Vec3,
+    size: f32,
+    way: Vec<(f32, Vec3)>,
+    crowd: Crowd,
+    looks: Vec<Look>,
+    cut: f32,
+    turn: u32,
+    show: Vec<String>,
+}
+
+pub struct FilmPlan {
+    out: PathBuf,
+    kind: Kind,
+    /// All shots together.
+    frames: u32,
+    fps: f32,
+    pub size: UVec2,
+    preroll: f32,
+    actions: Vec<(f32, String)>,
+    shots: Vec<Shot>,
+    /// Every shot has a folder of its own.
+    apart: bool,
+    until: f32,
+}
+
+/// Reads the film arguments; `None` when no film is asked for.
+pub fn plan(args: &[String]) -> Option<FilmPlan> {
+    let out = PathBuf::from(value(args, "--film-out")?);
+    let kind = if value(args, "--film-kind") == Some("play") { Kind::Play } else { Kind::Fly };
+    let size = value(args, "--film-size")
+        .and_then(|text| text.split_once('x'))
+        .and_then(|(width, height)| Some(UVec2::new(width.parse().ok()?, height.parse().ok()?)))
+        .unwrap_or(UVec2::new(1920, 1080))
+        .clamp(UVec2::splat(64), UVec2::splat(4096));
+    let preroll = if kind == Kind::Fly { FLY_PREROLL_SECONDS } else { 0.0 };
+    let actions = value(args, "--film-actions")
+        .and_then(|path| fs::read_to_string(path).ok())
+        .map(|text| parse_actions(&text))
+        .unwrap_or_default();
+    let until = number(args, "--film-until", 0.0f32).clamp(0.0, 1200.0);
+    let frames = number(args, "--film-frames", 300u32).clamp(u32::from(until <= 0.0), 20_000);
+    let shots = value(args, "--film-shots").and_then(|path| fs::read_to_string(path).ok())
+        .map(|text| parse_shots(&text)).filter(|shots| !shots.is_empty());
+    let apart = shots.is_some();
+    let shots = shots.unwrap_or_else(|| {
+            let view = if kind == Kind::Play { View::Game } else { View::Fly };
+            vec![Shot { frames, view, ..default() }]
+        });
+    let shots: Vec<Shot> = shots.into_iter().filter(|shot| shot.frames > 0).collect();
+    Some(FilmPlan {
+        out,
+        kind,
+        frames: shots.iter().map(|shot| shot.frames).sum(),
+        fps: number(args, "--film-fps", 30.0f32).clamp(1.0, 120.0),
+        size,
+        preroll: number(args, "--film-preroll", preroll).clamp(0.0, 600.0),
+        actions,
+        shots,
+        apart,
+        until,
+    })
+}
+
+fn parse_shots(text: &str) -> Vec<Shot> {
+    let all: Vec<serde_json::Value> = serde_json::from_str(text).unwrap_or_default();
+    let mut shots: Vec<Shot> = all.iter().map(|one| {
+        let number = |name: &str| one[name].as_f64().unwrap_or(0.0) as f32;
+        let at: Vec<f32> = one["at"].as_array().into_iter().flatten().filter_map(|part| Some(part.as_f64()? as f32)).collect();
+        Shot {
+            from: number("from").max(0.0),
+            frames: (one["frames"].as_u64().unwrap_or(0) as u32).min(20_000),
+            view: View::named(one["view"].as_str().unwrap_or_default()),
+            at: if let [x, y, z] = at[..] { Vec3::new(x, y, z) } else { Vec3::ZERO },
+            size: number("size"),
+            way: one["way"].as_array().into_iter().flatten().filter_map(|then| {
+                let part = |number: usize| Some(then[number].as_f64()? as f32);
+                Some((part(0)?, Vec3::new(part(1)?, part(2)?, part(3)?)))
+            }).collect(),
+            crowd: one["crowd"].as_array().into_iter().flatten().filter_map(|then| {
+                let blocks = then[1].as_array()?.iter().filter_map(|row| {
+                    let row: Vec<f32> = row.as_array()?.iter().filter_map(|part| Some(part.as_f64()? as f32)).collect();
+                    let [x, y, z, wide, high, long, turn, ..] = row[..] else { return None; };
+                    Some(Block { middle: Vec3::new(x, y, z), half: Vec3::new(wide, high, long), turn, who: row.get(7).map_or(0, |who| *who as u32) })
+                });
+                Some((then[0].as_f64()? as f32, blocks.collect()))
+            }).collect(),
+            looks: one["looks"].as_array().into_iter().flatten().filter_map(|row| {
+                Look::read(&row.as_array()?.iter().filter_map(|part| Some(part.as_f64()? as f32)).collect::<Vec<f32>>())
+            }).collect(),
+            cut: number("cut").max(0.0),
+            turn: number("turn").clamp(0.0, 4.0) as u32,
+            show: one["show"].as_array().into_iter().flatten().filter_map(|role| Some(role.as_str()?.to_lowercase())).collect(),
+        }
+    }).collect();
+    shots.sort_by(|a, b| a.from.total_cmp(&b.from));
+    shots
+}
+
+fn parse_actions(text: &str) -> Vec<(f32, String)> {
+    let mut actions: Vec<(f32, String)> = text
+        .lines()
+        .filter_map(|line| {
+            let (seconds, action) = line.trim().split_once(char::is_whitespace)?;
+            Some((seconds.parse().ok()?, action.trim().to_string()))
+        })
+        .collect();
+    actions.sort_by(|a, b| a.0.total_cmp(&b.0));
+    actions
+}
+
+struct Frame {
+    number: u32,
+    path: PathBuf,
+    image: Image,
+}
+
+#[derive(Resource)]
+struct Film {
+    plan: FilmPlan,
+    target: Handle<Image>,
+    to_writers: SyncSender<Frame>,
+    written: Arc<AtomicU32>,
+    failed: Arc<AtomicU32>,
+    clock: f32,
+    taken: u32,
+    acted: usize,
+    path: Option<FlyPath>,
+    near: Option<NearPath>,
+    views: Option<Views>,
+    /// What each shot was filmed with, for film.json: which flight it was and what its views show.
+    flights: Vec<serde_json::Value>,
+    /// So many shots are written down already, for the case that the game breaks off later.
+    noted: usize,
+    /// Which shot comes next or is being taken, and how many of its frames there are.
+    shot: usize,
+    shot_taken: u32,
+    /// The camera of the shot looks already; so many frames later the first picture is taken.
+    running: bool,
+    warm: u32,
+    /// At which second every shot really began.
+    began: Vec<f32>,
+    /// The film's own camera looks in this frame.
+    eye_open: bool,
+    /// The panels of the screen are to be taken away, and they are.
+    hide: bool,
+    bare: bool,
+    /// The cameras that would have drawn a frame nobody needs.
+    resting: Vec<Entity>,
+    /// Since when everybody stands in his place.
+    settled: Option<f32>,
+}
+
+impl Film {
+    fn now(&self) -> f32 {
+        self.clock - self.plan.preroll
+    }
+
+    /// Whose eyes this frame is seen with.
+    fn view(&self) -> View {
+        self.plan.shots.get(self.shot).filter(|_| self.running).map_or(View::Game, |shot| shot.view)
+    }
+}
+
+#[derive(Component)]
+pub(crate) struct FilmCamera;
+
+/// Frames of the game so far.
+static ALIVE: AtomicU32 = AtomicU32::new(0);
+
+/// When a game falls over in the middle, the engine can wait for itself for ever while it clears up. Nobody sits in front of a
+/// film to close it, so it ends by itself. When something falls over beside the game and the game goes on, it may go on.
+fn end_when_it_falls_over(patience: Duration) {
+    let before = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |fault| {
+        before(fault);
+        thread::spawn(move || {
+            let seen = ALIVE.load(Ordering::SeqCst);
+            thread::sleep(patience);
+            if ALIVE.load(Ordering::SeqCst) == seen {
+                std::process::exit(101);
+            }
+        });
+    }));
+}
+
+pub fn plugin(app: &mut App, plan: Option<FilmPlan>, unattended: bool) {
+    app.insert_resource(DexFilm { filming: unattended, ..default() });
+    let Some(plan) = plan else { return; };
+    fs::create_dir_all(&plan.out).expect("make the film folder");
+    end_when_it_falls_over(Duration::from_secs(FELL_OVER_SECONDS));
+    let target = app.world_mut().resource_mut::<Assets<Image>>().add(Image::new_target_texture(
+        plan.size.x, plan.size.y, TextureFormat::Rgba8UnormSrgb, None));
+    let (to_writers, frames) = sync_channel(FRAMES_IN_MEMORY);
+    let (written, failed) = (Arc::new(AtomicU32::new(0)), Arc::new(AtomicU32::new(0)));
+    start_writers(frames, &written, &failed);
+    let step = Duration::from_secs_f64(1.0 / f64::from(plan.fps));
+    app.world_mut().resource_mut::<crate::sound::Reel>().out = Some(plan.out.clone());
+    app.init_resource::<Held>()
+        .add_systems(PreUpdate, hold_game.after(crate::finish_loading));
+    app.insert_resource(TimeUpdateStrategy::ManualDuration(step))
+        .insert_resource(Film {
+            plan, target, to_writers, written, failed, clock: 0.0, taken: 0, acted: 0, path: None, near: None, views: None, flights: Vec::new(), noted: 0,
+            shot: 0, shot_taken: 0, running: false, warm: 0, began: Vec::new(), eye_open: false, hide: false, bare: false, resting: Vec::new(), settled: None,
+        })
+        .add_systems(PreStartup, prepare_window)
+        // Before flow.rs hears of it, or the game empties its inbox first and nobody presses the pause of the round.
+        .add_systems(PreUpdate, replay_actions.after(crate::finish_loading).before(crate::hud_draw::read_hands))
+        .add_systems(PostUpdate, (begin_shots, open_eye, aim_cameras, take_frame).chain()
+            .before(TransformSystems::Propagate)
+            .before(CameraUpdateSystems))
+        .add_systems(PostUpdate, (show_panels.before(VisibilitySystems::VisibilityPropagate),
+                                  hide_panels.after(VisibilitySystems::VisibilityPropagate)))
+        .add_systems(First, (draw_again, || { ALIVE.fetch_add(1, Ordering::SeqCst); }))
+        .add_systems(Last, (rest_cameras.after(witness::look), finish_film));
+    if let Some(drawing) = app.get_sub_app_mut(RenderApp) {
+        drawing.add_systems(Render, wait_for_the_card.in_set(RenderSystems::Cleanup));
+    }
+    witness::plugin(app);
+}
+
+/// Every picture is eight megabytes on the card and eight in the memory until it is read back. Nobody sees this window, so
+/// nothing else keeps the game from running ahead of the card: a card table took five gigabytes in two minutes, and when there
+/// was no more the engine ended the game in the middle of the film.
+fn wait_for_the_card(card: Res<RenderDevice>) {
+    let _ = card.poll(PollType::wait_indefinitely());
+}
+
+/// It was there when the film began.
+#[derive(Component)]
+struct FromTheStart;
+
+/// Queries go through things in the order in which they got their components, and those came with
+/// the models: whichever was loaded first. Here all move once more, in the order they were spawned.
+fn line_up(world: &mut World) {
+    let mut actors: Vec<(u32, Entity)> = world.query::<(&DexNumber, Entity)>().iter(world)
+        .map(|(number, actor)| (number.0, actor)).collect();
+    actors.sort_unstable();
+    let mut next: Vec<Entity> = actors.into_iter().rev().map(|(_, actor)| actor).collect();
+    while let Some(entity) = next.pop() {
+        if world.get::<FromTheStart>(entity).is_some() {
+            continue;
+        }
+        if let Some(parts) = world.get::<Children>(entity) {
+            next.extend(parts.iter().rev());
+        }
+        if let Ok(mut entity) = world.get_entity_mut(entity) {
+            entity.insert(FromTheStart);
+        }
+    }
+}
+
+/// One system after the other, always in the same order, also in what the game does when a phase begins.
+/// Called when the game has added everything.
+pub fn in_a_row(app: &mut App) {
+    if !app.world().contains_resource::<Film>() {
+        return;
+    }
+    for (_, schedule) in app.world_mut().resource_mut::<Schedules>().iter_mut() {
+        schedule.set_executor(SingleThreadedExecutor::new());
+    }
+}
+
+/// Lays the game aside while its models load and starts it with a clock that always shows the
+/// same time then.
+fn hold_game(world: &mut World) {
+    let ready = world.resource::<DexAssets>().ready;
+    let mut held = world.resource_mut::<Held>();
+    held.frames += 1;
+    if !ready {
+        if held.frames == 1 {
+            // A model that is loaded quickly does not come yet: queries ask those who have theirs first or last,
+            // and the game already throws its dice.
+            let models = world.resource_mut::<Schedules>().remove(SpawnScene);
+            world.resource_mut::<Held>().schedules.extend(models);
+        } else if held.frames == FRAMES_TO_BUILD + 1 {
+            let models = std::mem::take(&mut held.schedules);
+            let mut all = world.resource_mut::<Schedules>();
+            for schedule in models {
+                all.insert(schedule);
+            }
+            let away: Vec<Schedule> = [all.remove(Update), all.remove(RunFixedMainLoop)].into_iter().flatten().collect();
+            world.resource_mut::<Held>().schedules = away;
+            world.resource_mut::<Time<Virtual>>().pause();
+        }
+        return;
+    }
+    let held = std::mem::take(&mut held.schedules);
+    if held.is_empty() {
+        return;
+    }
+    line_up(world);
+    for schedule in held {
+        world.resource_mut::<Schedules>().insert(schedule);
+    }
+    let step = match world.resource::<TimeUpdateStrategy>() {
+        TimeUpdateStrategy::ManualDuration(step) => *step,
+        _ => CLOCK_AT_START,
+    };
+    let mut clock = Time::<Virtual>::default();
+    clock.advance_by(CLOCK_AT_START.saturating_sub(step));
+    clock.advance_by(step);
+    world.insert_resource(clock.as_generic());
+    world.insert_resource(clock);
+    let mut real = Time::<Real>::new(Instant::now());
+    // The first step only starts this clock; the next one counts.
+    real.update_with_duration(step);
+    real.update_with_duration(CLOCK_AT_START);
+    world.insert_resource(real);
+    let fixed = Time::<Fixed>::from_duration(world.resource::<Time<Fixed>>().timestep());
+    world.insert_resource(fixed);
+}
+
+/// Writing a picture takes longer than drawing it, so several threads share the work.
+/// When they fall behind, the channel fills up and the game waits: no frame is skipped.
+fn start_writers(frames: Receiver<Frame>, written: &Arc<AtomicU32>, failed: &Arc<AtomicU32>) {
+    let frames = Arc::new(Mutex::new(frames));
+    for _ in 0..WRITERS {
+        let (frames, written, failed) = (frames.clone(), written.clone(), failed.clone());
+        thread::spawn(move || loop {
+            let next = frames.lock().unwrap().recv();
+            let Ok(Frame { number, path, image }) = next else { return; };
+            witness::picture(number, image.data.as_deref().unwrap_or_default());
+            let saved = image.try_into_dynamic().map_err(|error| error.to_string())
+                .and_then(|image| image.to_rgb8().save(&path).map_err(|error| error.to_string()));
+            if let Err(error) = saved {
+                error!("DEX_FILM cannot write {path:?}: {error}");
+                failed.fetch_add(1, Ordering::SeqCst);
+            }
+            written.fetch_add(1, Ordering::SeqCst);
+        });
+    }
+}
+
+fn prepare_window(
+    mut commands: Commands,
+    mut windows: Query<&mut Window, With<PrimaryWindow>>,
+) {
+    for mut window in &mut windows {
+        window.present_mode = PresentMode::AutoNoVsync;
+        window.resolution.set_scale_factor_override(Some(1.0));
+    }
+    // It is there in every run, so that a rehearsal and the film of it are the same down to the last entity. But it only
+    // sees while it is needed: a game that asks for "the" camera has to find its own.
+    commands.spawn((FilmCamera, Transform::default()));
+}
+
+/// The film's own camera opens its eye for the shot that needs it and closes it afterwards.
+fn open_eye(mut commands: Commands, film: Res<Film>, eyes: Query<(Entity, Has<Camera3d>), With<FilmCamera>>) {
+    for (entity, open) in &eyes {
+        let mut eye = commands.entity(entity);
+        if film.view().own() && !open {
+            eye.insert((
+                Camera3d::default(),
+                Camera { order: 1000, ..default() },
+                RenderTarget::Image(ImageRenderTarget { handle: film.target.clone(), scale_factor: 1.0 }),
+                Projection::Perspective(PerspectiveProjection { fov: LENS, far: 1500.0, ..default() }),
+            ));
+        } else if open && !film.view().own() {
+            eye.clear().insert((FilmCamera, Transform::default()));
+        }
+    }
+}
+
+fn replay_actions(
+    mut film: ResMut<Film>,
+    assets: Res<DexAssets>,
+    mut input: ResMut<DexInput>,
+    mut playtest: ResMut<DexPlaytest>,
+    mut hud: ResMut<crate::hud::Hud>,
+) {
+    if !assets.ready {
+        return;
+    }
+    let film = &mut *film;
+    let now = film.now();
+    while let Some((at, action)) = film.plan.actions.get(film.acted) {
+        if *at > now + 1e-4 {
+            break;
+        }
+        info!("DEX_FILM_ACTION at={at} {action}");
+        deliver(action.clone(), &mut input, &mut playtest, &mut hud);
+        film.acted += 1;
+    }
+}
+
+/// Everything that stands and is large enough to be in the way: the models, and what the game has built itself.
+#[derive(SystemParam)]
+#[allow(clippy::type_complexity)]
+pub(crate) struct Standing<'w, 's> {
+    air: Res<'w, DexAir>,
+    models: Query<'w, 's, (&'static DexModelIndex, &'static GlobalTransform, &'static InheritedVisibility,
+                           Option<&'static DexAct>, Has<Fallen>, Option<&'static ChildOf>), Without<FilmCamera>>,
+    // What throws no shadow is light, rain, a mark or grass.
+    shapes: Query<'w, 's, (&'static Aabb, &'static GlobalTransform, &'static InheritedVisibility),
+                  (With<Mesh3d>, Without<DexTextured>, Without<DexGround>, Without<Road>, Without<NotShadowCaster>)>,
+    grounds: Query<'w, 's, (), With<DexGround>>,
+}
+
+impl Standing<'_, '_> {
+    /// (which model, what it takes of the room, whether it lies there, whether it goes about by itself)
+    fn things(&self) -> impl Iterator<Item = (usize, Block, bool, bool)> + '_ {
+        self.models.iter()
+            .filter(|(_, _, visible, .., parent)| {
+                visible.get() && !parent.is_some_and(|parent| self.grounds.contains(parent.parent()))
+            })
+            .map(|(index, place, _, act, fallen, _)| {
+                let model = &MODELS[index.0];
+                let (scale, turn, at) = place.to_scale_rotation_translation();
+                let half = Vec3::new(model.width, model.height, model.length) * scale.abs() / 2.0;
+                let ahead = turn * Vec3::Z;
+                let block = Block { middle: at + Vec3::Y * half.y, half, turn: ahead.x.atan2(ahead.z), who: 0 };
+                let lies = fallen || act.is_some_and(|act| *act == DexAct::Down);
+                (index.0, block, lies, matches!(model.kind, "character" | "vehicle"))
+            })
+    }
+
+    /// What does not move away: houses, trees, walls.
+    pub(crate) fn blocks(&self, lowest: f32) -> Vec<Block> {
+        let mut all: Vec<Block> = self.things()
+            .filter(|(_, block, _, goes)| !goes && 2.0 * block.half.y > lowest)
+            .map(|(_, block, ..)| block).collect();
+        all.extend(self.shapes.iter().filter(|(_, _, visible)| visible.get()).filter_map(|(bounds, place, _)| {
+            let (turn, half) = (place.affine(), Vec3::from(bounds.half_extents));
+            let sides = [Vec3::X * half.x, Vec3::Y * half.y, Vec3::Z * half.z].map(|side| turn.transform_vector3(side).abs());
+            let half = sides[0] + sides[1] + sides[2];
+            let block = Block { middle: turn.transform_point3(bounds.center.into()), half, turn: 0.0, who: 0 };
+            (block.roof() > lowest && half.y > 0.3 && half.max_element() < 40.0).then_some(block)
+        }).take(4000));
+        all
+    }
+
+    pub(crate) fn movers(&self) -> Vec<Block> {
+        self.things().filter(|(.., goes)| *goes).map(|(_, block, ..)| block).collect()
+    }
+
+    /// Nobody stands inside somebody else, and only few lie on the ground.
+    fn settled(&self) -> bool {
+        let cast: Vec<(usize, Block, bool)> = self.things()
+            .filter(|(index, .., goes)| *goes && MODELS[*index].used != "life")
+            .map(|(index, block, lies, _)| (index, block, lies)).collect();
+        let lying = cast.iter().filter(|(.., lies)| *lies).count();
+        let narrow = |block: &Block| block.half.x.min(block.half.z);
+        let inside = cast.iter().enumerate().any(|(number, (_, one, down))| {
+            !down && cast[number + 1..].iter().any(|(_, other, down)| {
+                !down && (one.middle.y - other.middle.y).abs() < one.half.y + other.half.y
+                    && one.middle.xz().distance(other.middle.xz()) < 0.75 * (narrow(one) + narrow(other))
+            })
+        });
+        !inside && lying * 6 <= cast.len()
+    }
+}
+
+/// A shot begins when its second has come. A flight also waits until everybody has taken his place.
+fn begin_shots(mut film: ResMut<Film>, assets: Res<DexAssets>, standing: Standing) {
+    if !assets.ready {
+        return;
+    }
+    let film = &mut *film;
+    let now = film.now();
+    if film.settled.is_none() && now >= SETTLES_SECONDS && standing.settled() {
+        film.settled = Some(now);
+    }
+    let Some(shot) = film.plan.shots.get(film.shot).filter(|_| !film.running) else { return; };
+    let warm = if shot.view.own() { WARM_FRAMES } else { 0 };
+    if now + warm as f32 / film.plan.fps + 1e-4 < shot.from
+        || shot.view == View::Fly && now < shot.from + FLY_WAITS_SECONDS && !standing.settled() {
+        return;
+    }
+    (film.running, film.warm, film.shot_taken) = (true, warm, 0);
+    (film.path, film.near, film.views) = (None, None, None);
+}
+
+/// The game's cameras draw into the picture. While a camera of the film looks they rest (see `rest_cameras`), and the
+/// user interface with them.
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
+fn aim_cameras(
+    mut commands: Commands,
+    mut film: ResMut<Film>,
+    mut seen: ResMut<Witness>,
+    wish: Res<DexFilm>,
+    sky: Res<DexSky>,
+    mut cameras: Query<(Entity, &mut Camera, &mut RenderTarget, Has<IsDefaultUiCamera>),
+                       Without<FilmCamera>>,
+    lenses: Query<(&GlobalTransform, &Projection), (With<Camera3d>, Without<FilmCamera>)>,
+    mut eye: Query<(&mut Transform, &mut Projection), (With<FilmCamera>, With<Camera3d>)>,
+    actors: Query<(&DexActor, &Transform), Without<FilmCamera>>,
+    standing: Standing,
+    place: Place,
+) {
+    let film = &mut *film;
+    let on_screen = |target: &RenderTarget| matches!(target, RenderTarget::Window(WindowRef::Primary));
+    for (_, _, mut target, _) in &mut cameras {
+        if on_screen(&target) {
+            *target = RenderTarget::Image(ImageRenderTarget {
+                handle: film.target.clone(),
+                scale_factor: 1.0,
+            });
+        }
+    }
+    let view = film.view();
+    // Without a camera on the window, the interface needs to be told where to go.
+    if cameras.iter().all(|(.., chosen)| !chosen) {
+        let front = cameras.iter()
+            .filter(|(_, camera, target, _)| {
+                camera.is_active && target.as_image() == Some(&film.target)
+            })
+            .max_by_key(|(_, camera, ..)| camera.order);
+        if let Some((front, ..)) = front {
+            commands.entity(front).insert(IsDefaultUiCamera);
+        }
+    }
+    seen.without_panels = view.own() || view == View::Clean;
+    (film.eye_open, film.hide) = (view.own(), view == View::Clean);
+    let shot = film.plan.shots.get(film.shot).cloned();
+    let own = cameras.iter().filter(|(_, camera, target, _)| camera.is_active && target.as_image() == Some(&film.target))
+        .filter_map(|(entity, camera, ..)| { let (at, lens) = lenses.get(entity).ok()?; Some((camera.order, Look::of(at, lens)?)) })
+        .max_by_key(|(order, _)| *order).map(|(_, look)| look);
+    for (mut eye, mut lens) in &mut eye {
+        let Some(shot) = shot.as_ref().filter(|_| view.own()) else { continue; };
+        let (part, step) = (film.shot_taken as f32 / (shot.frames.max(2) - 1) as f32, 1.0 / film.plan.fps);
+        if film.path.is_none() && film.near.is_none() && film.views.is_none() {
+            begin_flight(film, shot, own, &wish, &sky, &actors, &standing, &place);
+        }
+        let mut angle = LENS;
+        *eye = if let Some(views) = &film.views {
+            let (now, wide) = views.at(part);
+            angle = wide;
+            now
+        } else if let Some(path) = &mut film.path {
+            if let Some(focus) = wish.focus {
+                path.follow(focus, step);
+            }
+            path.make_way(part, &standing.movers(), step);
+            path.at(part)
+        } else {
+            film.near.as_ref().map_or(*eye, |near| near.at(part))
+        };
+        if matches!(&*lens, Projection::Perspective(lens) if lens.fov != angle) {
+            if let Projection::Perspective(lens) = &mut *lens {
+                lens.fov = angle;
+            }
+        }
+    }
+}
+
+/// Which camera fits this place: the wide flight and the camera beside something are made for the open country. In a room, at a
+/// table, on a stage and in a level from the side views.rs finds places near by, inside the walls.
+#[allow(clippy::too_many_arguments)]
+fn begin_flight(film: &mut Film, shot: &Shot, own: Option<Look>, wish: &DexFilm, sky: &DexSky,
+                actors: &Query<(&DexActor, &Transform), Without<FilmCamera>>, standing: &Standing, place: &Place) {
+    let seconds = shot.frames as f32 / film.plan.fps;
+    let crowd = foreseen(shot, standing);
+    let fly = shot.view == View::Fly;
+    let (center, spread) = where_they_stand(wish, actors, &crowd, seconds);
+    let mut looks: Vec<Look> = own.into_iter().collect();
+    looks.extend(shot.looks.iter().filter(|look| !own.is_some_and(|own| own.at.distance(look.at) < 0.05 && own.ahead.dot(look.ahead) > 0.999)));
+    let wide = |film: &mut Film, seen: f32| {
+        film.flights.push(serde_json::json!({ "shot": film.shot + 1, "flight": "wide", "seen": seen }));
+        if fly {
+            film.path = Some(FlyPath::new(wish, sky, actors, standing.blocks(2.5), &crowd, seconds));
+        } else {
+            film.near = Some(NearPath::new(shot, sky, &standing.air, &standing.blocks(0.8), &crowd, seconds));
+        }
+    };
+    let heads = heads(&crowd, shot, fly.then_some(0.5 * seconds), &looks);
+    let roofed = place.roofed(&heads);
+    // In the open country, where many are, nobody has to look any closer.
+    let open = standing.air.around.is_empty() && standing.air.land > 0.0 && spread > OPEN && !along_a_level(&looks) && !roofed;
+    if looks.is_empty() || open && (shot.turn == 0 || !fly) {
+        return wide(film, 1.0);
+    }
+    let reach = looks[0].at.distance(center).max(10.0) * 2.0;
+    let solid = place.solid(center, reach, &crowd);
+    let habit = habit(&solid, &looks, &crowd, center);
+    let seen = if roofed { solid.seen_from_outside(&heads) } else { 1.0 };
+    let closed = seen < HIDDEN;
+    let stage = Stage { solid: &solid, habit, looks: &looks, crowd: &crowd, closed };
+    let small = !open && is_small(&standing.air, &habit, spread, closed).unwrap_or_else(|| {
+        // Nobody laid a ground here: space, or everything was built by the game. Then the flight itself is looked at.
+        let path = FlyPath::new(wish, sky, actors, standing.blocks(2.5), &crowd, seconds);
+        let bare = (0..=6).map(|step| solid.picture(&path.at(step as f32 / 6.0), LENS, path.radius).bare).sum::<f32>() / 7.0;
+        bare > habit.bare + 0.25
+    });
+    if !small && (shot.turn == 0 || !fly) {
+        return wide(film, seen);
+    }
+    let views = if fly {
+        let wish = wish.focus.map(|focus| (focus, wish.radius.unwrap_or(0.3 * habit.high).clamp(0.12 * habit.high, habit.high)));
+        // Where the wide flight was no good, these are the first near views.
+        Views::new(place, &stage, seconds, shot.cut, if small { shot.turn } else { shot.turn - 1 }, wish, &shot.show)
+    } else {
+        let way: Vec<(f32, Vec3)> = shot.way.iter().map(|(second, place)| (second / seconds.max(0.1), *place)).collect();
+        Views::one(stage.beside(shot.at, shot.size, &way, seconds).unwrap_or_else(|| stage.as_it_is(0.0, seconds)))
+    };
+    film.flights.push(serde_json::json!({ "shot": film.shot + 1, "flight": "near", "own_bare": habit.bare, "own_folk": stage.own_folk(), "seen": seen, "high": habit.high, "views": views.told(seconds) }));
+    film.views = Some(views);
+}
+
+/// Where the heads of those are who go about: of all of them, or of those beside the place a shot is about. Where nobody goes about it is
+/// where the player looks from.
+fn heads(crowd: &Crowd, shot: &Shot, second: Option<f32>, looks: &[Look]) -> Vec<Vec3> {
+    let folk = at_second(crowd, second.unwrap_or(0.0));
+    let near = folk.iter().filter(|one| second.is_some() || one.middle.distance(shot.at) < 12.0);
+    let mut all: Vec<Vec3> = near.map(|one| one.middle + Vec3::Y * 0.8 * one.half.y).collect();
+    if all.is_empty() {
+        all = if second.is_some() { looks.iter().map(|look| look.at).collect() } else { vec![shot.at + Vec3::Y] };
+    }
+    all.into_iter().take(80).collect()
+}
+
+/// More metres than this between most of them and their middle: the open country.
+const OPEN: f32 = 9.0;
+
+/// Does the game always look the same way and go along to the side?
+fn along_a_level(looks: &[Look]) -> bool {
+    let mean = looks.iter().map(|look| look.ahead).sum::<Vec3>().normalize_or(Vec3::NEG_Z);
+    let across = mean.cross(Vec3::Y).normalize_or(Vec3::X);
+    let gone = looks.iter().map(|look| look.at.dot(across)).fold((f32::MAX, f32::MIN), |(low, high), at| (low.min(at), high.max(at)));
+    looks.len() > 2 && mean.y.abs() < 0.45 && gone.1 - gone.0 > 6.0 && looks.iter().all(|look| look.ahead.dot(mean) > 0.978)
+}
+
+/// The middle of those who are worth seeing, and how many metres most of them are away from it.
+fn where_they_stand(wish: &DexFilm, actors: &Query<(&DexActor, &Transform), Without<FilmCamera>>, crowd: &Crowd, seconds: f32) -> (Vec3, f32) {
+    // The low part of the flight goes past where they are by then.
+    let (movers, built): (Vec<&Block>, Vec<&Block>) = at_second(crowd, 0.5 * seconds).iter().partition(|block| block.who < BUILT);
+    let mut stars = Vec::new();
+    let mut everything = Vec::new();
+    for (actor, place) in actors {
+        let Some(model) = model(&actor.role) else { continue; };
+        everything.push(place.translation);
+        if matches!(model.kind, "character" | "vehicle") {
+            stars.push(place.translation);
+        }
+    }
+    if crowd.len() > 1 && movers.len() >= 3 {
+        stars = movers.iter().map(|block| block.middle - Vec3::Y * block.half.y).collect();
+    }
+    let stars = if stars.len() >= 3 { stars } else { everything };
+    // A ship of the game's own shapes, and nothing else far and wide.
+    let stars = if stars.is_empty() { built.iter().map(|block| block.middle).collect() } else { stars };
+    let center = wish.focus.unwrap_or_else(|| middle(&stars));
+    let mut distances: Vec<f32> = stars.iter().map(|star| star.xz().distance(center.xz())).collect();
+    distances.sort_by(f32::total_cmp);
+    (center, distances.get(distances.len() * 7 / 10).copied().unwrap_or(14.0))
+}
+
+/// Without a rehearsal everybody is thought to stay where he is.
+fn foreseen(shot: &Shot, standing: &Standing) -> Crowd {
+    if shot.crowd.is_empty() { vec![(0.0, standing.movers())] } else { shot.crowd.clone() }
+}
+
+/// Everybody where he is at this second, also between the moments that were written down: who runs is a metre farther by then.
+pub(crate) fn there(crowd: &Crowd, second: f32) -> Vec<Block> {
+    let next = crowd.partition_point(|(at, _)| *at < second);
+    let (Some(before), Some(after)) = (next.checked_sub(1).and_then(|number| crowd.get(number)), crowd.get(next)) else {
+        return at_second(crowd, second).to_vec();
+    };
+    let part = (second - before.0) / (after.0 - before.0).max(1e-4);
+    let (near, other, part) = if part < 0.5 { (&before.1, &after.1, part) } else { (&after.1, &before.1, 1.0 - part) };
+    near.iter().enumerate().map(|(number, one)| {
+        let same = |other: &&Block| other.who == one.who && one.who > 0;
+        let later = other.get(number).filter(same).or_else(|| other.iter().find(same));
+        Block { middle: later.map_or(one.middle, |later| one.middle.lerp(later.middle, part)), ..one.clone() }
+    }).collect()
+}
+
+pub(crate) fn at_second(crowd: &Crowd, second: f32) -> &[Block] {
+    crowd.iter().min_by(|a, b| (a.0 - second).abs().total_cmp(&(b.0 - second).abs())).map_or(&[], |(_, there)| there)
+}
+
+/// Nothing is drawn while nobody films, and only one camera draws when it is one of the film. They rest from the end of a
+/// frame to the beginning of the next: the game itself never sees it, so it goes on exactly as without a film.
+#[allow(clippy::type_complexity)]
+fn rest_cameras(
+    mut film: ResMut<Film>,
+    assets: Res<DexAssets>,
+    mut cameras: Query<(Entity, &mut Camera, &RenderTarget, Has<FilmCamera>)>,
+) {
+    let film = &mut *film;
+    if !assets.ready {
+        return;
+    }
+    let soon = film.plan.shots.get(film.shot).is_some_and(|shot| film.now() + DRAWN_BEFORE_SECONDS >= shot.from);
+    let mut nothing = !film.running && !soon && film.now() >= 0.0;
+    if nothing && film.shot_taken > 0 {
+        // The last picture of a shot was only just asked for: this frame still draws it.
+        (film.shot_taken, nothing) = (0, false);
+    }
+    for (entity, mut camera, target, films) in &mut cameras {
+        let covered = film.eye_open && !films && target.as_image() == Some(&film.target);
+        if camera.is_active && (nothing || covered) {
+            camera.is_active = false;
+            film.resting.push(entity);
+        }
+    }
+}
+
+fn draw_again(mut film: ResMut<Film>, mut cameras: Query<&mut Camera>) {
+    for entity in std::mem::take(&mut film.resting) {
+        if let Ok(mut camera) = cameras.get_mut(entity) {
+            camera.is_active = true;
+        }
+    }
+}
+
+/// Takes the panels off the picture for a shot without them, after the game has shown or hidden what it wants.
+fn hide_panels(mut film: ResMut<Film>, mut panels: Query<&mut InheritedVisibility, With<Node>>) {
+    if film.hide {
+        film.bare = true;
+        for mut panel in &mut panels {
+            if panel.get() {
+                *panel = InheritedVisibility::HIDDEN;
+            }
+        }
+    }
+}
+
+/// And brings them back afterwards: who touches this makes the engine look again who is hidden.
+fn show_panels(mut film: ResMut<Film>, mut panels: Query<&mut Visibility, With<Node>>) {
+    if film.bare && !film.hide {
+        film.bare = false;
+        for mut panel in &mut panels {
+            panel.set_changed();
+        }
+    }
+}
+
+fn take_frame(
+    mut commands: Commands,
+    mut film: ResMut<Film>,
+    assets: Res<DexAssets>,
+    mut reel: ResMut<crate::sound::Reel>,
+    mut seen: ResMut<Witness>,
+) {
+    reel.second = film.now();
+    if !assets.ready {
+        return;
+    }
+    let film = &mut *film;
+    seen.second = film.now();
+    if film.running && film.warm > 0 {
+        film.warm -= 1;
+    } else if film.running {
+        if film.shot_taken == 0 {
+            film.began.push(film.now());
+        }
+        film.taken += 1;
+        film.shot_taken += 1;
+        let number = film.taken;
+        let path = if film.plan.apart {
+            let folder = film.plan.out.join(format!("take-{:02}", film.shot + 1));
+            if film.shot_taken == 1 {
+                let _ = fs::create_dir_all(&folder); // when that fails, writing the picture says so
+            }
+            folder.join(format!("frame-{:05}.png", film.shot_taken))
+        } else {
+            film.plan.out.join(format!("frame-{number:05}.png"))
+        };
+        let to_writers = film.to_writers.clone();
+        commands.spawn(Screenshot::image(film.target.clone())).observe(
+            move |mut captured: On<ScreenshotCaptured>| {
+                let image = std::mem::take(&mut captured.event_mut().image);
+                let _ = to_writers.send(Frame { number, path: path.clone(), image });
+            },
+        );
+        if film.plan.shots.get(film.shot).is_none_or(|shot| film.shot_taken >= shot.frames) {
+            // The next frame may already be seen with other eyes.
+            film.running = false;
+            film.shot += 1;
+        }
+    }
+    film.clock += 1.0 / film.plan.fps;
+}
+
+fn finish_film(
+    mut film: ResMut<Film>,
+    reel: Res<crate::sound::Reel>,
+    seen: Res<Witness>,
+    mut exit: MessageWriter<AppExit>,
+    mut done: Local<bool>,
+) {
+    let written = film.written.load(Ordering::SeqCst);
+    // A game that is only watched goes on until its time is over.
+    if *done || film.shot < film.plan.shots.len() || written < film.plan.frames || film.now() < film.plan.until {
+        // What is filmed is written down after every shot: should the game break off later, that much is there.
+        let whole = film.shot.min(film.plan.shots.len());
+        if !*done && whole > film.noted && whole < film.plan.shots.len()
+            && written >= film.plan.shots[..whole].iter().map(|shot| shot.frames).sum::<u32>() {
+            film.noted = whole;
+            write_down(&film, &reel, &seen, false);
+        }
+        return;
+    }
+    *done = true;
+    let failed = film.failed.load(Ordering::SeqCst);
+    let reported = write_down(&film, &reel, &seen, true);
+    info!("DEX_FILM_DONE frames={} failed={failed}", film.plan.frames);
+    exit.write(if failed == 0 && reported { AppExit::Success } else { AppExit::error() });
+}
+
+/// What was filmed, heard and seen, beside the pictures. `done`: all of it.
+fn write_down(film: &Film, reel: &crate::sound::Reel, seen: &Witness, done: bool) -> bool {
+    let plan = &film.plan;
+    let failed = film.failed.load(Ordering::SeqCst);
+    let whole = if done { plan.shots.len() } else { film.noted };
+    let end = film.began[..whole.min(film.began.len())].last().zip(plan.shots[..whole].last())
+        .map_or(plan.until, |(from, shot)| from + shot.frames as f32 / plan.fps);
+    reel.write(if done { end.max(plan.until) } else { end });
+    witness::write(seen, &plan.out, &plan.actions);
+    crate::census::write_beside(&plan.out);
+    let report = serde_json::json!({
+        "schema": "cinti-dex.bevy-film/1",
+        "kind": if plan.kind == Kind::Play { "play" } else { "fly" },
+        "done": done, "frames": plan.shots[..whole].iter().map(|shot| shot.frames).sum::<u32>().saturating_sub(failed), "fps": plan.fps,
+        "width": plan.size.x, "height": plan.size.y, "actions": film.acted, "settled": film.settled,
+        "flights": film.flights, "shots": film.began.iter().zip(&plan.shots[..whole]).map(|(from, shot)| serde_json::json!({
+            "from": from, "frames": shot.frames, "view": format!("{:?}", shot.view).to_lowercase(),
+        })).collect::<Vec<_>>(),
+    });
+    fs::write(plan.out.join("film.json"), report.to_string()).is_ok()
+}
+
+/// Something the camera should not fly through or look through: a box on the ground, turned around its middle.
+#[derive(Clone, PartialEq, Debug)]
+pub(crate) struct Block {
+    pub(crate) middle: Vec3,
+    pub(crate) half: Vec3,
+    pub(crate) turn: f32,
+    /// Who it is in the rehearsal; 0 = nobody knows. From `BUILT` on the game has made it from its own shapes.
+    pub(crate) who: u32,
+}
+
+impl Block {
+    fn roof(&self) -> f32 {
+        self.middle.y + self.half.y
+    }
+
+    /// It hangs or flies well over that point.
+    fn above(&self, point: Vec3) -> bool {
+        self.middle.y - self.half.y > point.y + 3.0
+    }
+
+    /// The point as seen from the box: its middle is 0, its walls are at `half`.
+    fn from_it(&self, point: Vec3) -> Vec3 {
+        Quat::from_rotation_y(-self.turn) * (point - self.middle)
+    }
+
+    /// Metres to its walls; 0 = inside.
+    pub(crate) fn gap(&self, point: Vec3) -> f32 {
+        (self.from_it(point).abs() - self.half).max(Vec3::ZERO).length()
+    }
+
+    /// Is it before this camera, so that it would be large in the picture?
+    pub(crate) fn in_front(&self, eye: Vec3, ahead: Vec3) -> bool {
+        let there = self.middle + Quat::from_rotation_y(self.turn) * self.from_it(eye).clamp(-self.half, self.half);
+        (there - eye).normalize_or(ahead).dot(ahead) > 0.6
+    }
+
+    /// Metres to its walls on the map; 0 = inside, above or below.
+    pub(crate) fn beside(&self, point: Vec3) -> f32 {
+        (self.from_it(point).abs() - self.half).xz().max(Vec2::ZERO).length()
+    }
+
+    /// Does the line from here to there go through it?
+    pub(crate) fn hides(&self, from: Vec3, to: Vec3) -> bool {
+        let (start, way) = (self.from_it(from), Quat::from_rotation_y(-self.turn) * (to - from));
+        let (mut enters, mut leaves) = (0.0f32, 1.0f32);
+        for axis in 0..3 {
+            if way[axis].abs() < 1e-6 {
+                if start[axis].abs() > self.half[axis] {
+                    return false;
+                }
+                continue;
+            }
+            let (one, other) = ((-self.half[axis] - start[axis]) / way[axis], (self.half[axis] - start[axis]) / way[axis]);
+            enters = enters.max(one.min(other));
+            leaves = leaves.min(one.max(other));
+        }
+        enters < leaves
+    }
+}
+
+pub(crate) fn away_from_sun(sky: &DexSky, eye: Vec3, center: Vec3) -> f32 {
+    let sun = f32::atan2(sky.sun_direction.x, sky.sun_direction.z);
+    let away = (eye - center).normalize_or_zero();
+    (-(away.x * sun.sin() + away.z * sun.cos())).max(0.0)
+}
+
+/// Beside a place where something happens: a small arc around it that comes slowly closer.
+struct NearPath {
+    center: Vec3,
+    /// Where it is instead, at parts of the shot from 0 to 1: it goes along with somebody.
+    way: Vec<(f32, Vec3)>,
+    /// How far above it the camera looks, and how far to the sides there is something to see.
+    lift: f32,
+    wide: f32,
+    heading: f32,
+    /// Angle above the ground.
+    rise: f32,
+    distance: f32,
+    floor: f32,
+}
+
+/// Half of the angle the camera goes around the place.
+const NEAR_ARC: f32 = 0.10;
+
+impl NearPath {
+    /// Of all ways to stand there the one with the freest view, low and with the sun behind the camera when that is possible.
+    fn new(shot: &Shot, sky: &DexSky, air: &DexAir, blocks: &[Block], crowd: &Crowd, seconds: f32) -> Self {
+        let size = if shot.size > 0.0 { shot.size } else { 5.0 };
+        let distance = (6.0 + 1.7 * size).clamp(8.0, 48.0);
+        let way: Vec<(f32, Vec3)> = shot.way.iter().map(|(second, place)| (second / seconds.max(0.1), *place)).collect();
+        // What stands on the place itself is what is to be seen.
+        let others = [0.0, 0.5, 1.0].map(|time| -> Vec<&Block> {
+            let there = along(&way, time).unwrap_or(shot.at);
+            blocks.iter().chain(at_second(crowd, time * seconds)).filter(|block| {
+                block.gap(there + Vec3::Y * 0.5) > 0.0 && block.beside(there) < 2.5 * distance
+            }).collect()
+        });
+        let mut best: Option<(f32, NearPath)> = None;
+        for (rise, high) in [(0.17f32, 0.0), (0.32, 0.4), (0.56, 1.8), (0.9, 5.0)] {
+            for (far, more) in [(1.0, 0.0), (1.45, 1.2)] {
+                for option in 0..24 {
+                    let path = NearPath {
+                        center: shot.at, way: way.clone(), lift: (size * 0.22).clamp(0.6, 5.0), wide: (size * 0.4).clamp(0.6, 9.0), heading: option as f32 / 24.0 * TAU, rise,
+                        distance: distance * far, floor: 0.0,
+                    };
+                    let mut trouble = high + more + path.trouble(&others, sky, air);
+                    if !way.is_empty() {                // on the way it goes through nothing either
+                        trouble += (1..16).filter(|step| {
+                            let eye = path.eye(*step as f32 / 16.0);
+                            blocks.iter().any(|block| block.gap(eye) < 1.5)
+                        }).count() as f32 * 5.0;
+                    }
+                    if best.as_ref().is_none_or(|(least, _)| trouble < *least) {
+                        best = Some((trouble, path));
+                    }
+                }
+            }
+        }
+        let (_, mut path) = best.expect("there are 192 options");
+        path.floor = (0..=4).map(|step| ground_height(path.eye(step as f32 / 4.0), air)).fold(0.0, f32::max);
+        path
+    }
+
+    /// `others`: what is around it at the beginning, in the middle and at the end.
+    fn trouble(&self, others: &[Vec<&Block>; 3], sky: &DexSky, air: &DexAir) -> f32 {
+        others.iter().enumerate().map(|(step, others)| {
+            let (eye, center) = (self.eye(step as f32 / 2.0), self.middle(step as f32 / 2.0));
+            let aim = center + Vec3::Y * self.lift;
+            let way = (aim - eye).normalize_or_zero();
+            // Not only the middle has to be free, but also what is around it.
+            let (side, up) = (way.cross(Vec3::Y) * self.wide, Vec3::Y * self.lift * 0.8);
+            let aims = [aim, aim + side, aim - side, aim + up, aim - up];
+            let stands = others.iter().map(|block| {
+                let gap = block.gap(eye);
+                let hidden = aims.iter().filter(|aim| block.hides(eye, **aim)).count() as f32;
+                let beside = gap < 0.4 * self.distance && way.dot((block.middle - eye).normalize_or_zero()) > 0.6;
+                if gap < 2.0 { 10.0 } else { 2.5 * hidden + if beside { 2.5 } else { 0.0 } }
+            }).sum::<f32>();
+            // A cellar has walls around it, and behind the hills nothing is to be seen.
+            let outside = air.land > 0.0 && eye.xz().abs().max_element() > air.land - 1.0;
+            stands + away_from_sun(sky, eye, center) + if outside { 20.0 } else { 0.0 }
+        }).sum()
+    }
+
+    fn middle(&self, time: f32) -> Vec3 {
+        along(&self.way, time).unwrap_or(self.center)
+    }
+
+    fn eye(&self, time: f32) -> Vec3 {
+        let heading = self.heading + NEAR_ARC * (2.0 * time - 1.0);
+        let distance = self.distance * (1.08 - 0.16 * time);
+        self.middle(time) + Vec3::new(heading.sin() * self.rise.cos(), self.rise.sin(), heading.cos() * self.rise.cos()) * distance
+    }
+
+    fn at(&self, time: f32) -> Transform {
+        let mut eye = self.eye(time);
+        eye.y = eye.y.max(self.floor + 1.3);
+        Transform::from_translation(eye).looking_at(self.middle(time) + Vec3::Y * self.lift, Vec3::Y)
+    }
+}
+
+/// The place at this time of a way; None when there is no way.
+pub(crate) fn along(way: &[(f32, Vec3)], time: f32) -> Option<Vec3> {
+    let next = way.iter().position(|(at, _)| *at >= time).unwrap_or(way.len());
+    let (Some(from), to) = (way.get(next.saturating_sub(1)), way.get(next).or(way.last())?) else { return None; };
+    let part = if to.0 > from.0 { ((time - from.0) / (to.0 - from.0)).clamp(0.0, 1.0) } else { 0.0 };
+    Some(from.1.lerp(to.1, part))
+}
+
+/// Wide crane shot in, low pass through the middle of things, orbit out.
+struct FlyPath {
+    center: Vec3,
+    radius: f32,
+    heading: f32,
+    turn: f32,
+    blocks: Vec<Block>,
+    /// So many metres higher, because somebody drives where the camera wants to fly.
+    raised: f32,
+    /// How high the low part of the flight is: over the heads of whoever is there.
+    low: f32,
+}
+
+/// Time, angle travelled, distance and height (both in radii). Below the low mark the
+/// height is a fixed few metres above the ground instead.
+const FLY_KEYS: [(f32, f32, f32, f32); 6] = [
+    (0.00, 0.00, 2.40, 1.25),
+    (0.28, 0.07, 1.30, 0.50),
+    (0.46, 0.20, 0.72, 0.00),
+    (0.62, 0.34, 0.68, 0.00),
+    (0.82, 0.50, 1.25, 0.48),
+    (1.00, 0.62, 2.05, 0.95),
+];
+
+impl FlyPath {
+    fn new(wish: &DexFilm, sky: &DexSky, actors: &Query<(&DexActor, &Transform), Without<FilmCamera>>,
+           blocks: Vec<Block>, crowd: &Crowd, seconds: f32) -> Self {
+        let movers = at_second(crowd, 0.5 * seconds);
+        let (center, spread) = where_they_stand(wish, actors, crowd, seconds);
+        // A tank needs more room around it than a rabbit.
+        let long = movers.iter().filter(|block| block.beside(center) < 30.0)
+            .map(|block| 2.0 * block.half.xz().max_element()).filter(|long| *long < 15.0).fold(0.0, f32::max);
+        let radius = wish.radius.unwrap_or(spread * 1.15).clamp(14.0, 70.0).max(2.4 * long);
+        // Nothing counts that is far away from all these ways.
+        let blocks: Vec<Block> = blocks.into_iter().filter(|block| block.beside(center) < radius * 3.6).collect();
+        // Of all ways to fly the same shot, take the one with the freest view.
+        let heads = movers.iter().filter(|block| block.beside(center) < radius * 1.5)
+            .map(|block| block.roof() - center.y).filter(|head| *head < 6.0).fold(0.0, f32::max);
+        let low = (radius * 0.13).clamp(3.2, 8.0).max(heads * 2.0);
+        let mut path = FlyPath { center, radius, heading: 0.0, turn: 1.0, blocks, raised: 0.0, low };
+        let mut best = (f32::MAX, 0.0, 1.0, radius);
+        for wide in [1.0f32, 0.8, 1.25, 1.6] {
+            for option in 0..48 {
+                path.radius = (radius * wide).clamp(14.0, 80.0);
+                path.heading = (option % 24) as f32 / 24.0 * TAU;
+                path.turn = if option < 24 { 1.0 } else { -1.0 };
+                let trouble = path.trouble(sky, crowd, seconds);
+                if trouble < best.0 {
+                    best = (trouble, path.heading, path.turn, path.radius);
+                }
+            }
+        }
+        (_, path.heading, path.turn, path.radius) = best;
+        path
+    }
+
+    fn follow(&mut self, focus: Vec3, seconds: f32) {
+        self.center = self.center.lerp(focus, 1.0 - (-0.8 * seconds).exp());
+    }
+
+    /// How much stands in the way on this flight, how often it has to climb over a roof, how near it comes to walls and to
+    /// whoever is there by then, and how much of it looks into the sun.
+    fn trouble(&self, sky: &DexSky, crowd: &Crowd, seconds: f32) -> f32 {
+        (0..=24)
+            .map(|step| {
+                let time = step as f32 / 24.0;
+                let (eye, wanted) = (self.at(time).translation, self.eye(time));
+                let target = self.center + Vec3::Y * 1.2;
+                let way = (target - eye).xz().normalize_or_zero();
+                let ahead = |block: &Block| way.dot((block.middle - eye).xz().normalize_or_zero()) > 0.3;
+                let near = self.blocks.iter().map(|block| {
+                    let gap = block.gap(eye);
+                    f32::from(block.hides(eye, target)) + if gap < 4.0 { 1.5 } else if gap < 9.0 && ahead(block) { 0.8 } else { 0.0 }
+                }).sum::<f32>();
+                // Who comes close fills the picture, and who is under the camera makes it climb.
+                let close = at_second(crowd, time * seconds).iter().filter(|block| !block.above(eye)).map(|block| {
+                    let (gap, room) = (block.beside(eye), (3.6 * block.half.xz().max_element()).max(3.0));
+                    if gap < 4.0 { 2.0 } else if gap < room && ahead(block) { 2.0 * (1.0 - gap / room) } else { 0.0 }
+                }).sum::<f32>();
+                near + close.min(4.0) + (eye.y - wanted.y) / 5.0 + away_from_sun(sky, eye, self.center) * 0.6
+            })
+            .sum()
+    }
+
+    /// Rises in time over whoever drives or walks where the camera is going to be.
+    fn make_way(&mut self, time: f32, movers: &[Block], seconds: f32) {
+        self.raised -= self.raised * (1.0 - (-0.7 * seconds).exp());
+        let ahead = [0.0, 0.05, 0.1].map(|later| self.at((time + later).min(1.0)).translation);
+        // Nobody has to climb over a drone that flies far above him.
+        let wanted = movers.iter().filter(|block| ahead.iter().any(|eye| block.beside(*eye) < 4.0 && !block.above(*eye)))
+            .map(|block| block.roof() + 2.0 - ahead[0].y).fold(0.0, f32::max);
+        self.raised += wanted * (1.0 - (-3.5 * seconds).exp());
+    }
+
+    /// Where the camera is, before it is lifted over buildings.
+    fn eye(&self, time: f32) -> Vec3 {
+        let [angle, distance, height] = keyed(time);
+        let angle = self.heading + self.turn * angle * TAU;
+        self.center + Vec3::new(
+            angle.sin() * distance * self.radius,
+            self.low + height * self.radius,
+            angle.cos() * distance * self.radius,
+        )
+    }
+
+    fn at(&self, time: f32) -> Transform {
+        let mut eye = self.eye(time);
+        for block in &self.blocks {
+            // Rise in time, stay over the roof, come down behind it.
+            let near = 1.0 - (block.beside(eye) / 14.0).clamp(0.0, 1.0);
+            let lift = block.roof() + 2.5 - eye.y;
+            if lift > 0.0 {
+                eye.y += lift * near * near * (3.0 - 2.0 * near);
+            }
+        }
+        eye.y += self.raised;
+        let target = self.center + Vec3::Y * (1.2 + self.radius * 0.03);
+        Transform::from_translation(eye).looking_at(target, Vec3::Y)
+    }
+}
+
+pub(crate) fn middle(points: &[Vec3]) -> Vec3 {
+    if points.is_empty() {
+        return Vec3::ZERO;
+    }
+    let median = |axis: fn(&Vec3) -> f32| {
+        let mut values: Vec<f32> = points.iter().map(axis).collect();
+        values.sort_by(f32::total_cmp);
+        values[values.len() / 2]
+    };
+    // Flying things must not pull the camera up: take the ground height of most.
+    Vec3::new(median(|p| p.x), median(|p| p.y), median(|p| p.z))
+}
+
+/// Angle, distance and height at a moment: a smooth curve through FLY_KEYS (Catmull-Rom).
+fn keyed(time: f32) -> [f32; 3] {
+    let time = time.clamp(0.0, 1.0);
+    let last = FLY_KEYS.len() - 1;
+    let at = FLY_KEYS.iter().rposition(|key| key.0 <= time).unwrap_or(0).min(last - 1);
+    let key = |index: usize| {
+        let (when, angle, distance, height) = FLY_KEYS[index];
+        (when, [angle, distance, height])
+    };
+    let slope = |index: usize| {
+        let (before, after) = (key(index.saturating_sub(1)), key((index + 1).min(last)));
+        std::array::from_fn::<f32, 3, _>(|i| (after.1[i] - before.1[i]) / (after.0 - before.0))
+    };
+    let ((start, from), (end, to)) = (key(at), key(at + 1));
+    let (leaving, arriving) = (slope(at), slope(at + 1));
+    let span = end - start;
+    let t = (time - start) / span;
+    let (t2, t3) = (t * t, t * t * t);
+    std::array::from_fn(|i| {
+        (2.0 * t3 - 3.0 * t2 + 1.0) * from[i]
+            + (t3 - 2.0 * t2 + t) * span * leaving[i]
+            + (3.0 * t2 - 2.0 * t3) * to[i]
+            + (t3 - t2) * span * arriving[i]
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reads_actions_in_order() {
+        let actions = parse_actions("2.5 fire\n\n0 select tanks\nnonsense\n");
+        assert_eq!(actions, [(0.0, "select tanks".to_string()), (2.5, "fire".to_string())]);
+    }
+
+    #[test]
+    fn the_flight_passes_through_its_keys_and_stays_above_the_ground() {
+        for (time, angle, distance, height) in FLY_KEYS {
+            let found = keyed(time);
+            for (value, wanted) in found.iter().zip([angle, distance, height]) {
+                assert!((value - wanted).abs() < 1e-4, "{found:?} at {time}");
+            }
+        }
+        let path = FlyPath {
+            center: Vec3::ZERO, radius: 30.0, heading: 1.0, turn: 1.0, blocks: Vec::new(), raised: 0.0, low: 3.9,
+        };
+        for step in 0..=100 {
+            assert!(path.at(step as f32 / 100.0).translation.y > 1.5);
+        }
+    }
+
+    #[test]
+    fn rises_over_a_building_in_its_way() {
+        let mut path = FlyPath {
+            center: Vec3::ZERO, radius: 30.0, heading: 0.0, turn: 1.0, blocks: Vec::new(), raised: 0.0, low: 3.9,
+        };
+        let low = path.at(0.5).translation;
+        path.blocks.push(house(low.x, low.z, 6.0, 12.0));
+        assert!(path.at(0.5).translation.y > 13.0);
+    }
+
+    fn house(x: f32, z: f32, half: f32, roof: f32) -> Block {
+        Block { middle: Vec3::new(x, roof / 2.0, z), half: Vec3::new(half, roof / 2.0, half), turn: 0.6, who: 0 }
+    }
+
+    #[test]
+    fn a_flight_makes_way_for_a_tank_and_comes_down_again() {
+        let mut path = FlyPath {
+            center: Vec3::ZERO, radius: 14.0, heading: 0.0, turn: 1.0, blocks: Vec::new(), raised: 0.0, low: 3.9,
+        };
+        let low = path.at(0.5).translation;
+        let tank = house(low.x, low.z, 2.0, 3.0);
+        for _ in 0..60 {
+            path.make_way(0.5, &[tank.clone()], 1.0 / 30.0);
+        }
+        assert!(tank.gap(path.at(0.5).translation) > 1.0, "{:?} {low:?}", path.at(0.5).translation);
+        for _ in 0..240 {
+            path.make_way(0.5, &[], 1.0 / 30.0);
+        }
+        assert!(path.at(0.5).translation.distance(low) < 0.1);
+        // Over a drone high above it the camera has jumped up into the sky.
+        let drone = Block { middle: Vec3::new(low.x, 40.0, low.z), half: Vec3::splat(1.0), turn: 0.0, who: 0 };
+        for _ in 0..60 {
+            path.make_way(0.5, &[drone.clone()], 1.0 / 30.0);
+        }
+        assert!(path.at(0.5).translation.distance(low) < 0.1);
+    }
+
+    #[test]
+    fn a_flight_knows_where_a_tank_is_going_to_be() {
+        let mut path = FlyPath {
+            center: Vec3::ZERO, radius: 24.0, heading: 0.0, turn: 1.0, blocks: Vec::new(), raised: 0.0, low: 3.9,
+        };
+        let (sky, there) = (DexSky::default(), path.at(0.5).translation);
+        let away = vec![(0.0, vec![house(200.0, 200.0, 3.0, 2.5)])];
+        let comes = vec![away[0].clone(), (5.0, vec![house(there.x * 0.7, there.z * 0.7, 3.0, 2.5)])];
+        assert!(path.trouble(&sky, &comes, 10.0) > path.trouble(&sky, &away, 10.0) + 1.0);
+        path.heading = 3.0; // from the other side it is not in the way
+        assert!(path.trouble(&sky, &comes, 10.0) < path.trouble(&sky, &away, 10.0) + 1.0);
+    }
+
+    #[test]
+    fn a_wall_hides_what_is_behind_it_and_not_what_is_beside_it() {
+        let wall = Block { middle: Vec3::new(0.0, 2.0, 0.0), half: Vec3::new(5.0, 2.0, 0.2), turn: 0.0, who: 0 };
+        assert!(wall.hides(Vec3::new(0.0, 1.0, -8.0), Vec3::new(1.0, 1.0, 8.0)));
+        assert!(!wall.hides(Vec3::new(0.0, 9.0, -8.0), Vec3::new(0.0, 5.0, 8.0)));
+        assert!(!wall.hides(Vec3::new(7.0, 1.0, -8.0), Vec3::new(7.0, 1.0, 8.0)));
+        // Turned by a quarter it stands along the way and no longer across it.
+        assert!(!Block { turn: TAU / 4.0, ..wall.clone() }.hides(Vec3::new(2.0, 1.0, -8.0), Vec3::new(2.0, 1.0, 8.0)));
+        assert_eq!(wall.gap(Vec3::new(0.0, 1.0, 0.0)), 0.0);
+        assert!((wall.gap(Vec3::new(0.0, 1.0, 3.2)) - 3.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn the_near_camera_finds_the_side_from_which_the_place_is_seen() {
+        let shot = Shot { frames: 90, view: View::Near, size: 6.0, ..default() };
+        // Houses on three sides, the street is open to one.
+        let houses = [house(14.0, 0.0, 7.0, 15.0), house(-14.0, 0.0, 7.0, 15.0), house(0.0, 16.0, 7.0, 15.0)];
+        let path = NearPath::new(&shot, &DexSky::default(), &DexAir::default(), &houses, &Vec::new(), 3.0);
+        for step in 0..=10 {
+            let eye = path.at(step as f32 / 10.0).translation;
+            assert!(eye.y > 1.2);
+            assert!(houses.iter().all(|house| house.gap(eye) > 1.0 && !house.hides(eye, Vec3::Y * 1.5)), "{eye}");
+        }
+        // Somebody parks in the open street a second later: then it looks over him, or from somewhere else.
+        let eye = path.at(0.5).translation;
+        let tank = Block { middle: eye * 0.5, half: Vec3::new(2.0, 2.0, 4.0), turn: 0.0, who: 0 };
+        assert!(tank.hides(eye, Vec3::Y * 1.5));
+        let crowd = vec![(0.0, Vec::new()), (1.5, vec![tank.clone()])];
+        let path = NearPath::new(&shot, &DexSky::default(), &DexAir::default(), &houses, &crowd, 3.0);
+        assert!(!tank.hides(path.at(0.5).translation, Vec3::Y * 1.5));
+    }
+
+    #[test]
+    fn a_game_that_falls_over_ends_and_one_that_goes_on_does_not() {
+        const NAME: &str = "DEX_TEST_FALLS_OVER";
+        if let Ok(goes_on) = std::env::var(NAME) {      // this is the game: something falls over in it, and it never ends
+            end_when_it_falls_over(Duration::from_millis(400));
+            let _ = thread::spawn(|| panic!("falls over")).join();
+            for _ in 0..30 {
+                thread::sleep(Duration::from_millis(100));
+                ALIVE.fetch_add(u32::from(goes_on == "1"), Ordering::SeqCst);
+            }
+            std::process::exit(7);
+        }
+        for (goes_on, code) in [("0", 101), ("1", 7)] {
+            let game = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "film::tests::a_game_that_falls_over_ends_and_one_that_goes_on_does_not"])
+                .env(NAME, goes_on).output().unwrap();
+            assert_eq!(game.status.code(), Some(code), "{goes_on}");
+        }
+    }
+
+    #[test]
+    fn the_near_camera_goes_along_with_somebody_and_through_no_wall() {
+        let way: Vec<(f32, Vec3)> = (0..=8).map(|step| (step as f32 / 2.0, Vec3::X * step as f32 * 1.5)).collect();
+        let shot = Shot { frames: 120, view: View::Near, size: 1.8, way: way.clone(), ..default() };
+        let shed = house(6.0, 8.0, 2.0, 5.0); // in the middle of the way, on one side of it
+        let path = NearPath::new(&shot, &DexSky::default(), &DexAir::default(), &[shed.clone()], &Vec::new(), 4.0);
+        for step in 0..=20 {
+            let time = step as f32 / 20.0;
+            let (eye, there) = (path.at(time).translation, Vec3::X * 12.0 * time);
+            assert!((8.0..12.0).contains(&eye.distance(there)), "{time} {eye}");
+            assert!(shed.gap(eye) > 1.0 && !shed.hides(eye, there + Vec3::Y), "{time} {eye}");
+        }
+        assert_eq!(along(&[], 0.5), None);
+        assert_eq!(along(&way[..1], 7.0), Some(Vec3::ZERO));
+        assert_eq!(along(&[(0.2, Vec3::ZERO), (0.4, Vec3::X)], 0.3).map(|at| (at.x * 100.0).round()), Some(50.0));
+        assert_eq!(along(&[(0.2, Vec3::ZERO), (0.4, Vec3::X)], 0.0), Some(Vec3::ZERO));
+        assert_eq!(along(&[(0.2, Vec3::ZERO), (0.4, Vec3::X)], 1.0), Some(Vec3::X));
+    }
+
+    #[test]
+    fn who_runs_is_also_somewhere_between_two_pictures() {
+        let at = |x: f32, who: u32| Block { middle: Vec3::X * x, half: Vec3::ONE, turn: 0.0, who };
+        let crowd = vec![(0.0, vec![at(0.0, 1), at(50.0, 2)]), (1.0, vec![at(50.0, 2), at(8.0, 1)])];
+        let seen = |second: f32| there(&crowd, second).iter().find(|one| one.who == 1).map(|one| one.middle.x);
+        assert_eq!([seen(-1.0), seen(0.25), seen(0.75), seen(9.0)], [Some(0.0), Some(2.0), Some(6.0), Some(8.0)]);
+        assert!(there(&Vec::new(), 1.0).is_empty());
+    }
+
+    #[test]
+    fn reads_the_shots_in_the_order_of_their_seconds() {
+        let shots = parse_shots(r#"[{"from": 12.5, "frames": 90, "view": "near", "at": [1, 2.5, 3], "size": 5, "way": [[0.5, 1, 2, 3], ["x"]],
+                                     "crowd": [[0.5, [[1, 2, 3, 1, 1, 2, 0.5, 4], [7]]], [1.0, []]]},
+                                    {"from": 4, "frames": 60, "view": "fly"}, {"frames": 30}]"#);
+        assert_eq!(shots.iter().map(|shot| (shot.from, shot.frames, shot.view)).collect::<Vec<_>>(),
+                   [(0.0, 30, View::Game), (4.0, 60, View::Fly), (12.5, 90, View::Near)]);
+        assert_eq!(shots[2].at, Vec3::new(1.0, 2.5, 3.0));
+        assert_eq!(shots[2].way, [(0.5, Vec3::new(1.0, 2.0, 3.0))]);
+        let there = Block { middle: Vec3::new(1.0, 2.0, 3.0), half: Vec3::new(1.0, 1.0, 2.0), turn: 0.5, who: 4 };
+        assert_eq!(shots[2].crowd, [(0.5, vec![there]), (1.0, Vec::new())]);
+        assert!(parse_shots("nonsense").is_empty());
+    }
+}

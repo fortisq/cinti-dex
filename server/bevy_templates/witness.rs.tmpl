@@ -1,0 +1,477 @@
+//! Writes down what happens while DEX films a game, beside the pictures: what the game says about itself, which
+//! effects were shown where, who struck, was hit or fell, who is in the picture and where the panels of the screen
+//! are. `server/film_scenes.py` reads it (`story.json`) and chooses scenes and words by it. It knows no game: what a
+//! coder calls his things is what stands there.
+
+use bevy::camera::primitives::Aabb;
+use bevy::ecs::system::SystemParam;
+use bevy::light::NotShadowCaster;
+use bevy::prelude::*;
+use bevy::ui::UiGlobalTransform;
+use serde_json::{json, Value};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Mutex;
+
+use crate::actors::{DexModelIndex, DexSwing, DexTextured};
+use crate::hud_skin::Strokes;
+use crate::moves::{DexFall, DexHit, Fallen};
+use crate::scene::{DexGround, DexModel, MODELS};
+use crate::DexPlaytest;
+
+/// Seconds between two looks at everything.
+const PAUSE: f32 = 0.25;
+/// Something is in the picture when it is at least this part of its height.
+const SEEN: f32 = 0.03;
+/// Metres per second from which somebody moves.
+const MOVES: f32 = 0.5;
+/// A panel that covers more than this part of the screen is a veil over the whole picture.
+const VEIL: f32 = 0.7;
+/// More than this nobody reads: a battle of ten thousand shots is a battle after four thousand. What is large is still told.
+const MOST_EVENTS: usize = 4000;
+/// Metres from which something is large.
+const LARGE: f32 = 2.0;
+/// Nobody needs to know the place of every ant.
+const CROWD: usize = 150;
+/// So many of the largest are told with their place on the screen: there the words of a trailer do not lie.
+const BOXES: usize = 8;
+/// Metres from which a thing that is moved can hide something: a flag that is raised, a lift, a gate.
+const HIDES: f32 = 0.8;
+/// And up to which size it is still a thing and not the sky or the land.
+const A_THING: f32 = 40.0;
+/// Everybody who is told has a number, so that he is found again in the next picture. From here on it is something that the game
+/// has built from its own shapes: a ship, a car, a ball.
+pub(crate) const BUILT: u32 = 1 << 20;
+
+static ON: AtomicBool = AtomicBool::new(false);
+static BURSTS: Mutex<Vec<(&'static str, Vec3, f32)>> = Mutex::new(Vec::new());
+/// How bright each written picture is and how much there is to see in it, both 0 to 1.
+static LIGHT: Mutex<BTreeMap<u32, (f32, f32)>> = Mutex::new(BTreeMap::new());
+
+/// fx.rs: this burst is shown here.
+pub fn effect(kind: &'static str, place: Vec3, size: f32) {
+    if ON.load(Ordering::Relaxed) {
+        if let Ok(mut bursts) = BURSTS.lock() {
+            bursts.push((kind, place, size));
+        }
+    }
+}
+
+/// film.rs: one picture (RGBA, 8 bits each) as it is written.
+pub fn picture(number: u32, pixels: &[u8]) {
+    let (mut count, mut sum, mut squares) = (0.0f64, 0.0f64, 0.0f64);
+    for pixel in pixels.chunks_exact(4).step_by(97) {
+        let light = (0.2126 * f64::from(pixel[0]) + 0.7152 * f64::from(pixel[1]) + 0.0722 * f64::from(pixel[2])) / 255.0;
+        (count, sum, squares) = (count + 1.0, sum + light, squares + light * light);
+    }
+    if count > 0.0 {
+        let mean = sum / count;
+        let detail = (squares / count - mean * mean).max(0.0).sqrt();
+        if let Ok(mut light) = LIGHT.lock() {
+            light.insert(number, (mean as f32, detail as f32));
+        }
+    }
+}
+
+#[derive(Resource, Default)]
+pub struct Witness {
+    /// Second of the film's own clock; before 0 nothing counts.
+    pub second: f32,
+    /// The picture is taken by a camera of the film, not by that of the game: no panels are in it.
+    pub without_panels: bool,
+    deeds: Vec<(&'static str, Entity)>,
+    events: Vec<Value>,
+    looks: Vec<Value>,
+    said: String,
+    /// What the game says about each thing a player can do, in its own language.
+    can: BTreeMap<String, String>,
+    after: f32,
+    were: HashMap<Entity, Vec3>,
+    /// Things that go nowhere by themselves and yet were somewhere else before.
+    moved: HashSet<Entity>,
+    /// Where what the game has built itself was when it was first seen.
+    homes: HashMap<Entity, Vec3>,
+    numbers: HashMap<Entity, u32>,
+}
+
+impl Witness {
+    fn number(&mut self, who: Entity) -> u32 {
+        let next = self.numbers.len() as u32 + 1;
+        *self.numbers.entry(who).or_insert(next)
+    }
+}
+
+/// What the game has built from its own shapes, and not from a model.
+#[derive(SystemParam)]
+#[allow(clippy::type_complexity)]
+pub struct Built<'w, 's> {
+    // What throws no shadow is light, rain, a mark or the sky.
+    shapes: Query<'w, 's, (Entity, &'static Aabb, &'static GlobalTransform, &'static InheritedVisibility),
+                  (With<Mesh3d>, Without<DexTextured>, Without<DexGround>, Without<NotShadowCaster>)>,
+    places: Query<'w, 's, &'static GlobalTransform>,
+    parents: Query<'w, 's, &'static ChildOf>,
+    others: Query<'w, 's, (), Or<(With<DexModelIndex>, With<DexGround>)>>,
+}
+
+impl Built<'_, '_> {
+    /// Those of them that go about, each as one box around all its parts: who, middle, half its size. The largest first.
+    fn movers(&self, homes: &mut HashMap<Entity, Vec3>, moved: &mut HashSet<Entity>) -> Vec<(Entity, Vec3, Vec3)> {
+        let mut whole: BTreeMap<Entity, (Vec3, Vec3)> = BTreeMap::new();
+        for (part, bounds, place, _) in self.shapes.iter().filter(|(.., visible)| visible.get()) {
+            // It is one with the highest above it that goes along: a wheel belongs to its car, a car not to its street.
+            let (mut at, mut one) = (part, None);
+            loop {
+                if self.others.contains(at) {
+                    one = None;
+                    break;
+                }
+                if let Ok(now) = self.places.get(at).map(GlobalTransform::translation) {
+                    if homes.entry(at).or_insert(now).distance(now) > 0.3 {
+                        moved.insert(at);
+                    }
+                    one = if moved.contains(&at) { Some(at) } else { one };
+                }
+                let Ok(parent) = self.parents.get(at) else { break; };
+                at = parent.parent();
+            }
+            let Some(one) = one else { continue; };
+            let (middle, shape) = (place.transform_point(bounds.center.into()), place.affine());
+            let half = [Vec3::X, Vec3::Y, Vec3::Z].map(|axis| shape.transform_vector3(axis * Vec3::from(bounds.half_extents)).abs()).into_iter().sum::<Vec3>();
+            let all = whole.entry(one).or_insert((middle - half, middle + half));
+            *all = (all.0.min(middle - half), all.1.max(middle + half));
+        }
+        let mut all: Vec<(Entity, Vec3, Vec3)> = whole.into_iter().map(|(one, (low, high))| (one, (low + high) / 2.0, (high - low) / 2.0))
+            .filter(|(_, _, half)| (HIDES..A_THING).contains(&(2.0 * half.max_element()))).collect();
+        all.sort_by(|a, b| b.2.max_element().total_cmp(&a.2.max_element()).then(a.0.cmp(&b.0)));
+        all
+    }
+}
+
+/// One of the crowd: middle, half its size, turn, number.
+fn row(middle: Vec3, half: Vec3, turn: f32, number: u32) -> Value {
+    json!([short(middle.x), short(middle.y), short(middle.z), short(half.x), short(half.y), short(half.z), short(turn), number])
+}
+
+/// Only while a film is made.
+pub fn plugin(app: &mut App) {
+    ON.store(true, Ordering::Relaxed);
+    app.insert_resource(Witness { after: f32::MIN, second: -1.0, ..default() })
+        .add_observer(|deed: On<Insert<DexSwing>>, mut all: ResMut<Witness>| all.deeds.push(("strikes", deed.entity)))
+        .add_observer(|deed: On<Insert<DexHit>>, mut all: ResMut<Witness>| all.deeds.push(("is hit", deed.entity)))
+        .add_observer(|deed: On<Insert<DexFall>>, mut all: ResMut<Witness>| all.deeds.push(("falls", deed.entity)))
+        .add_systems(Last, (note_events, look).chain());
+}
+
+type Eye<'a> = (&'a Camera, &'a GlobalTransform, &'a Projection);
+
+fn front<'a>(cameras: impl Iterator<Item = Eye<'a>>) -> Option<Eye<'a>> {
+    cameras.filter(|(camera, ..)| camera.is_active).max_by_key(|(camera, ..)| camera.order)
+}
+
+/// How high something of one metre is at this place, as a part of the picture's height.
+fn part_of_picture(eye: &GlobalTransform, lens: &Projection, at: Vec3) -> f32 {
+    let deep = eye.forward().dot(at - eye.translation());
+    match lens {
+        Projection::Perspective(lens) if deep > 0.05 => 0.5 / (deep * (lens.fov / 2.0).tan()),
+        Projection::Orthographic(lens) if deep > 0.0 => 1.0 / lens.area.height().max(0.01),
+        _ => 0.0,
+    }
+}
+
+/// Where in the picture: from 0, 0 (top left) to 1, 1. None = outside.
+fn in_picture(camera: &Camera, eye: &GlobalTransform, at: Vec3) -> Option<Vec2> {
+    let place = camera.world_to_ndc(eye, at)?;
+    (place.x.abs() < 1.0 && place.y.abs() < 1.0 && (0.0..=1.0).contains(&place.z))
+        .then(|| Vec2::new(place.x + 1.0, 1.0 - place.y) / 2.0)
+}
+
+fn short(value: f32) -> f64 {
+    (f64::from(value) * 1000.0).round() / 1000.0
+}
+
+fn role_of(model: &DexModel) -> &'static str {
+    if model.look_of.is_empty() { model.role } else { model.look_of }
+}
+
+/// How large it is in metres: a tank by its length, a tower by its height.
+fn metres(model: &DexModel, place: &GlobalTransform) -> f32 {
+    model.height.max(model.width).max(model.length) * place.to_scale_rotation_translation().0.y.abs()
+}
+
+/// What of the picture it fills, from its left top to its right bottom corner; None when a part of it is behind the camera.
+fn box_in_picture(camera: &Camera, eye: &GlobalTransform, model: &DexModel, place: &GlobalTransform) -> Option<Rect> {
+    let mut whole: Option<Rect> = None;
+    for corner in 0..8 {
+        let part = |bit: usize, size: f32| if corner & bit == 0 { -0.5 * size } else { 0.5 * size };
+        let at = place.transform_point(Vec3::new(part(1, model.width), part(2, model.height) + 0.5 * model.height, part(4, model.length)));
+        let seen = camera.world_to_ndc(eye, at).filter(|seen| seen.z > 0.0 && seen.is_finite())?;
+        let point = Vec2::new(seen.x + 1.0, 1.0 - seen.y) / 2.0;
+        whole = Some(whole.map_or(Rect::from_corners(point, point), |all| all.union_point(point)));
+    }
+    let shown = whole?.intersect(Rect::new(0.0, 0.0, 1.0, 1.0));
+    (!shown.is_empty()).then_some(shown)
+}
+
+fn note_events(
+    mut all: ResMut<Witness>,
+    cameras: Query<(&Camera, &GlobalTransform, &Projection)>,
+    who: Query<(&DexModelIndex, &GlobalTransform)>,
+) {
+    let all = &mut *all;
+    let bursts = BURSTS.lock().map(|mut bursts| std::mem::take(&mut *bursts)).unwrap_or_default();
+    let deeds = std::mem::take(&mut all.deeds);
+    if all.second < 0.0 {
+        return;
+    }
+    let eye = front(cameras.iter());
+    let bursts = bursts.into_iter().map(|(kind, place, size)| ("effect", kind, "", place, size));
+    let deeds = deeds.into_iter().filter_map(|(what, entity)| {
+        let (index, place) = who.get(entity).ok()?;
+        let model = &MODELS[index.0];
+        Some((what, role_of(model), model.kind, place.translation(), metres(model, place)))
+    });
+    for (what, name, kind, place, size) in bursts.chain(deeds) {
+        let small = size < LARGE || matches!(what, "strikes" | "is hit");
+        if all.events.len() >= if small { MOST_EVENTS } else { 3 * MOST_EVENTS } {
+            continue;
+        }
+        let seen = eye.and_then(|(camera, eye, lens)| {
+            let at = in_picture(camera, eye, place)?;
+            Some([short(at.x), short(at.y), short(size * part_of_picture(eye, lens, place))])
+        });
+        all.events.push(json!({
+            "at": short(all.second), "what": what, "name": name, "kind": kind, "size": short(size),
+            "place": place.to_array().map(short), "seen": seen,
+        }));
+    }
+}
+
+/// Pieces that touch are one panel, unless that would make a panel out of an empty corner.
+fn panels(mut pieces: Vec<Rect>) -> Vec<Rect> {
+    let area = |one: &Rect| one.width() * one.height();
+    loop {
+        let joined = (0..pieces.len()).find_map(|one| (one + 1..pieces.len()).find_map(|other| {
+            let (a, b) = (pieces[one], pieces[other]);
+            let both = a.union(b);
+            let near = !a.inflate(4.0).intersect(b.inflate(4.0)).is_empty();
+            (near && area(&both) <= 1.35 * (area(&a) + area(&b) - area(&a.intersect(b)))).then_some((one, other, both))
+        }));
+        let Some((one, other, both)) = joined else { return pieces; };
+        pieces[one] = both;
+        pieces.swap_remove(other);
+    }
+}
+
+/// Four times a second: what the game says, who is in the picture, and what of the screen lies over it.
+#[allow(clippy::type_complexity)]
+pub fn look(
+    mut all: ResMut<Witness>,
+    play: Res<DexPlaytest>,
+    cameras: Query<(&Camera, &GlobalTransform, &Projection)>,
+    things: Query<(Entity, &DexModelIndex, &GlobalTransform, &InheritedVisibility, Has<Fallen>, Option<&ChildOf>)>,
+    grounds: Query<(), With<DexGround>>,
+    built: Built,
+    nodes: Query<(&ComputedNode, &UiGlobalTransform, &InheritedVisibility, Option<&BackgroundColor>,
+                  Has<ImageNode>, Has<Text>, Has<MaterialNode<Strokes>>)>,
+) {
+    let all = &mut *all;
+    if all.second < 0.0 || all.second < all.after {
+        return;
+    }
+    let step = if all.after < 0.0 { PAUSE } else { all.second - (all.after - PAUSE) };
+    all.after = all.second + PAUSE - 1e-3;
+    let mut told = serde_json::Map::new();
+    told.insert("at".into(), short(all.second).into());
+    for (name, what) in &play.actions {
+        if !all.can.contains_key(name) {
+            all.can.insert(name.clone(), what.clone());
+        }
+    }
+    if play.state != all.said {
+        all.said.clone_from(&play.state);
+        if let Ok(state) = serde_json::from_str::<Value>(&play.state) {
+            told.insert("state".into(), state);
+        }
+    }
+    let Some((camera, eye, lens)) = front(cameras.iter()) else {
+        all.looks.push(told.into());
+        return;
+    };
+    // By role: how many, how many of them move, how high the largest is, how many lie there.
+    let mut seen: BTreeMap<&str, (u32, u32, f32, u32)> = BTreeMap::new();
+    let mut now = HashMap::new();
+    // Who goes about is told with his place, also outside the picture: a camera of the film wants to know who will be in its way.
+    let (mut crowd, mut props) = (Vec::new(), Vec::new());
+    let mut boxes: Vec<(Rect, bool)> = Vec::new();
+    for (entity, index, place, visible, fallen, parent) in &things {
+        if !visible.get() || parent.is_some_and(|parent| grounds.contains(parent.parent())) {
+            continue;
+        }
+        let (model, at) = (&MODELS[index.0], place.translation());
+        let was = all.were.get(&entity).copied().unwrap_or(at);
+        now.insert(entity, at);
+        let middle = at + Vec3::Y * model.height * 0.5;
+        let goes = matches!(model.kind, "character" | "vehicle");
+        if !goes && at.distance(was) > 0.2 {
+            all.moved.insert(entity);
+        }
+        let told = if goes { &mut crowd } else { &mut props };
+        if told.len() < CROWD && (goes || all.moved.contains(&entity) && metres(model, place) > HIDES) {
+            let (size, turn, _) = place.to_scale_rotation_translation();
+            let (half, ahead) = (Vec3::new(model.width, model.height, model.length) * size.abs() / 2.0, turn * Vec3::Z);
+            told.push(row(at + Vec3::Y * half.y, half, ahead.x.atan2(ahead.z), all.number(entity)));
+        }
+        let Some(_) = in_picture(camera, eye, middle) else { continue; };
+        let large = metres(model, place) * part_of_picture(eye, lens, middle);
+        if large < SEEN {
+            continue;
+        }
+        let known = seen.entry(role_of(model)).or_default();
+        known.0 += 1;
+        known.1 += u32::from(at.distance(was) > MOVES * step);
+        known.2 = known.2.max(large);
+        known.3 += u32::from(fallen);
+        if goes || all.moved.contains(&entity) {
+            let moves = at.distance(was) > MOVES * step;
+            boxes.extend(box_in_picture(camera, eye, model, place).map(|shown| (shown, moves)));
+        }
+    }
+    for (entity, middle, half) in built.movers(&mut all.homes, &mut all.moved).into_iter().take(CROWD) {
+        props.push(row(middle, half, 0.0, BUILT + all.number(entity)));
+    }
+    boxes.sort_by(|a, b| (b.0.width() * b.0.height()).total_cmp(&(a.0.width() * a.0.height())));
+    all.were = now;
+    told.insert("seen".into(), seen.into_iter()
+        .map(|(role, (count, moving, large, lying))| (role.to_string(), json!([count, moving, short(large), lying])))
+        .collect::<serde_json::Map<_, _>>().into());
+    told.insert("crowd".into(), crowd.into());
+    if !props.is_empty() {
+        told.insert("props".into(), props.into());
+    }
+    if !boxes.is_empty() {
+        told.insert("boxes".into(), boxes.iter().take(BOXES).map(|(shown, moves)| json!([
+            short(shown.min.x), short(shown.min.y), short(shown.max.x), short(shown.max.y), u8::from(*moves)])).collect::<Vec<_>>().into());
+    }
+    told.insert("eye".into(), json!(eye.translation().to_array().map(short)));
+    told.insert("deep".into(), matches!(lens, Projection::Perspective(_)).into());
+    if let Some(look) = crate::views::Look::of(eye, lens) {
+        told.insert("ahead".into(), json!(look.ahead.to_array().map(short)));
+        told.insert("lens".into(), json!([short(look.angle), short(look.flat)]));
+    }
+    let screen = camera.physical_target_size().map(|size| size.as_vec2()).unwrap_or(Vec2::ONE);
+    if !all.without_panels {
+        let window = Rect::from_corners(Vec2::ZERO, screen);
+        let pieces: Vec<Rect> = nodes.iter().filter_map(|(node, place, visible, back, picture, text, strokes)| {
+            let size = node.size();
+            let painted = picture || text || strokes || back.is_some_and(|back| back.0.to_srgba().alpha > 0.05);
+            if !visible.get() || !painted || size.x < 3.0 || size.y < 3.0 {
+                return None;
+            }
+            let one = Rect::from_center_size(place.transform_point2(Vec2::ZERO), size).intersect(window);
+            (!one.is_empty() && one.width() * one.height() < VEIL * screen.x * screen.y).then_some(one)
+        }).take(600).collect();
+        let found = panels(pieces);
+        told.insert("panels".into(), found.iter().take(60).map(|one| {
+            json!([short(one.min.x / screen.x), short(one.min.y / screen.y), short(one.max.x / screen.x), short(one.max.y / screen.y)])
+        }).collect::<Vec<_>>().into());
+    }
+    all.looks.push(told.into());
+}
+
+/// film.rs: everything that was seen, beside the pictures.
+pub fn write(all: &Witness, folder: &Path, actions: &[(f32, String)]) {
+    let names: BTreeMap<&str, [&str; 2]> = MODELS.iter().rev().map(|model| (role_of(model), [model.name, model.kind])).collect();
+    let light: Vec<Value> = LIGHT.lock().map(|light| light.iter()
+        .map(|(number, (mean, detail))| json!([number, short(*mean), short(*detail)])).collect()).unwrap_or_default();
+    let story = json!({
+        "schema": "cinti-dex.film-story/1", "looks": all.looks, "events": all.events, "light": light, "names": names,
+        "actions": actions.iter().map(|(at, name)| json!({ "at": short(*at), "name": name, "says": all.can.get(name) })).collect::<Vec<_>>(),
+    });
+    if let Err(error) = std::fs::write(folder.join("story.json"), story.to_string()) {
+        warn!("DEX_FILM cannot write story.json: {error}");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pieces_of_a_panel_become_one_and_two_corners_stay_two() {
+        let plate = Rect::new(10.0, 10.0, 210.0, 70.0);
+        let word = Rect::new(20.0, 20.0, 90.0, 40.0);
+        let beside = Rect::new(212.0, 10.0, 260.0, 70.0);
+        let far = Rect::new(900.0, 600.0, 1000.0, 700.0);
+        let mut found = panels(vec![plate, word, far, beside]);
+        found.sort_by(|a, b| a.min.x.total_cmp(&b.min.x));
+        assert_eq!(found, [Rect::new(10.0, 10.0, 260.0, 70.0), far]);
+        // A strip at the side and one at the bottom that meet in the corner leave the middle free.
+        assert_eq!(panels(vec![Rect::new(0.0, 0.0, 40.0, 1000.0), Rect::new(0.0, 960.0, 1900.0, 1000.0)]).len(), 2);
+    }
+
+    #[test]
+    fn a_flag_that_is_raised_is_told_and_one_that_hangs_is_not() {
+        let find = |goes: bool| MODELS.iter().position(|model| {
+            goes == matches!(model.kind, "character" | "vehicle") && model.height.max(model.width) > 0.1
+        });
+        let (Some(flag), Some(guard)) = (find(false), find(true)) else { return; };
+        let mut app = App::new();
+        app.insert_resource(Witness { after: f32::MIN, ..default() }).init_resource::<DexPlaytest>().add_systems(Update, look);
+        app.world_mut().spawn((Camera::default(), GlobalTransform::default(), Projection::default()));
+        let place = |x: f32, y: f32| GlobalTransform::from(Transform::from_xyz(x, y, 0.0).with_scale(Vec3::splat(20.0)));
+        let raised = app.world_mut().spawn((DexModelIndex(flag), place(1.0, -5.0), InheritedVisibility::VISIBLE)).id();
+        app.world_mut().spawn((DexModelIndex(flag), place(9.0, 0.0), InheritedVisibility::VISIBLE));
+        app.world_mut().spawn((DexModelIndex(guard), place(5.0, 0.0), InheritedVisibility::VISIBLE));
+        for step in 0..3 {
+            app.world_mut().resource_mut::<Witness>().second = step as f32;
+            if step == 1 {
+                *app.world_mut().get_mut::<GlobalTransform>(raised).unwrap() = place(1.0, 0.0);
+            }
+            app.update();
+        }
+        let looks = &app.world().resource::<Witness>().looks;
+        assert_eq!(looks.iter().map(|look| look["crowd"].as_array().unwrap().len()).collect::<Vec<_>>(), [1, 1, 1]);
+        assert_eq!(looks.iter().map(|look| look["props"].as_array().map_or(0, Vec::len)).collect::<Vec<_>>(), [0, 1, 1]);
+        assert_eq!(looks[2]["props"][0][0], 1.0);
+        let guard = |look: usize| looks[look]["crowd"][0][7].as_u64().unwrap();
+        assert!(guard(0) == guard(2) && guard(0) != looks[2]["props"][0][7].as_u64().unwrap(), "everybody keeps a number of his own");
+    }
+
+    #[test]
+    fn a_ship_the_game_has_built_is_told_as_one_thing_when_it_flies() {
+        let mut app = App::new();
+        app.insert_resource(Witness { after: f32::MIN, ..default() }).init_resource::<DexPlaytest>().add_systems(Update, look);
+        app.world_mut().spawn((Camera::default(), GlobalTransform::default(), Projection::default()));
+        let shape = |x: f32, y: f32, half: f32| (Mesh3d(Handle::default()), Aabb::from_min_max(Vec3::splat(-half), Vec3::splat(half)),
+                                                  GlobalTransform::from_xyz(x, y, 0.0), InheritedVisibility::VISIBLE);
+        // A world the game keeps all its shapes in, a ship with a wing, a small shot, and a rock that stays.
+        let whole = app.world_mut().spawn(GlobalTransform::default()).id();
+        let ship = app.world_mut().spawn((shape(0.0, 0.0, 1.0), ChildOf(whole))).id();
+        let wing = app.world_mut().spawn((shape(2.0, 0.0, 0.5), ChildOf(ship))).id();
+        let shot = app.world_mut().spawn((shape(0.0, 9.0, 0.1), ChildOf(whole))).id();
+        app.world_mut().spawn((shape(20.0, 0.0, 3.0), ChildOf(whole)));
+        for step in 0..3 {
+            app.world_mut().resource_mut::<Witness>().second = step as f32;
+            for (one, at) in [(ship, Vec3::ZERO), (wing, Vec3::X * 2.0), (shot, Vec3::Y * 9.0)] {
+                *app.world_mut().get_mut::<GlobalTransform>(one).unwrap() = GlobalTransform::from_translation(at + Vec3::Z * 9.0 * step as f32);
+            }
+            app.update();
+        }
+        let looks = &app.world().resource::<Witness>().looks;
+        assert_eq!(looks.iter().map(|look| look["props"].as_array().map_or(0, Vec::len)).collect::<Vec<_>>(), [0, 1, 1]);
+        let told: Vec<f64> = looks[2]["props"][0].as_array().unwrap().iter().filter_map(Value::as_f64).collect();
+        assert_eq!(told[..6], [0.75, 0.0, 18.0, 1.75, 1.0, 1.0], "the ship with its wing");
+        assert!(told[7] >= f64::from(BUILT) && looks[1]["props"][0][7] == looks[2]["props"][0][7]);
+    }
+
+    #[test]
+    fn a_dark_and_a_full_picture_are_told_apart() {
+        picture(900_001, &[0u8, 0, 0, 255].repeat(97 * 40));
+        let checks: Vec<u8> = (0..97 * 40).flat_map(|at| if (at / 97) % 2 == 0 { [255u8; 4] } else { [0, 0, 0, 255] }).collect();
+        picture(900_002, &checks);
+        let light = LIGHT.lock().unwrap();
+        assert_eq!(light[&900_001], (0.0, 0.0));
+        assert!((light[&900_002].0 - 0.5).abs() < 0.03 && light[&900_002].1 > 0.45, "{:?}", light[&900_002]);
+    }
+}

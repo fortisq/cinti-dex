@@ -1,0 +1,1628 @@
+//! Menus: how the screens of hud.json look, and what mouse, keyboard and gamepad do on them.
+//!
+//! `paint_screen` draws, `control` turns input into clicks. Both work on plain numbers.
+
+use bevy::prelude::*;
+
+use crate::hud::{Hud, HudClick, HudMap, State, Used};
+use crate::hud_paint::{bag_slot, boxed, inside, mix, paint_map, plain_slot, square, Hot, MapUp, Pen,
+                       Sheet, BODY, MARGIN, SMALL, STRONG};
+use crate::hud_levels::{best_line, levels_screen, walk, BEST_HIGH, LEVELS};
+use crate::hud_settings::{along_the_groups, beside, roll_screen, tabs_screen, ROLL, TABS};
+use crate::hud_skin::{brightness, solid, BarShape, Draw, Shape, Strokes};
+use crate::hud_spec::{Anchor, Entry, Kind, Screen};
+use crate::hud_title::{arrived, swell, Lettering};
+use crate::words::word;
+
+const FADE_SECONDS: f32 = 0.18;
+const BUTTON: Vec2 = Vec2::new(420.0, 64.0);
+/// A button with a small line under its words.
+const TWO_LINES: f32 = 80.0;
+const GAP: f32 = 14.0;
+const LINE_HIGH: f32 = 58.0;
+/// One press of a key moves a slider this far.
+const SLIDER_STEP: f32 = 0.05;
+
+// ---------------------------------------------------------------------------
+// Looks
+// ---------------------------------------------------------------------------
+
+/// Draws the open screen over everything.
+pub fn paint_screen(sheet: &mut Sheet, hud: &Hud, name: &str, screen: &Screen) {
+    if screen.layout == crate::hud_ending::PAGE {
+        return crate::hud_ending::paint(sheet, hud, screen);
+    }
+    let fade = sheet.fade;
+    let page = (hud.open_for / FADE_SECONDS).clamp(0.0, 1.0);
+    sheet.fade = (hud.dark_for / FADE_SECONDS).clamp(0.0, 1.0);
+    let all = boxed(0.0, 0.0, sheet.size.x, sheet.size.y);
+    let own = [TABS, ROLL, LEVELS].contains(&screen.layout.as_str());
+    let wide = !own && screen.items.iter()
+        .any(|item| matches!(item.kind, Kind::Card | Kind::Choice | Kind::Slots));
+    let layout = match screen.layout.as_str() {
+        "" if name == "main_menu" => "left",
+        "" if matches!(name, "victory" | "defeat") => "result",
+        named => named,
+    };
+    let state = hud.states.get(name).cloned().unwrap_or_default();
+    let title = state.title.clone().unwrap_or_else(|| screen.title.clone());
+    let line = state.note.clone().unwrap_or_else(|| screen.line.clone());
+    let tone = state.tone.clone().unwrap_or_else(|| screen.tone.clone());
+    let icon = state.icon.clone().unwrap_or_else(|| screen.icon.clone());
+    let words = Words { title, line, tone, icon };
+    let dark = if screen.see_through { 0.35 } else { 0.0 };
+    if wide {
+        sheet.scrim(all, 0.90 - dark, 0.86 - dark, false);
+        sheet.fade = page;
+        wide_screen(sheet, hud, name, screen, &words);
+    } else if layout == LEVELS {
+        sheet.scrim(all, 0.90 - dark, 0.86 - dark, false);
+        sheet.fade = page;
+        levels_screen(sheet, hud, name, screen, &words);
+    } else if layout == "left" {
+        if let Some(loading) = hud.loading.as_ref() {
+            sheet.fade *= 1.0 - loading.solid; // the picture of the loading has its own dark side
+        }
+        if hud.has_lettering() {
+            // The name and the buttons bring their own ground along: only the side they stand on is a little darker, and
+            // less so in a look like paper, whose bright world would turn grey.
+            let paper = brightness(sheet.color("panel")) > brightness(sheet.color("text"));
+            let (side, wide, low) = if paper { (0.40, 0.6, 0.28) } else { (0.60, 0.7, 0.38) };
+            sheet.scrim(Rect::new(all.min.x, all.min.y, all.min.x + all.width() * wide, all.max.y), side - dark, 0.0, true);
+            sheet.scrim(all, 0.0, low, false);
+        } else {
+            sheet.scrim(all, 0.90 - dark, 0.06, true);
+            sheet.scrim(all, 0.20, 0.45, false);
+        }
+        sheet.fade = if hud.loading.is_some() || hud.opening.is_some() { 1.0 } else { page };
+        left_screen(sheet, hud, name, screen, &words);
+    } else if layout == "result" {
+        sheet.scrim(all, 0.62 - dark, 0.72 - dark, false);
+        sheet.fade = page;
+        result_screen(sheet, hud, name, screen, &words);
+    } else {
+        sheet.scrim(all, 0.66 - dark, 0.66 - dark, false);
+        sheet.fade = page;
+        match layout {
+            TABS => tabs_screen(sheet, hud, name, screen, &words),
+            ROLL => roll_screen(sheet, hud, name, screen, &words),
+            _ => center_screen(sheet, hud, name, screen, &words),
+        }
+    }
+    // Over the paused game the corners are full: the keys stand under the plate of the menu.
+    let plate = sheet.seen.widgets.iter().rev().find(|widget| widget.kind == "screen" && widget.id == name);
+    let under = plate.map(|plate| plate.rect).filter(|_| screen.see_through && !wide && layout != "left")
+        .filter(|plate| plate.max.y + 60.0 < sheet.size.y - MARGIN.y);
+    sheet.fade *= if name == "main_menu" { crate::hud_title::arrived(hud, screen.items.len()) } else { 1.0 };
+    hints(sheet, hud, screen, under);
+    crate::program::corner(sheet, name); // "Version 3"
+    sheet.fade = fade;
+}
+
+pub(crate) struct Words {
+    pub(crate) title: String,
+    pub(crate) line: String,
+    tone: String,
+    icon: String,
+}
+
+impl Words {
+    /// On the dark of a menu.
+    pub(crate) fn color(&self, sheet: &Sheet) -> Srgba {
+        if self.tone.is_empty() { sheet.on_world("text") } else { sheet.glowing(&self.tone) }
+    }
+
+    pub(crate) fn rule(&self, sheet: &Sheet) -> Srgba {
+        sheet.glowing(if self.tone.is_empty() { "accent" } else { &self.tone })
+    }
+
+    fn rule_on_plate(&self, sheet: &Sheet) -> Srgba {
+        sheet.color(if self.tone.is_empty() { "accent" } else { &self.tone })
+    }
+}
+
+fn title_pen(sheet: &Sheet, size: f32, color: Srgba) -> Pen {
+    Pen { caps: sheet.skin.caps, spacing: sheet.skin.spacing * size / 30.0,
+          ..Pen::new(size, color).bold() }
+}
+
+/// The biggest size at which a title fits.
+pub(crate) fn fitting(sheet: &Sheet, title: &str, size: f32, room: f32) -> Pen {
+    let mut pen = title_pen(sheet, size, Srgba::WHITE);
+    while pen.size > size * 0.5 && sheet.width(title, pen) > room {
+        pen = title_pen(sheet, pen.size - 4.0, Srgba::WHITE);
+    }
+    pen.room(room)
+}
+
+fn item_height(sheet: &Sheet, item: &Entry, state: &State, room: f32) -> f32 {
+    match item.kind {
+        Kind::Button => if item.word("under").is_empty() { BUTTON.y } else { TWO_LINES },
+        Kind::Text if item.flag("best") || item.flag("hint") => BEST_HIGH,
+        Kind::Text => {
+            let text = state.text.clone().unwrap_or_else(|| item.word("text"));
+            let size = sheet.real_size(BODY);
+            sheet.letters(false).lines(&text, size, room, 6).0.len() as f32 * size * 1.35
+        }
+        Kind::Slots => {
+            let (columns, count) = item.grid();
+            // A small bag is as high as three rows: the plate beside it needs the room.
+            count.div_ceil(columns).max(3) as f32 * (BAG_SLOT + BAG_GAP) - BAG_GAP + 2.0 * BAG_EDGE
+        }
+        _ => LINE_HIGH,
+    }
+}
+
+/// The room above an item: more where the buttons begin.
+fn gap_above(items: &[Entry], number: usize) -> f32 {
+    let button = |number: usize| items[number].kind == Kind::Button;
+    match number {
+        0 => 0.0,
+        _ if button(number) && !button(number - 1) => 2.0 * GAP,
+        _ => GAP,
+    }
+}
+
+/// Buttons that stand over each other begin their words on one line, beside their icons.
+fn is_list(screen: &Screen) -> bool {
+    screen.items.iter().filter(|item| item.kind == Kind::Button).count() > 1
+}
+
+/// Which keys do something here. Small, on every menu: in the corner or `under` something.
+fn hints(sheet: &mut Sheet, hud: &Hud, screen: &Screen, under: Option<Rect>) {
+    let back = screen.items.iter().any(|item| item.flag("back"));
+    let keys = match (hud.pad, back) {
+        (false, true) => vec![("Enter", word("choose")), ("Esc", word("back"))],
+        (false, false) => vec![("Enter", word("choose"))],
+        (true, true) => vec![("A", word("choose")), ("B", word("back"))],
+        (true, false) => vec![("A", word("choose"))],
+    };
+    let mut pen = Pen::new(SMALL, Srgba::WHITE);
+    let wide = keys.iter().map(|(key, what)| sheet.width(what, pen) + sheet.key_width(key) + 38.0)
+        .sum::<f32>() - 28.0;
+    let (mut x, y) = match under {
+        Some(plate) => (plate.center().x + wide / 2.0, plate.max.y + 34.0),
+        None => (sheet.size.x - MARGIN.x, sheet.size.y - MARGIN.y - 14.0),
+    };
+    let anchor = if under.is_some() { Anchor::new(0, 0) } else { Anchor::new(1, 1) };
+    sheet.begin("hints", "hints", anchor, boxed(x - wide, y - 14.0, wide, 28.0));
+    // Only now: before, a light plate may have been behind the words, and dark on dark cannot be read.
+    pen.color = sheet.on_world("text");
+    for (key, what) in keys.into_iter().rev() {
+        x -= sheet.width(what, pen);
+        sheet.write(x, y, what, pen);
+        x -= sheet.key_width(key) + 10.0;
+        sheet.key(x, y, key);
+        x -= 28.0;
+    }
+}
+
+/// The left edge of a title and its buttons.
+pub(crate) fn left_edge(sheet: &Sheet) -> f32 {
+    (sheet.size.x * 0.078).min(200.0)
+}
+
+/// Where the name on a title stands, and what comes under it.
+struct Head {
+    room: f32,
+    top: f32,
+    title: Pen,
+    lettering: Option<Lettering>,
+    /// So high are the letters, and all of the page together.
+    letters: f32,
+    high: f32,
+}
+
+/// A whole sentence that somebody has put under the name (what has become of a saved game) is not squeezed into one line: how it
+/// is written, and how much higher it is. A few words are written as ever, and so is the line of the game itself.
+fn sentence(sheet: &Sheet, hud: &Hud, line: &str) -> Option<(Pen, f32)> {
+    const WIDE: f32 = 760.0;
+    let pen = Pen::new(26.0, sheet.color("text")).room(WIDE);
+    let said = hud.states.get("main_menu").is_some_and(|state| state.note.as_deref() == Some(line));
+    (said && sheet.width(line, pen) > WIDE).then(|| (pen, sheet.more_than_one(line, pen, 3) + 12.0))
+}
+
+fn head_of_title(sheet: &Sheet, hud: &Hud, screen: &Screen, title: &str, line: &str) -> Head {
+    let room = (sheet.size.x * 0.6).min(1300.0);
+    let usual = State::default();
+    let high: f32 = screen.items.iter().enumerate().map(|(number, item)| {
+        item_height(sheet, item, hud.states.get(&item.id).unwrap_or(&usual), BUTTON.x)
+            + gap_above(&screen.items, number)
+    }).sum();
+    let below = if line.is_empty() { 60.0 } else { 120.0 + sentence(sheet, hud, line).map_or(0.0, |one| one.1) };
+    // A long name in several lines may not push the buttons out of the picture.
+    let free = (sheet.size.y - 150.0 - below - high).clamp(90.0, 300.0);
+    let lettering = Lettering::of(sheet, hud, title, Vec2::new(room, free));
+    let pen = fitting(sheet, title, 104.0, room);
+    let letters = lettering.as_ref().map_or(pen.size, Lettering::high);
+    let high = letters + below + high;
+    Head { room, top: ((sheet.size.y - high) * 0.52).max(60.0), title: pen, lettering, letters, high }
+}
+
+/// The page of the loading has the name exactly where the title has it.
+pub(crate) fn name_on_title(sheet: &mut Sheet, hud: &Hud) {
+    let Some(screen) = hud.spec.as_ref().and_then(|spec| spec.screens.get("main_menu")) else { return; };
+    let state = hud.states.get("main_menu").cloned().unwrap_or_default();
+    let title = state.title.unwrap_or_else(|| screen.title.clone());
+    let line = state.note.unwrap_or_else(|| screen.line.clone());
+    let head = head_of_title(sheet, hud, screen, &title, &line);
+    let x = left_edge(sheet);
+    sheet.begin("main_menu", "loading", Anchor::new(-1, 0), boxed(x, head.top, head.room, head.letters));
+    match &head.lettering {
+        Some(lettering) => lettering.paint(sheet, x, head.top, 1.0),
+        None => _ = sheet.write(x, head.top + head.letters * 0.5, &title, Pen { color: sheet.on_world("text"), ..head.title }),
+    }
+}
+
+fn left_screen(sheet: &mut Sheet, hud: &Hud, name: &str, screen: &Screen, words: &Words) {
+    let x = left_edge(sheet);
+    let Head { room, top, title, lettering, letters, high } = head_of_title(sheet, hud, screen, &words.title, &words.line);
+    let usual = State::default();
+    sheet.begin(name, "screen", Anchor::new(-1, 0), boxed(x, top, room, high));
+    match &lettering {
+        Some(lettering) => lettering.paint(sheet, x, top, swell(hud)),
+        None => _ = sheet.write(x, top + title.size * 0.5, &words.title, Pen { color: words.color(sheet), ..title }),
+    }
+    let whole = sheet.fade;
+    sheet.fade = whole * arrived(hud, 0);
+    let mut y = top + letters + 12.0;
+    if lettering.is_none() {
+        sheet.fill(boxed(x, y, 96.0, 6.0), words.rule(sheet), 0.0);
+    }
+    y += 46.0;
+    if let Some((pen, more)) = sentence(sheet, hud, &words.line) {
+        let behind = sheet.tag(boxed(x - 16.0, y - 26.0, pen.room + 32.0, more + 40.0));
+        sheet.write_lines(x, y, &words.line, Pen { color: sheet.on_world("text"), ..pen }, 3);
+        sheet.stand_on(behind);
+        y += 60.0 + more;
+    } else if !words.line.is_empty() {
+        sheet.write(x, y, &words.line, Pen::new(28.0, sheet.on_world("text")).room(room));
+        y += 60.0;
+    }
+    let mut place = 0;
+    for (number, item) in screen.items.iter().enumerate() {
+        let state = hud.states.get(&item.id).unwrap_or(&usual);
+        let high = item_height(sheet, item, state, BUTTON.x);
+        y += gap_above(&screen.items, number);
+        // One after the other they come in from the side when the game has just opened.
+        let there = arrived(hud, number + 1);
+        sheet.fade = whole * there;
+        let rect = boxed(x - 36.0 * (1.0 - there), y, BUTTON.x, high);
+        paint_item(sheet, hud, item, state, rect, &mut place, is_list(screen));
+        y += high;
+    }
+    sheet.fade = whole;
+}
+
+/// The title begins where the buttons begin; under it a line as wide as they are. Answers where the rest begins.
+pub(crate) fn head_of_page(sheet: &mut Sheet, left: f32, y: f32, room: f32, words: &Words, title: Pen) -> f32 {
+    let color = if words.tone.is_empty() { sheet.color("text") } else { sheet.color(&words.tone) };
+    if sheet.skin.part("header").is_some() {
+        let back = boxed(left - 20.0, y - 8.0, room + 40.0, title.size + 18.0);
+        sheet.art("header", back, words.rule_on_plate(sheet).with_alpha(0.30), 1.0);
+        sheet.write(left, y + title.size * 0.5 + 1.0, &words.title, Pen { color, ..title });
+    } else {
+        sheet.write(left, y + title.size * 0.5, &words.title, Pen { color, ..title });
+        let y = y + title.size + 14.0;
+        sheet.fill(boxed(left, y, room, 2.0), sheet.color("line").with_alpha(0.6), 0.0);
+        sheet.fill(boxed(left, y - 1.0, 96.0, 4.0), words.rule_on_plate(sheet), 0.0);
+    }
+    y + title.size + 34.0
+}
+
+fn center_screen(sheet: &mut Sheet, hud: &Hud, name: &str, screen: &Screen, words: &Words) {
+    let settings = screen.items.iter().any(|item| matches!(item.kind, Kind::Toggle | Kind::Slider));
+    let wide = if settings { 800.0 } else { 560.0 };
+    let [top_pad, _, bottom_pad, _] = sheet.padding();
+    let room = wide - 88.0;
+    let title = fitting(sheet, &words.title, 52.0, room - 32.0);
+    let usual = State::default();
+    let heights: Vec<f32> = screen.items.iter().map(|item| {
+        item_height(sheet, item, hud.states.get(&item.id).unwrap_or(&usual), room)
+    }).collect();
+    let (lines, _) = sheet.letters(false).lines(&words.line, 22.0, room, 3);
+    let line_high = if words.line.is_empty() { 0.0 } else { lines.len() as f32 * 22.0 * 1.35 + 14.0 };
+    let head = title.size + 34.0 + line_high + 16.0;
+    let high = top_pad + bottom_pad + 36.0 + head
+        + heights.iter().enumerate().map(|(number, high)| high + gap_above(&screen.items, number))
+            .sum::<f32>();
+    let plate = Rect::from_center_size(sheet.size / 2.0, Vec2::new(wide, high));
+    sheet.begin(name, "screen", Anchor::new(0, 0), plate);
+    sheet.plate(plate, sheet.color("line"));
+    let left = plate.min.x + 44.0;
+    let mut y = head_of_page(sheet, left, plate.min.y + top_pad + 18.0, room, words, title);
+    if !words.line.is_empty() {
+        let pen = Pen::new(22.0, sheet.color("muted")).room(room);
+        sheet.paragraph(left, y, &words.line, pen, 3);
+        y += line_high;
+    }
+    y += 16.0;
+    let mut place = 0;
+    for (number, (item, high)) in screen.items.iter().zip(&heights).enumerate() {
+        let state = hud.states.get(&item.id).unwrap_or(&usual);
+        y += gap_above(&screen.items, number);
+        let rect = boxed(left, y, room, *high);
+        paint_item(sheet, hud, item, state, rect, &mut place, is_list(screen));
+        y += high;
+    }
+}
+
+/// "Time 1:21.35" says "Time" with "1:21" too.
+fn is_among(bests: &[String], name: &str, number: &str) -> bool {
+    let (name, number) = (name.trim().to_lowercase(), number.trim());
+    !name.is_empty() && !number.is_empty() && bests.iter().any(|best| {
+        let best = best.to_lowercase();
+        best.strip_prefix(name.as_str()).map(str::trim).is_some_and(|rest| rest == number || rest.starts_with(&format!("{number}.")) || rest.starts_with(&format!("{number},")))
+    })
+}
+
+/// The end of a round: a band across the whole screen with a sign, the title and what was reached.
+fn result_screen(sheet: &mut Sheet, hud: &Hud, name: &str, screen: &Screen, words: &Words) {
+    const SIGN: f32 = 148.0;
+    let usual = State::default();
+    let state = |item: &Entry| hud.states.get(&item.id).unwrap_or(&usual);
+    // A number nobody has reported is left out, instead of a "-" on the page of the result.
+    // One that stands there as a new best result already is not said twice.
+    let bests: Vec<String> = screen.items.iter().filter(|item| item.flag("best")).map(|item| item.word("text")).collect();
+    let stats: Vec<&Entry> = screen.items.iter()
+        .filter(|item| item.kind == Kind::Stat && hud.filled(item).is_some() && !is_among(&bests, &item.word("text"), &hud.stat(item, state(item)))).collect();
+    let buttons = screen.items.iter().filter(|item| item.kind == Kind::Button).count();
+    // "Next" says small under it where it leads, and all of them are as high as the highest.
+    let row = screen.items.iter().filter(|item| item.kind == Kind::Button).map(|item| item_height(sheet, item, state(item), 320.0)).fold(BUTTON.y, f32::max);
+    let others = |item: &&Entry| !matches!(item.kind, Kind::Stat | Kind::Button);
+    let (all, middle) = (sheet.size.x, sheet.size.x / 2.0);
+    let title = fitting(sheet, &words.title, 104.0, all * 0.7);
+    let tone = words.rule(sheet);
+    let more: f32 = screen.items.iter().filter(others)
+        .map(|item| item_height(sheet, item, state(item), 760.0) + GAP).sum();
+    let high = SIGN / 2.0 + 26.0 + title.size + if words.line.is_empty() { 0.0 } else { 60.0 }
+        + if stats.is_empty() { 0.0 } else { 134.0 } + more + 36.0;
+    let whole = SIGN / 2.0 + high + 44.0 + row;
+    let top = ((sheet.size.y - whole) * 0.46).max(24.0) + SIGN / 2.0;
+    sheet.begin(name, "screen", Anchor::new(0, 0), boxed(0.0, top - SIGN / 2.0, all, whole));
+    let band = boxed(0.0, top, all, high);
+    let dark = mix(sheet.dark(), tone, 0.06);
+    sheet.band(band, dark, 0.95);
+    for y in [band.min.y, band.max.y - 2.0] {
+        sheet.band(boxed(all * 0.12, y, all * 0.76, 2.0), tone, 0.85);
+    }
+    // The sign stands on the upper line of the band.
+    let sign = square(middle, top, SIGN);
+    let shape = if sheet.skin.bar == BarShape::Round { Shape::Round } else { Shape::Hex };
+    plain_slot(sheet, shape, sign, mix(dark, tone, 0.20).with_alpha(1.0), tone, 4.0);
+    // Nobody has died in a puzzle. Where somebody can, the page of the game has its own sign.
+    let usual_sign = if words.tone == "bad" { "flag" } else { "trophy" };
+    let icon = if words.icon.is_empty() { usual_sign } else { &words.icon };
+    sheet.icon(icon, square(middle, top, SIGN * 0.52), tone);
+    let (loud, bright) = (words.color(sheet), sheet.on_world("text"));
+    let muted = mix(sheet.on_world("muted"), bright, 0.3);
+    sheet.stand_on(Some((dark, 0.95)));
+    let mut y = top + SIGN / 2.0 + 26.0;
+    sheet.write(middle, y + title.size * 0.5, &words.title, Pen { color: loud, side: 0, ..title });
+    y += title.size;
+    if !words.line.is_empty() {
+        let pen = Pen::new(26.0, bright).center().room(all * 0.6);
+        sheet.write(middle, y + 40.0, &words.line, pen);
+        y += 60.0;
+    }
+    if !stats.is_empty() {
+        let wide = (all * 0.7 / stats.len() as f32).min(300.0);
+        let left = middle - wide * stats.len() as f32 / 2.0;
+        for (number, item) in stats.iter().enumerate() {
+            let state = state(item);
+            let column = boxed(left + number as f32 * wide, y + 34.0, wide, 92.0);
+            let at = column.center().x;
+            sheet.begin(&item.id, item.kind.name(), Anchor::new(0, 0), column);
+            sheet.stand_on(Some((dark, 0.95)));
+            let value = hud.stat(item, state);
+            let pen = Pen::new(46.0, bright).bold().center().room(wide - 24.0);
+            sheet.write(at, column.min.y + 26.0, &value, pen);
+            let name = state.title.clone().unwrap_or_else(|| item.word("text"));
+            let icon = state.icon.clone().unwrap_or_else(|| item.word("icon"));
+            let shift = if icon.is_empty() { 0.0 } else { 17.0 };
+            let pen = Pen::new(BODY, muted).center().room(wide - 60.0);
+            let (used, _) = sheet.write_lines(at + shift, column.min.y + 72.0, &name, pen, 2);
+            sheet.icon(&icon, square(at - used / 2.0 - 6.0, column.min.y + 72.0, 24.0), muted);
+            if number > 0 {
+                let line = mix(dark, bright, 0.3);
+                sheet.fill(boxed(column.min.x - 1.0, column.min.y + 6.0, 2.0, 78.0), line, 0.0);
+            }
+        }
+        y += 134.0;
+    }
+    let mut place = 0;
+    let wide = ((all * 0.86 + GAP) / buttons.max(1) as f32 - GAP).min(320.0);
+    let mut x = middle - (buttons as f32 * (wide + GAP) - GAP) / 2.0;
+    for item in &screen.items {
+        let rect = if item.kind == Kind::Button {
+            x += wide + GAP;
+            boxed(x - wide - GAP, band.max.y + 44.0, wide, row)
+        } else if others(&item) {
+            let high = item_height(sheet, item, state(item), 760.0);
+            y += high + GAP;
+            boxed(middle - 380.0, y - high, 760.0, high)
+        } else {
+            continue;
+        };
+        paint_item(sheet, hud, item, state(item), rect, &mut place, false);
+    }
+}
+
+/// A small plate with a picture, a number and its name.
+struct Coin {
+    id: String,
+    kind: &'static str,
+    icon: String,
+    text: String,
+    name: String,
+    tone: String,
+}
+
+const COIN_GAP: f32 = 14.0;
+
+impl Coin {
+    fn pens(sheet: &Sheet) -> (Pen, Pen) {
+        (Pen::new(28.0, sheet.color("text")).bold().room(260.0),
+         Pen::new(SMALL, sheet.color("muted")).room(200.0))
+    }
+
+    fn width(&self, sheet: &Sheet) -> f32 {
+        let (number, small) = Coin::pens(sheet);
+        let label = if self.name.is_empty() { 0.0 } else {
+            sheet.width(&self.name, small).min(small.room) + 10.0
+        };
+        sheet.width(&self.text, number).min(number.room) + label
+            + if self.icon.is_empty() { 40.0 } else { 86.0 }
+    }
+
+    fn paint(&self, sheet: &mut Sheet, x: f32, y: f32) {
+        let plate = boxed(x, y - 28.0, self.width(sheet), 56.0);
+        let (number, small) = Coin::pens(sheet);
+        let (panel, line) = (sheet.color("panel"), sheet.color("line"));
+        sheet.begin(&self.id, self.kind, Anchor::new(0, 0), plate);
+        sheet.tile(plate, panel.with_alpha(solid(0.94)), line, 2.0, 12.0);
+        let before = sheet.stand_on(Some((panel, 1.0)));
+        let mut at = plate.min.x + 20.0;
+        if !self.icon.is_empty() {
+            let tone = sheet.color(if self.tone.is_empty() { "accent" } else { &self.tone });
+            sheet.icon(&self.icon, square(at + 17.0, y, 34.0), tone);
+            at += 46.0;
+        }
+        let used = sheet.write(at, y, &self.text, number);
+        sheet.write(at + used + 10.0, y + 3.0, &self.name, small);
+        sheet.stand_on(before);
+    }
+}
+
+/// What the player has, beside the title of a shop or a map: the numbers of the screen itself,
+/// and those it shows from the play screen.
+fn wallet(hud: &Hud, screen: &Screen) -> Vec<Coin> {
+    let Some(spec) = hud.spec.as_ref() else { return Vec::new(); };
+    let usual = State::default();
+    let own = screen.items.iter().filter(|item| item.kind == Kind::Stat).map(|item| {
+        let state = hud.states.get(&item.id).unwrap_or(&usual);
+        Coin {
+            id: item.id.clone(),
+            kind: "stat",
+            icon: state.icon.clone().unwrap_or_else(|| item.word("icon")),
+            text: hud.stat(item, state),
+            name: state.title.clone().unwrap_or_else(|| item.word("text")),
+            tone: state.tone.clone().unwrap_or_else(|| item.word("tone")),
+        }
+    });
+    let shown = screen.shows.iter().filter_map(|id| {
+        let entry = spec.play.iter().flat_map(|widget| [widget].into_iter().chain(&widget.items))
+            .find(|entry| entry.id == *id)?;
+        let state = hud.states.get(id)?;
+        let pips = state.pips.map(|(have, of)| format!("{have} / {of}"));
+        Some(Coin {
+            id: id.clone(),
+            kind: "shows",
+            icon: state.icon.clone().unwrap_or_else(|| entry.word("icon")),
+            text: state.text.clone().or(pips).unwrap_or_default(),
+            name: entry.word("name"),
+            tone: entry.word("tone"),
+        })
+    });
+    own.chain(shown).collect()
+}
+
+/// The name of a card, its price, and how much room the name has beside that.
+fn card_words(sheet: &Sheet, hud: &Hud, item: &Entry, width: f32) -> (String, String, Pen) {
+    let state = hud.states.get(&item.id);
+    let price = state.and_then(|state| state.text.clone()).unwrap_or_else(|| item.word("price"));
+    let title = state.and_then(|state| state.title.clone()).unwrap_or_else(|| {
+        let title = item.word("title");
+        if title.is_empty() { item.word("text") } else { title }
+    });
+    let sign = if price.is_empty() || item.word("price_icon").is_empty() { 0.0 } else { 38.0 };
+    let used = if price.is_empty() { 0.0 } else { sheet.fitted_width(&price, card_price(width)) + 12.0 };
+    (title, price, Pen::new(STRONG, Srgba::WHITE).bold().room(width - used - sign))
+}
+
+fn card_price(width: f32) -> Pen {
+    Pen::new(STRONG, Srgba::WHITE).bold().right().room(width * 0.45)
+}
+
+fn card_line(sheet: &Sheet, width: f32) -> Pen {
+    Pen::new(SMALL, sheet.color("muted")).room(width)
+}
+
+/// How much higher the names of all cards are when one of them needs a second line, and how many lines the
+/// longest text below has: the pictures beside each other stay equally high.
+fn card_more(sheet: &Sheet, hud: &Hud, width: f32, most: usize) -> (f32, usize) {
+    let screen = hud.open.as_ref().and_then(|name| hud.spec.as_ref()?.screens.get(name));
+    let cards = screen.iter().flat_map(|screen| &screen.items).filter(|item| item.kind == Kind::Card);
+    cards.fold((0.0_f32, 2), |(more, lines), item| {
+        let (title, _, pen) = card_words(sheet, hud, item, width);
+        let line = hud.states.get(&item.id).and_then(|state| state.note.clone());
+        let line = sheet.fit(&line.unwrap_or_else(|| item.word("line")), card_line(sheet, width), &[2, most]);
+        (more.max(sheet.more_lines(&title, pen)), lines.max(line.lines.len()))
+    })
+}
+
+/// Cards, choices and bags: the title on top, pictures in rows, the buttons at the bottom.
+fn wide_screen(sheet: &mut Sheet, hud: &Hud, name: &str, screen: &Screen, words: &Words) {
+    let side = (sheet.size.x - 1680.0) / 2.0;
+    let room = sheet.size.x - 2.0 * side;
+    let usual = State::default();
+    let state = |item: &Entry| hud.states.get(&item.id).unwrap_or(&usual);
+    let cards: Vec<&Entry> = screen.items.iter().filter(|item| item.kind == Kind::Card).collect();
+    let columns = match cards.len() { 0..=4 => cards.len(), 5 | 6 => 3, _ => 4 }.max(1);
+    let rows = cards.len().div_ceil(columns);
+    let choices = screen.items.iter().filter(|item| item.kind == Kind::Choice).count() as f32;
+    let others: f32 = screen.items.iter()
+        .filter(|item| !matches!(item.kind, Kind::Card | Kind::Choice | Kind::Button | Kind::Stat))
+        .map(|item| item_height(sheet, item, state(item), 760.0) + GAP).sum();
+    // The numbers stand at the right of the title, or in a line of their own under it.
+    let coins = wallet(hud, screen);
+    let coins_wide = coins.iter().map(|coin| coin.width(sheet) + COIN_GAP).sum::<f32>() - COIN_GAP;
+    let title = fitting(sheet, &words.title, 68.0, room * 0.7);
+    let title_wide = sheet.width(&words.title, title).min(title.room);
+    let beside = title_wide + 60.0 + coins_wide <= room;
+    let plain_head = 76.0 + if words.line.is_empty() { 36.0 } else { 80.0 };
+    let head = plain_head + if beside { 0.0 } else { 56.0 + 24.0 };
+    let others = others + choices * (CHOICE + CHOICE_GAP);
+    // Three rows of cards are lower than two, so that the buttons under them are still there.
+    let free = sheet.size.y - 56.0 - head - others - BUTTON.y - 40.0 - 72.0;
+    let high = (free / rows.max(1) as f32 - 24.0).clamp(180.0, if rows > 1 { 292.0 } else { 420.0 });
+    let most = if cards.len() < 3 { 828.0 } else { 546.0 };
+    let card = Vec2::new(((room + 24.0) / columns as f32 - 24.0).min(most), high);
+    let middle = rows as f32 * (card.y + 24.0) + others;
+    let top = ((sheet.size.y - head - middle - BUTTON.y - 40.0) * 0.46).max(56.0);
+    sheet.begin(name, "screen", Anchor::new(0, 0),
+                boxed(side, top, room, head + middle + BUTTON.y + 40.0));
+    sheet.write(side, top + 34.0, &words.title, Pen { color: words.color(sheet), ..title });
+    sheet.fill(boxed(side, top + 80.0, 96.0, 6.0), words.rule(sheet), 0.0);
+    if !words.line.is_empty() {
+        let pen = Pen::new(24.0, sheet.on_world("text")).room(room);
+        sheet.write(side, top + 118.0, &words.line, pen);
+    }
+    let (mut x, line) = if beside { (side + room - coins_wide, top + 34.0) }
+                        else { (side, top + plain_head + 48.0) };
+    for coin in &coins {
+        let wide = coin.width(sheet);
+        if x + wide > side + room + 1.0 {
+            break;
+        }
+        coin.paint(sheet, x, line);
+        x += wide + COIN_GAP;
+    }
+    let mut y = top + head + 20.0;
+    let mut place = 0;
+    let (mut column, mut x) = (0, side);
+    let buttons = screen.items.iter().filter(|item| item.kind == Kind::Button).count();
+    let mut button_x = side;
+    let bottom = top + head + middle + 40.0;
+    for item in &screen.items {
+        match item.kind {
+            Kind::Card => {
+                let rect = boxed(x, y, card.x, card.y);
+                paint_item(sheet, hud, item, state(item), rect, &mut place, false);
+                column += 1;
+                x += card.x + 24.0;
+                if column % columns == 0 || column == cards.len() {
+                    (x, y) = (side, y + card.y + 24.0);
+                }
+            }
+            Kind::Button => {
+                // The way on stands at the right end, everything else begins at the left.
+                let width = ((room + GAP) / buttons as f32 - GAP).min(BUTTON.x * 0.76);
+                let on = item.flag("primary") && buttons > 1;
+                let left = if on { side + room - width } else { button_x };
+                let rect = boxed(left, bottom, width, BUTTON.y);
+                paint_item(sheet, hud, item, state(item), rect, &mut place, false);
+                button_x += if on { 0.0 } else { width + GAP };
+            }
+            Kind::Choice => {
+                let rect = boxed(side, y, room, CHOICE);
+                paint_item(sheet, hud, item, state(item), rect, &mut place, false);
+                y += CHOICE + CHOICE_GAP;
+            }
+            Kind::Stat => {} // stands beside the title
+            _ => {
+                let wide = if item.kind == Kind::Slots { room } else { 760.0 };
+                let high = item_height(sheet, item, state(item), wide);
+                let rect = boxed(side, y, wide, high);
+                paint_item(sheet, hud, item, state(item), rect, &mut place, false);
+                y += high + GAP;
+            }
+        }
+    }
+}
+
+const CHOICE: f32 = 100.0;
+const CHOICE_GAP: f32 = 18.0;
+/// The name of a choice stands beside its options.
+const CHOICE_NAME: f32 = 330.0;
+const BAG_SLOT: f32 = 92.0;
+const BAG_GAP: f32 = 10.0;
+const BAG_EDGE: f32 = 26.0;
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn paint_item(sheet: &mut Sheet, hud: &Hud, item: &Entry, state: &State, rect: Rect,
+              place: &mut usize, list: bool) {
+    let focused = *place == hud.focus && item.places() > 0;
+    let locked = state.locked.unwrap_or(item.flag("locked"));
+    let text = state.text.clone().or(state.title.clone()).unwrap_or_else(|| item.word("text"));
+    let icon = state.icon.clone().unwrap_or_else(|| item.word("icon"));
+    let anchor = Anchor::new(0, 0);
+    let parent = sheet.seen.widgets.last().map(|widget| widget.rect);
+    let on_plate = parent.is_some_and(|parent| {
+        sheet.seen.plates.iter().any(|plate| *plate == parent || plate.contains(rect.center()))
+    });
+    let ground = on_plate.then(|| (sheet.color("panel"), 0.9));
+    sheet.begin(&item.id, item.kind.name(), anchor, rect);
+    sheet.stand_on(ground);
+    match item.kind {
+        Kind::Button => {
+            let look = Look { focused, primary: item.flag("primary"), locked, list };
+            let under = item.word("under");
+            button(sheet, rect, &if under.is_empty() { text } else { format!("{text}\n{under}") }, &icon, look);
+            sheet.hot(rect, &item.id, "", item.kind, locked, Some(*place));
+        }
+        Kind::Card => {
+            card(sheet, hud, item, state, &icon, rect, focused, locked);
+            sheet.hot(rect, &item.id, "", item.kind, locked, Some(*place));
+        }
+        Kind::Choice => choice(sheet, hud, item, &text, &icon, rect, locked, *place),
+        Kind::Slots => bag(sheet, hud, item, state, rect, *place),
+        Kind::Toggle => {
+            row_ground(sheet, rect, focused);
+            let on = hud.chosen(&item.id) == "on";
+            let used = switch(sheet, rect, on);
+            label(sheet, rect, &text, rect.width() - used - 40.0);
+            sheet.hot(rect, &item.id, "", item.kind, locked, Some(*place));
+        }
+        Kind::Slider => {
+            row_ground(sheet, rect, focused);
+            let part = hud.chosen(&item.id).parse::<f32>().unwrap_or(0.0).clamp(0.0, 1.0);
+            let track = slider_track(rect);
+            label(sheet, rect, &text, track.min.x - rect.min.x - 36.0);
+            sheet.bar(track, part, 0.0, sheet.color("accent"), 0.0, &[]);
+            let usual = item.number("usual", -1.0);
+            if usual >= 0.0 {
+                // A small notch: here it was before anybody touched it.
+                let ink = sheet.color("text").with_alpha(0.55);
+                sheet.fill(boxed(track.min.x + track.width() * usual - 1.0, track.max.y + 5.0, 2.0, 7.0), ink, 0.0);
+            }
+            let knob = Vec2::new(track.min.x + track.width() * part, track.center().y);
+            let handle = Rect::from_center_size(knob, Vec2::new(12.0, 28.0));
+            let (panel, light) = (sheet.color("panel"), sheet.color("text"));
+            sheet.fill(handle.inflate(2.0), panel, 5.0);
+            sheet.fill(handle, light, 3.0);
+            let pen = Pen::new(if is_large(rect) { 22.0 } else { BODY }, sheet.color("text")).bold().right();
+            sheet.write(rect.max.x - 18.0, rect.center().y, &format!("{:.0}%", part * 100.0), pen);
+            sheet.hot(rect, &item.id, "", item.kind, locked, Some(*place));
+        }
+        Kind::Stat => {
+            let muted = if on_plate { sheet.color("muted") } else { sheet.on_world("muted") };
+            let bright = if on_plate { sheet.color("text") } else { sheet.on_world("text") };
+            let mut x = rect.min.x + 4.0;
+            if !icon.is_empty() {
+                sheet.icon(&icon, square(x + 15.0, rect.center().y, 30.0), muted);
+                x += 46.0;
+            }
+            let value = hud.stat(item, state);
+            let pen = Pen::new(STRONG, bright).bold().right().room(rect.width() * 0.5);
+            let used = sheet.write(rect.max.x - 4.0, rect.center().y, &value, pen);
+            // A stat keeps its name in "text"; what game code sends is the value.
+            let name = state.title.clone().unwrap_or_else(|| item.word("text"));
+            let pen = Pen::new(22.0, muted).room(rect.max.x - used - x - 16.0);
+            sheet.write_around(x, rect.center().y, &name, pen);
+            let line = sheet.color("line").with_alpha(0.5);
+            sheet.fill(boxed(rect.min.x, rect.max.y + GAP / 2.0 - 1.0, rect.width(), 2.0), line, 0.0);
+        }
+        Kind::Text if item.flag("best") => best_line(sheet, item, rect),
+        // One friendly sentence for who has lost (ending.rs).
+        Kind::Text if item.flag("hint") => {
+            let pen = Pen::new(STRONG, mix(sheet.on_world("muted"), sheet.on_world("text"), 0.55)).center().room(rect.width() * 1.5);
+            sheet.write(rect.center().x, rect.center().y, &item.word("text"), pen);
+        }
+        Kind::Text => {
+            let color = if on_plate { sheet.color("muted") } else { sheet.on_world("text") };
+            sheet.paragraph(rect.min.x, rect.min.y, &text, Pen::new(BODY, color).room(rect.width()), 6);
+        }
+        _ => {}
+    }
+    *place += item.places();
+}
+
+/// How a button stands there.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Look {
+    pub focused: bool,
+    pub primary: bool,
+    pub locked: bool,
+    /// One of several over each other: icon and words begin at the left.
+    pub list: bool,
+}
+
+/// The letters of a button without an icon, and the room they have on it.
+pub fn button_pen(sheet: &Sheet, wide: f32) -> Pen {
+    title_pen(sheet, 24.0, sheet.color("text")).center().room(wide - 64.0)
+}
+
+/// A button. The one that keyboard or mouse is on has a bright rim. A second line of `text` stands small under the first.
+pub fn button(sheet: &mut Sheet, rect: Rect, text: &str, icon: &str, look: Look) {
+    let Look { focused, primary, locked, list } = look;
+    let (panel, accent, light) = (sheet.color("panel"), sheet.color("accent"), sheet.color("text"));
+    // Lighter under dark letters, darker under light ones: the letters stay as they are.
+    let light_ink = brightness(sheet.readable_on(accent)) > brightness(accent);
+    let ground = match (primary && !locked, focused) {
+        (true, true) if light_ink => mix(accent, Srgba::BLACK, 0.10),
+        (true, true) => mix(accent, Srgba::WHITE, 0.16),
+        (true, false) => accent,
+        (false, true) => mix(panel, accent, 0.34),
+        (false, false) => mix(panel, light, 0.07),
+    };
+    let strength = if primary && !locked { 1.0 } else { 0.92 };
+    let rim = match (locked, focused, primary) {
+        (true, false, _) => sheet.color("line").with_alpha(0.5),
+        (_, true, true) => Srgba::WHITE,
+        (_, true, false) => mix(accent, Srgba::WHITE, 0.25),
+        (_, _, true) => accent,
+        _ => sheet.color("line"),
+    };
+    let coloured = sheet.skin.part("button").is_some_and(|art| !art.tint);
+    if !sheet.art("button", rect, ground.with_alpha(1.0), 1.0) {
+        let cut = sheet.cut(12.0);
+        sheet.strokes(rect, Strokes::new(Draw::Chamfer, ground.with_alpha(solid(strength)))
+            .second(rim).p(cut, 0.0, cut, 0.0).q(if focused { 3.0 } else { 2.0 }, 0.0, 0.0, 0.0));
+    }
+    sheet.art("button_frame", rect, rim, 1.0);
+    let below = if coloured { panel } else { ground };
+    let ink = sheet.readable_on(below);
+    let ink = if locked { ink.with_alpha(0.45) } else { ink };
+    // A small sign for where one is: the colour alone is not enough for everybody. In a list it
+    // stands at the end, where no icon is.
+    if focused && list {
+        let sign = square(rect.max.x - 30.0, rect.center().y, 16.0);
+        sheet.strokes(sign, Strokes::new(Draw::Triangle, ink));
+    } else if focused && (coloured || !primary) {
+        let sign = square(rect.min.x + 20.0, rect.center().y, 18.0);
+        sheet.strokes(sign, Strokes::new(Draw::Triangle, rim));
+    }
+    let before = sheet.stand_on(Some((below, 1.0)));
+    let mut pen = title_pen(sheet, 24.0, ink);
+    let (text, under) = text.split_once('\n').unwrap_or((text, ""));
+    if !under.is_empty() {
+        let middle = Rect { max: rect.max.with_y(rect.max.y - 24.0), ..rect };
+        let small = Pen::new(SMALL, ink);
+        let y = rect.max.y - 24.0;
+        if list {
+            sheet.icon(icon, square(rect.min.x + 42.0, rect.center().y, 32.0), ink);
+            let room = rect.width() - 76.0 - 48.0;
+            sheet.write(rect.min.x + 76.0, middle.center().y + 4.0, text, pen.room(room));
+            sheet.write(rect.min.x + 76.0, y, under, small.room(room));
+        } else {
+            let room = rect.width() - 64.0;
+            sheet.write(rect.center().x, middle.center().y + 4.0, text, pen.center().room(room));
+            sheet.write(rect.center().x, y, under, small.center().room(room));
+        }
+    } else if list {
+        // Without an icon the words still begin where those of the others do.
+        sheet.icon(icon, square(rect.min.x + 42.0, rect.center().y, 32.0), ink);
+        pen = pen.room(rect.width() - 76.0 - 48.0);
+        sheet.write_around(rect.min.x + 76.0, rect.center().y, text, pen);
+    } else {
+        let icon_room = if icon.is_empty() { 0.0 } else { 42.0 };
+        pen = pen.center().room(rect.width() - 64.0 - icon_room);
+        let wide = sheet.write_around(rect.center().x + icon_room / 2.0, rect.center().y, text, pen);
+        if !icon.is_empty() {
+            let x = rect.center().x - (wide + icon_room) / 2.0 + 14.0;
+            sheet.icon(icon, square(x, rect.center().y, 32.0), ink);
+        }
+    }
+    sheet.stand_on(before);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn card(sheet: &mut Sheet, hud: &Hud, item: &Entry, state: &State, icon: &str, rect: Rect, focused: bool,
+        locked: bool) {
+    let line = state.note.clone().unwrap_or_else(|| item.word("line"));
+    let inner = inside(sheet, rect).inflate(-4.0);
+    let (title, price, name) = card_words(sheet, hud, item, inner.width());
+    // Low cards keep their room for the picture.
+    let (more, lines) = card_more(sheet, hud, inner.width(), if rect.height() > 300.0 { 3 } else { 2 });
+    // What has a price is for sale, not chosen.
+    let chosen = !matches!(hud.chosen(&item.id).as_str(), "" | "off") && price.is_empty();
+    let (panel, accent) = (sheet.color("panel"), sheet.color("accent"));
+    let (rim, ground) = match (focused, chosen) {
+        (true, _) => (mix(accent, Srgba::WHITE, 0.3), mix(panel, accent, 0.30)),
+        (false, true) => (accent, mix(panel, accent, 0.20)),
+        _ => (sheet.color("line"), panel),
+    };
+    sheet.coloured_plate(rect, ground, rim);
+    let tone = state.tone.clone().unwrap_or_else(|| item.word("tone"));
+    let tone = sheet.color(if tone.is_empty() { "accent" } else { &tone });
+    let words = 44.0 + more + if line.is_empty() { 0.0 } else { lines as f32 * sheet.real_size(SMALL) * 1.35 };
+    let picture = Rect::new(inner.min.x, inner.min.y, inner.max.x, inner.max.y - words - 10.0);
+    let map = state.map.clone().or_else(|| {
+        item.value("map").is_object().then(|| HudMap::sample(item.value("map")))
+    });
+    if let Some(map) = map {
+        let cut = sheet.cut(12.0);
+        paint_map(sheet, &map, picture, false, MapUp::Turned(0.0, 0.0), [cut, 0.0, cut, 0.0], true);
+        if locked {
+            sheet.fill(picture, sheet.dark().with_alpha(0.55), 0.0);
+        }
+    } else {
+        let back = mix(panel, tone, 0.13).with_alpha(solid(0.85));
+        sheet.tile(picture, back, mix(panel, tone, 0.30), 1.5, 12.0);
+        let size = (picture.height() * 0.62).min(160.0);
+        let ink = if locked { mix(back, tone, 0.30).with_alpha(1.0) } else { tone };
+        sheet.icon(icon, square(picture.center().x, picture.center().y, size), ink);
+    }
+    if locked {
+        // In the corner where the tick of a chosen one is: what it is can still be seen.
+        let light = mix(panel, sheet.color("text"), 0.85);
+        let sign = square(picture.max.x - 30.0, picture.min.y + 30.0, 46.0);
+        sheet.tile(sign, panel.with_alpha(solid(0.94)), sheet.color("line"), 1.5, 8.0);
+        sheet.lock(sign.inflate(-9.0), light);
+    } else if chosen {
+        // A tick: the colour alone is not enough for everybody.
+        let sign = square(picture.max.x - 24.0, picture.min.y + 24.0, 34.0);
+        sheet.tile(sign, accent, accent, 0.0, 8.0);
+        let ink = sheet.readable_on(accent);
+        let (a, b, c) = (Vec2::new(9.0, 17.0), Vec2::new(15.0, 23.0), Vec2::new(25.0, 11.0));
+        for (from, to) in [(a, b), (b, c)] {
+            sheet.strokes(sign, Strokes::new(Draw::Stroke, ink).p(from.x, from.y, to.x, to.y)
+                .q(4.0, 0.0, 0.0, 0.0));
+        }
+    }
+    let light = sheet.color("text");
+    let faint = if locked { 0.6 } else { 1.0 };
+    let mut y = picture.max.y + 28.0;
+    let ink = light.with_alpha(faint);
+    if !price.is_empty() {
+        let used = sheet.write(inner.max.x, y, &price, Pen { color: ink, ..card_price(inner.width()) }) + 12.0;
+        let sign = item.word("price_icon");
+        if !sign.is_empty() {
+            sheet.icon(&sign, square(inner.max.x - used - 12.0, y, 28.0), sheet.color("accent"));
+        }
+    }
+    let (_, high) = sheet.write_lines(inner.min.x, y, &title, Pen { color: ink, ..name }, 2);
+    y += 18.0 + if high > 1 { more } else { 0.0 };
+    // On the coloured ground of a chosen card the quiet letters would be too quiet.
+    let muted = sheet.color("muted");
+    let quiet = if focused || chosen { mix(muted, light, 0.8) } else { muted };
+    sheet.paragraph(inner.min.x, y, &line, Pen { color: quiet, ..card_line(sheet, inner.width()) }, lines);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn choice(sheet: &mut Sheet, hud: &Hud, item: &Entry, text: &str, icon: &str, rect: Rect,
+          locked: bool, first: usize) {
+    let options = item.options();
+    let chosen = hud.chosen(&item.id);
+    let (bright, y) = (sheet.on_world("text"), rect.center().y);
+    let mut x = rect.min.x;
+    if !icon.is_empty() {
+        let (panel, line) = (sheet.color("panel"), sheet.color("line"));
+        let slot = square(x + 32.0, y, 64.0);
+        sheet.tile(slot, panel.with_alpha(solid(0.9)), line, 2.0, 12.0);
+        sheet.icon(icon, slot.inflate(-12.0), sheet.color("accent"));
+        x += 82.0;
+    }
+    let pen = Pen::new(STRONG, bright).bold();
+    let room = rect.min.x + CHOICE_NAME - 20.0 - x;
+    let (lines, _) = sheet.letters(true).lines(text, STRONG, room, 2);
+    for (number, line) in lines.iter().enumerate() {
+        let up = (lines.len() as f32 - 1.0) / 2.0 - number as f32;
+        sheet.write(x, y - up * STRONG * 1.3, line, pen);
+    }
+    let count = options.len().max(1) as f32;
+    let start = rect.min.x + CHOICE_NAME;
+    let wide = ((rect.max.x - start + 16.0) / count - 16.0).min(549.0);
+    for (number, option) in options.iter().enumerate() {
+        let left = start + number as f32 * (wide + 16.0);
+        let tile = boxed(left, rect.min.y, wide, rect.height());
+        let focused = hud.focus == first + number;
+        let picked = option.name == chosen;
+        let (panel, accent) = (sheet.color("panel"), sheet.color("accent"));
+        let (light, muted) = (sheet.color("text"), sheet.color("muted"));
+        let rim = match (focused, picked) {
+            (true, _) => mix(accent, Srgba::WHITE, 0.3),
+            (_, true) => accent,
+            _ => sheet.color("line"),
+        };
+        let ground = match (focused, picked) {
+            (_, true) => mix(panel, accent, 0.30),
+            (true, _) => mix(panel, accent, 0.14),
+            _ => panel,
+        };
+        let before = sheet.stand_on(None);
+        sheet.coloured_plate(tile, ground, rim);
+        let quiet = if picked { mix(muted, light, 0.8) } else { muted };
+        let mut x = tile.min.x + 28.0;
+        if option.icon.is_empty() {
+            // A ring that is full when this one is chosen.
+            let ink = if picked { light } else { quiet };
+            let sign = square(x + 10.0, y, 20.0);
+            sheet.strokes(sign, Strokes::new(Draw::Ring, ink).p(10.0, 10.0, 10.0, 2.0));
+            if picked {
+                sheet.fill(square(x + 10.0, y, 10.0), ink, 5.0);
+            }
+            x += 38.0;
+        } else {
+            sheet.icon(&option.icon, square(x + 24.0, y, 50.0), if picked { light } else { quiet });
+            x += 66.0;
+        }
+        let room = tile.max.x - x - 18.0;
+        // In a small window the letters are larger than their design, and so is the way between them.
+        let apart = 30.0_f32.max(0.72 * (sheet.real_size(STRONG) + sheet.real_size(SMALL)));
+        let up = if option.line.is_empty() { 0.0 } else { apart * 0.47 };
+        sheet.write(x, y - up, &option.name, Pen::new(STRONG, light).bold().room(room));
+        sheet.write(x, y + apart * 0.53, &option.line, Pen::new(SMALL, quiet).room(room));
+        sheet.stand_on(before);
+        sheet.hot(tile, &item.id, &option.name, Kind::Choice, locked, Some(first + number));
+    }
+}
+
+/// Rows of slots; beside them what lies in the one the player is on.
+fn bag(sheet: &mut Sheet, hud: &Hud, item: &Entry, state: &State, rect: Rect, first: usize) {
+    let (columns, count) = item.grid();
+    let line = sheet.color("line");
+    let step = BAG_SLOT + BAG_GAP;
+    let grid = boxed(rect.min.x, rect.min.y, columns as f32 * step - BAG_GAP + 2.0 * BAG_EDGE,
+                     rect.height());
+    sheet.plate(grid, line);
+    let here = hud.focus.checked_sub(first).filter(|number| *number < count);
+    let shown = here.or(state.selected).unwrap_or(0);
+    for number in 0..count {
+        let at = Vec2::new((number % columns) as f32, (number / columns) as f32) * step + BAG_EDGE;
+        let slot = boxed(grid.min.x + at.x, grid.min.y + at.y, BAG_SLOT, BAG_SLOT);
+        bag_slot(sheet, slot, state.items.get(number), number == shown);
+        sheet.hot(slot, &item.id, &number.to_string(), Kind::Slots, false, Some(first + number));
+    }
+    let detail = Rect::new(grid.max.x + 24.0, rect.min.y, rect.max.x, rect.max.y);
+    if detail.width() < 300.0 {
+        return;
+    }
+    sheet.plate(detail, line);
+    let inner = inside(sheet, detail).inflate(-4.0);
+    let (light, quiet) = (sheet.color("text"), sheet.color("muted"));
+    let Some(thing) = state.items.get(shown).filter(|thing| !thing.icon.is_empty()) else {
+        let pen = Pen::new(BODY, quiet).center().room(inner.width());
+        sheet.write(detail.center().x, detail.center().y, word("empty_slot"), pen);
+        return;
+    };
+    let tone = sheet.color(if thing.tone.is_empty() { "accent" } else { &thing.tone });
+    let frame = boxed(inner.min.x, inner.min.y, inner.width(), inner.height() - 132.0);
+    sheet.portrait(frame, &thing.icon, tone, Vec2::splat((frame.height() * 0.66).min(200.0)));
+    let y = frame.max.y + 38.0;
+    let mut used = 0.0;
+    if thing.count > 1 {
+        let pen = Pen::new(28.0, light).bold().right();
+        used = 24.0 + sheet.write(inner.max.x, y, &format!("x {}", thing.count), pen);
+    }
+    let name = if thing.name.is_empty() { &thing.icon } else { &thing.name };
+    let pen = fitting(sheet, name, 34.0, inner.width() - used);
+    sheet.write(inner.min.x, y, name, Pen { color: light, ..pen });
+    let pen = Pen::new(BODY, quiet).room(inner.width());
+    sheet.paragraph(inner.min.x, y + 28.0, &thing.line, pen, 2);
+}
+
+/// The lines of the settings are larger than those between buttons.
+fn is_large(rect: Rect) -> bool {
+    rect.height() > LINE_HIGH + 4.0
+}
+
+pub(crate) fn row_ground(sheet: &mut Sheet, rect: Rect, focused: bool) {
+    let (accent, light) = (sheet.color("accent"), sheet.color("text"));
+    if focused {
+        sheet.tile(rect, accent.with_alpha(0.26), accent, 2.0, 10.0);
+    } else {
+        sheet.tile(rect, light.with_alpha(0.045), Srgba::NONE, 0.0, 10.0);
+    }
+}
+
+fn label(sheet: &mut Sheet, rect: Rect, text: &str, room: f32) {
+    let pen = Pen::new(if is_large(rect) { 26.0 } else { 22.0 }, sheet.color("text")).room(room);
+    sheet.write_around(rect.min.x + 18.0, rect.center().y, text, pen);
+}
+
+/// The switch of a toggle. Answers its width.
+fn switch(sheet: &mut Sheet, rect: Rect, on: bool) -> f32 {
+    const WIDE: f32 = 62.0;
+    let track = boxed(rect.max.x - 18.0 - WIDE, rect.center().y - 15.0, WIDE, 30.0);
+    let color = if on { sheet.color("accent") } else { sheet.color("line") };
+    sheet.fill(track, sheet.trough(), 4.0);
+    if on {
+        sheet.fill(track.inflate(-3.0), color.with_alpha(0.55), 3.0);
+    }
+    let x = if on { track.max.x - 17.0 } else { track.min.x + 17.0 };
+    let knob = if on { sheet.color("text") } else { sheet.color("muted") };
+    sheet.fill(square(x, track.center().y, 22.0), knob, 3.0);
+    let pen = Pen::new(SMALL, sheet.color(if on { "text" } else { "muted" })).right();
+    WIDE + 14.0 + sheet.write(track.min.x - 14.0, rect.center().y, word(if on { "on" } else { "off" }), pen)
+}
+
+/// Where the bar of a slider is, inside its line.
+fn slider_track(rect: Rect) -> Rect {
+    let wide = rect.width() * 0.44;
+    boxed(rect.max.x - if is_large(rect) { 102.0 } else { 84.0 } - wide, rect.center().y - 6.0, wide, 12.0)
+}
+
+// ---------------------------------------------------------------------------
+// Input
+// ---------------------------------------------------------------------------
+
+/// What the player's hands did since the last frame. Places are design pixels.
+#[derive(Clone, Debug, Default)]
+pub struct Hands {
+    pub pointer: Option<Vec2>,
+    pub moved: bool,
+    pub pressed: bool,
+    pub held: bool,
+    pub released: bool,
+    /// -1, 0 or 1 across and down.
+    pub steer: IVec2,
+    pub accept: bool,
+    pub back: bool,
+    pub controls: bool,
+    /// Rows the mouse wheel was turned on, down is more.
+    pub wheel: i32,
+    /// A number key, from 0.
+    pub number: Option<usize>,
+    /// Any mouse button went down while none was, and: one is down or was just let go.
+    pub begun: bool,
+    pub down: bool,
+}
+
+/// Moves the focus, presses what is pressed, and answers the clicks for the game.
+pub fn control(hud: &mut Hud, hands: &Hands) -> Vec<HudClick> {
+    let mut clicks = Vec::new();
+    for id in std::mem::take(&mut hud.pressed) {
+        let hot = hud.hots.iter()
+            .find(|hot| hot.id == id || format!("{}={}", hot.id, hot.value) == id).cloned();
+        match hot {
+            Some(hot) if !hot.locked => clicks.push(choose(hud, &hot)),
+            Some(_) => {}
+            None => clicks.extend(press_unseen(hud, &id)),
+        }
+    }
+    hud.used = Used::default();
+    let over = hands.pointer.and_then(|at| {
+        hud.hots.iter().rev().find(|hot| hot.rect.contains(at)).cloned()
+    });
+    // The step of a new player is only read: what lies behind it gets the click (a card once lay there, and nothing happened).
+    let hint = hud.seen.widgets.iter().find(|widget| widget.id == crate::hud_steps::ID).map(|widget| widget.rect);
+    let on_ui = hands.pointer.is_some_and(|at| {
+        over.is_some() || hud.seen.plates.iter().any(|plate| plate.contains(at) && Some(*plate) != hint)
+    });
+    // A press belongs to where it began until the button is up again.
+    if hands.begun || hands.pressed {
+        hud.press_on_ui = Some(on_ui || hud.open.is_some());
+    } else if !(hands.down || hands.held || hands.released) {
+        hud.press_on_ui = None;
+    }
+    hud.busy = hud.open.is_some() || hud.press_on_ui.unwrap_or(on_ui);
+
+    // The mouse: down and up on the same thing.
+    if let (true, Some(place)) = (hands.moved, over.as_ref().and_then(|hot| hot.place)) {
+        hud.focus = place;
+    }
+    if hands.pressed {
+        hud.grabbed = over.as_ref().map(|hot| (hot.id.clone(), hot.value.clone()));
+    }
+    let grabbed = hud.grabbed.as_ref().and_then(|(id, value)| {
+        hud.hots.iter().find(|hot| hot.id == *id && hot.value == *value).cloned()
+    });
+    if let (Some(hot), Some(at)) = (grabbed.as_ref().filter(|hot| !hot.locked), hands.pointer) {
+        if hot.kind == Kind::Slider {
+            let track = slider_track(hot.rect);
+            slide(hud, &hot.id, (at.x - track.min.x) / track.width(), &mut clicks);
+        } else if hands.released && hot.rect.contains(at) && hot.kind != Kind::Slider {
+            clicks.push(choose(hud, hot));
+        }
+    }
+    if hands.released || !(hands.held || hands.pressed) {
+        hud.grabbed = None;
+    }
+
+    // Keyboard and gamepad.
+    let places: Vec<Hot> = hud.hots.iter().filter(|hot| hot.place.is_some()).cloned().collect();
+    if places.is_empty() {
+        if hud.open.is_none() && hands.controls
+            && hud.spec.as_ref().is_some_and(|spec| !spec.controls.is_empty()) {
+            hud.controls_open = !hud.controls_open;
+            hud.used.controls = true;
+        }
+        return clicks;
+    }
+    // A menu or a conversation is there: these keys are for it alone.
+    hud.used = Used { steer: true, accept: true, number: hud.open.is_none(), ..hud.used };
+    let now = places.iter().find(|hot| hot.place == Some(hud.focus)).unwrap_or(&places[0]).clone();
+    let rolls = hud.open.is_some() && hud.seen.roll > 0;
+    if rolls && (hands.steer.y != 0 || hands.wheel != 0) {
+        let on = hud.roll as i32 + hands.steer.y + 2 * hands.wheel;
+        hud.roll = on.clamp(0, hud.seen.roll as i32) as usize;
+    } else if crate::hud_ending::turn(hud, hands) || walk(hud, hands) {
+        // The names of the ending roll, and on a page of levels the arrows know its rows.
+    } else if hands.steer != IVec2::ZERO {
+        if now.kind == Kind::Slider && hands.steer.x != 0 {
+            let part = hud.chosen(&now.id).parse::<f32>().unwrap_or(0.0);
+            slide(hud, &now.id, part + SLIDER_STEP * hands.steer.x as f32, &mut clicks);
+        } else if let Some(next) = neighbour(&now, &beside(&now, &places, hands.steer), hands.steer) {
+            hud.focus = next;
+            clicks.extend(along_the_groups(hud, &now, &places));
+        }
+    }
+    if hands.accept && !now.locked && now.kind != Kind::Slider {
+        clicks.push(choose(hud, &now));
+    }
+    if let (None, Some(hot)) = (&hud.open, hands.number.and_then(|number| places.get(number))) {
+        clicks.push(choose(hud, hot)); // an answer in a conversation
+    }
+    if hands.back {
+        let back = hud.open.as_ref()
+            .and_then(|name| hud.spec.as_ref()?.screens.get(name))
+            .and_then(|screen| screen.items.iter().find(|item| item.flag("back")))
+            .map(|item| item.id.clone());
+        if let Some(id) = back {
+            hud.used.back = true;
+            clicks.push(HudClick { id, value: String::new() });
+        }
+    }
+    clicks
+}
+
+/// The game presses something that is not on the screen now: a shortcut.
+fn press_unseen(hud: &mut Hud, id: &str) -> Option<HudClick> {
+    let (id, value) = id.split_once('=').unwrap_or((id, ""));
+    if !value.is_empty() {
+        let entry = hud.entry(id)?;
+        if entry.kind == Kind::Slider {
+            let part = value.parse::<f32>().ok().filter(|part| part.is_finite())?.clamp(0.0, 1.0);
+            hud.choose(id, format!("{part:.2}"));
+        } else if entry.kind == Kind::Choice {
+            if !entry.options().iter().any(|option| option.name == value) {
+                warn!("DEX_HUD \"{id}\" has no option \"{value}\"");
+                return None;
+            }
+            hud.choose(id, value);
+        }
+    }
+    Some(HudClick { id: id.to_string(), value: value.to_string() })
+}
+
+/// What a click on it means; choices and switches change at once.
+fn choose(hud: &mut Hud, hot: &Hot) -> HudClick {
+    let value = match hot.kind {
+        Kind::Toggle => if hud.chosen(&hot.id) == "on" { "off".into() } else { "on".into() },
+        _ => hot.value.clone(),
+    };
+    if matches!(hot.kind, Kind::Toggle | Kind::Choice) {
+        hud.choose(&hot.id, value.clone());
+    }
+    if let (Kind::Slots, Ok(slot)) = (hot.kind, value.parse::<usize>()) {
+        hud.select(&hot.id, slot);
+    }
+    HudClick { id: hot.id.clone(), value }
+}
+
+fn slide(hud: &mut Hud, id: &str, part: f32, clicks: &mut Vec<HudClick>) {
+    let value = format!("{:.2}", part.clamp(0.0, 1.0));
+    if hud.chosen(id) != value {
+        hud.choose(id, value.clone());
+        clicks.push(HudClick { id: id.to_string(), value });
+    }
+}
+
+/// The nearest thing in that direction; round the corner when there is none.
+fn neighbour(from: &Hot, all: &[Hot], steer: IVec2) -> Option<usize> {
+    let way = steer.as_vec2().normalize();
+    let far = |hot: &Hot, wrapped: bool| {
+        // Measured from edge to edge, so that wide and narrow things are fair to each other.
+        let gap = (hot.rect.center() - from.rect.center()).abs()
+            - (hot.rect.half_size() + from.rect.half_size());
+        let aside = if way.x.abs() > way.y.abs() { gap.y } else { gap.x }.max(0.0);
+        let along = (hot.rect.center() - from.rect.center()).dot(way);
+        if wrapped { along * 0.5 + aside * 3.0 } else { along + aside * 3.0 }
+    };
+    let ahead = |hot: &&Hot| (hot.rect.center() - from.rect.center()).dot(way) > 1.0;
+    let nearest = |hots: Vec<&Hot>, wrapped: bool| {
+        hots.into_iter().filter(|hot| !hot.locked)
+            .min_by(|a, b| far(a, wrapped).total_cmp(&far(b, wrapped)))
+            .and_then(|hot| hot.place)
+    };
+    nearest(all.iter().filter(ahead).collect(), false).or_else(|| {
+        let others = all.iter().filter(|hot| {
+            (hot.rect.center() - from.rect.center()).dot(way) < -1.0
+        });
+        nearest(others.collect(), true)
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::hud_skin::Skin;
+    use crate::hud_spec::Spec;
+    use std::collections::BTreeMap;
+    use std::path::Path;
+
+    #[test]
+    fn a_new_best_result_is_not_said_twice() {
+        let bests = ["Time 1:21.50".to_string(), "Moves 12".to_string()];
+        assert!(is_among(&bests, "Time", "1:21") && is_among(&bests, "MOVES", "12"));
+        assert!(!is_among(&bests, "Moves", "1") && !is_among(&bests, "Enemies", "12") && !is_among(&bests, "Time", "1:2") && !is_among(&bests, "", ""));
+    }
+
+    /// In a look like paper the words below a menu took the dark ink of its light plate, and stood dark on the dark world.
+    #[test]
+    fn the_keys_under_a_menu_can_be_read_in_a_light_look() {
+        let mut hud = Hud::default();
+        hud.begin(Spec::parse(r#"{"screens":{"pause":{"title":"P","layout":"center","items":[
+            {"id":"resume","type":"button","text":"Resume","back":true}]}}}"#).unwrap());
+        hud.screen("pause");
+        let paper: BTreeMap<String, String> = [("panel", "#f4ead2"), ("text", "#2a2118"), ("line", "#c9b48a")].map(|(a, b)| (a.into(), b.into())).into();
+        let skin = Skin::read(Path::new("nowhere"), &paper);
+        let sheet = crate::hud_draw::paint(&hud, &skin, Vec2::new(1920.0, 1080.0), 1.0, &[], &[]);
+        let below: Vec<_> = sheet.seen.texts.iter().filter(|text| text.widget == "hints" && text.behind.is_none()).collect();
+        assert_eq!(below.len(), 2, "{:?}", sheet.seen.texts);
+        assert!(below.iter().all(|text| crate::hud_skin::brightness(text.color) > 0.5), "{below:?}");
+    }
+
+    #[test]
+    fn numbers_of_a_shop_stand_beside_its_title() {
+        let mut hud = Hud { spec: Spec::parse(r#"{"play":[{"id":"purse","type":"counters",
+            "items":[{"id":"gold","name":"Gold","icon":"coin"}]}],"screens":{"shop":{"title":"Harbour",
+            "shows":["gold"],"items":[{"id":"sail","type":"card","title":"Sail","price":"90","value":true},
+            {"id":"hull","type":"card","title":"Hull","locked":true,"icon":"ship"},
+            {"id":"left","type":"stat","text":"Repairs left","value":"3"},
+            {"id":"go","type":"button","text":"Go"}]}}}"#).ok(), ..default() };
+        hud.text("gold", 120);
+        hud.text("left", 3);
+        hud.screen("shop");
+        draw(&mut hud);
+        let card = hud.hots.iter().find(|hot| hot.id == "sail").unwrap().rect;
+        for word in ["120", "Repairs left", "3"] {
+            let text = hud.seen.texts.iter().find(|text| text.shown == word).unwrap();
+            assert!(text.rect.max.y < card.min.y - 20.0, "{word}");
+        }
+        // A locked card still shows what it is.
+        assert!(hud.seen.icons.iter().any(|icon| icon.icon == "ship"));
+    }
+
+    #[test]
+    fn twelve_cards_and_their_buttons_fit_the_screen() {
+        let card = r#"{"id":"day_N","type":"card","title":"Day N","line":"3 of 3 stars"}"#;
+        let cards: Vec<String> = (1..=12).map(|day| card.replace('N', &day.to_string())).collect();
+        let text = r#"{"play":[],"screens":{"days":{"title":"Choose the day","items":[CARDS,
+            {"id":"go","type":"button","text":"Play","primary":true},
+            {"id":"back","type":"button","text":"Back","back":true}]}}}"#.replace("CARDS", &cards.join(","));
+        let mut hud = Hud { spec: Some(Spec::parse(&text).unwrap()), ..default() };
+        hud.screen("days");
+        draw(&mut hud);
+        assert_eq!(hud.hots.len(), 14);
+        for (number, hot) in hud.hots.iter().enumerate() {
+            assert!(hot.rect.max.y <= 1030.0, "{} ends at {}", hot.id, hot.rect.max.y);
+            assert!(hud.hots[number + 1..].iter().all(|other| hot.rect.intersect(other.rect).is_empty()));
+        }
+    }
+
+    /// It ran as one line of small letters from the dark side of the title into bright trees.
+    #[test]
+    fn a_sentence_under_the_name_has_lines_and_a_ground_of_its_own() {
+        let mut hud = Hud { spec: Spec::parse(r#"{"play":[],"screens":{"main_menu":{"title":"Pine Camp","line":"Survive","items":[
+            {"id":"start","type":"button","text":"New game"},{"id":"quit","type":"button","text":"Quit"}]}}}"#).ok(), ..default() };
+        hud.screen("main_menu");
+        draw(&mut hud);
+        let top = |hud: &Hud| hud.hots.iter().map(|hot| hot.rect.min.y).fold(f32::MAX, f32::min);
+        let before = top(&hud);
+        hud.note("main_menu", "Day 3");
+        draw(&mut hud);
+        assert_eq!(top(&hud), before, "a few words stand where the line of the game stood");
+        for long in [crate::words::word("save_other"),
+                     "Dein Spielstand stammt aus einer anderen Version und passt nicht zu dieser. Er ist noch da, aber hier beginnst du neu."] {
+            hud.note("main_menu", long);
+            draw(&mut hud);
+            let lines: Vec<_> = hud.seen.texts.iter().filter(|text| long.contains(&text.shown) && text.shown.len() > 12).collect();
+            assert!((2..=3).contains(&lines.len()), "{long}: {}", lines.len());
+            for text in &lines {
+                assert!(!text.cut && text.size >= 24.0 && text.behind.is_some(), "{}", text.shown);
+                assert!(text.rect.max.x < 1000.0 && text.rect.max.y < top(&hud), "{} touches a button", text.shown);
+            }
+        }
+    }
+
+    /// German: one word is as long as a button.
+    #[test]
+    fn long_names_on_menus_take_a_second_line() {
+        let mut hud = Hud { spec: Spec::parse(r#"{"play":[{"id":"talk","type":"dialog"}],"screens":{
+            "pause":{"title":"Pause","items":[
+                {"id":"on","type":"button","text":"Lautstärke und Bildschirmauflösung einstellen","icon":"gear"},
+                {"id":"pets","type":"toggle","text":"Geräusche der Tiere auf dem Bauernhof"}]},
+            "won":{"title":"Gewonnen","layout":"result","items":[
+                {"id":"joy","type":"stat","text":"Zufriedenheit der Dorfbewohner"},{"id":"out","type":"button","text":"Weiter"}]},
+            "shop":{"title":"Markt","items":[
+                {"id":"a","type":"card","title":"Bewässerungsanlagensteuerung","line":"Gießt von allein.","price":"4.250"},
+                {"id":"b","type":"card","title":"Pflug","line":"Zieht drei Furchen auf einmal und braucht dabei weniger Diesel als der alte.","price":"90"},
+                {"id":"c","type":"card","title":"Traktor","line":"Zieht alles.","price":"90"},{"id":"d","type":"card","title":"Saat","price":"90"},
+                {"id":"buy","type":"button","text":"Kaufen"}]}}}"#).ok(), ..default() };
+        hud.dialog("talk", "Hilde", "Hilfst du mir?", &["Selbstverständlich, ich komme sofort zu dir hinüber", "Nein"]);
+        for name in ["", "pause", "won", "shop"] {
+            hud.close();
+            if !name.is_empty() {
+                hud.screen(name);
+            }
+            draw(&mut hud);
+            for text in &hud.seen.texts {
+                assert!(!text.cut, "{name}: {} <- {}", text.shown, text.full);
+                let hot = hud.hots.iter().find(|hot| hot.rect.contains(text.rect.center()));
+                if let Some(hot) = hot {
+                    assert!(text.rect.min.y >= hot.rect.min.y && text.rect.max.y <= hot.rect.max.y, "{name}: {}", text.shown);
+                }
+            }
+        }
+        // The short names beside the long one leave as much room: the lines below them are equally high.
+        let high = |word: &str| hud.seen.texts.iter().find(|text| text.shown.starts_with(word)).unwrap().rect.min.y;
+        assert_eq!(high("Pflug"), high("Traktor"));
+    }
+
+    #[test]
+    fn the_keys_of_a_pause_do_not_lie_on_the_game_behind_it() {
+        let mut hud = Hud { spec: Spec::parse(r#"{"controls":[["WASD","Walk"]],"play":[
+            {"id":"skills","type":"abilities","anchor":"bottom-right","items":[
+                {"id":"a","name":"Water","key":"1"},{"id":"b","name":"Plant potatoes","key":"2"},{"id":"c","name":"Harvest","key":"3"}]}],
+            "screens":{"pause":{"title":"Paused","see_through":true,"items":[
+                {"id":"on","type":"button","text":"Go on","back":true},{"id":"out","type":"button","text":"Leave"}]}}}"#).ok(), ..default() }
+            .touch_all();
+        hud.screen("pause");
+        hud.step(1.0);
+        let skin = Skin::read(Path::new("no/theme"), &BTreeMap::new());
+        let sheet = crate::hud_draw::paint(&hud, &skin, Vec2::new(1920.0, 1080.0), 1.0, &[], &[]);
+        let of = |hints: bool| sheet.seen.texts.iter().filter(move |text| (text.widget == "hints") == hints);
+        assert!(of(true).count() >= 4 && of(false).any(|text| text.shown == "Harvest"));
+        for hint in of(true) {
+            assert!(of(false).all(|text| text.rect.intersect(hint.rect).is_empty()), "{}", hint.shown);
+        }
+    }
+
+    #[test]
+    fn whole_sentences_as_answers_stand_below_each_other() {
+        let mut hud = Hud { spec: Spec::parse(r#"{"play":[{"id":"talk","type":"dialog"}]}"#).ok(), ..default() };
+        let mut tops = |answers: &[&str]| {
+            hud.dialog("talk", "Ann", "The pump is broken again. Can you have a look at it?", answers);
+            draw(&mut hud);
+            let plate = hud.seen.widgets.iter().find(|widget| widget.id == "talk").unwrap().rect;
+            assert!(hud.hots.iter().all(|hot| plate.union(hot.rect) == plate), "{answers:?}");
+            let words = hud.seen.texts.iter().find(|text| text.shown.contains("pump")).unwrap().rect;
+            assert!(hud.hots.iter().all(|hot| hot.rect.min.y > words.max.y));
+            hud.hots.iter().map(|hot| hot.rect.min.y.round() as i32).collect::<Vec<_>>()
+        };
+        let short = tops(&["Yes", "No", "Later"]);
+        assert!(short.iter().all(|top| *top == short[0]));
+        let long = tops(&["Of course, I will be there in a minute", "No, I still have to harvest the potatoes", "Goodbye"]);
+        assert!(long[0] < long[1] && long[1] < long[2]);
+        // Down goes to the next one.
+        hud.focus = 0;
+        control(&mut hud, &Hands { steer: IVec2::Y, ..default() });
+        assert_eq!(hud.focus, 1);
+    }
+
+    #[test]
+    fn a_shortcut_chooses_only_what_there_is() {
+        let mut hud = Hud { spec: Spec::parse(MENUS).ok(), ..default() };
+        hud.press("gun=Bow");
+        let clicks = control(&mut hud, &Hands::default());
+        assert_eq!((clicks[0].id.as_str(), clicks[0].value.as_str()), ("gun", "Bow"));
+        assert_eq!(hud.chosen("gun"), "Bow");
+        hud.press("gun=Spoon");
+        assert!(control(&mut hud, &Hands::default()).is_empty());
+        assert_eq!(hud.chosen("gun"), "Bow");
+        // A tester presses only what a player could press now.
+        hud.press_seen("resume");
+        assert!(control(&mut hud, &Hands::default()).is_empty());
+        hud.screen("pause");
+        draw(&mut hud);
+        hud.press_seen("resume");
+        assert_eq!(control(&mut hud, &Hands::default())[0].id, "resume");
+    }
+
+    const MENUS: &str = r#"{"controls":[["WASD","Fly"]],
+        "play":[{"id":"skills","type":"abilities","items":[{"id":"scan","name":"Scan"}]},
+            {"id":"talk","type":"dialog"}],
+        "screens":{
+        "pause":{"title":"Paused","items":[
+            {"id":"resume","type":"button","text":"Resume","primary":true,"back":true},
+            {"id":"broken","type":"button","text":"Broken","locked":true},
+            {"id":"quit","type":"button","text":"Quit"}]},
+        "settings":{"title":"Settings","items":[
+            {"id":"music","type":"toggle","text":"Music","value":true},
+            {"id":"loud","type":"slider","text":"Volume","value":0.5}]},
+        "loadout":{"title":"Loadout","items":[
+            {"id":"gun","type":"choice","text":"Weapon","options":["Rifle","Bow","Axe"]},
+            {"id":"go","type":"button","text":"Go"}]},
+        "bag":{"title":"Bag","items":[
+            {"id":"things","type":"slots","columns":4,"slots":8,"sample":{"selected":0,"items":[
+                {"icon":"sword","name":"Sword","line":"Sharp"},{"icon":"key","name":"Key","count":2}]}},
+            {"id":"out","type":"button","text":"Back","back":true}]},
+        "victory":{"title":"Victory","layout":"result","tone":"good","icon":"trophy","line":"The city is yours",
+            "items":[{"id":"time","type":"stat","text":"Time","value":"04:12"},
+            {"id":"lost","type":"stat","text":"Units lost","value":"2"},
+            {"id":"again","type":"button","text":"Play again","primary":true},
+            {"id":"menu","type":"button","text":"Main menu"}]}}}"#;
+
+    /// Draws the screen, as every frame does, so that there is something to click.
+    fn draw(hud: &mut Hud) {
+        let skin = Skin::read(Path::new("no/theme"), &BTreeMap::new());
+        let mut sheet = Sheet::new(&skin, Vec2::new(1920.0, 1080.0), 1.0);
+        match hud.open.clone() {
+            Some(name) => {
+                let screen = hud.spec.as_ref().unwrap().screens[&name].clone();
+                paint_screen(&mut sheet, hud, &name, &screen);
+            }
+            None => crate::hud_paint::paint_play(&mut sheet, hud, &[], &[]),
+        }
+        let (seen, hots) = (sheet.seen, sheet.hots);
+        (hud.seen, hud.hots) = (seen, hots);
+    }
+
+    fn open(name: &str) -> Hud {
+        let mut hud = Hud { spec: Some(Spec::parse(MENUS).unwrap()), ..default() };
+        if !name.is_empty() {
+            hud.screen(name);
+        }
+        draw(&mut hud);
+        hud
+    }
+
+    fn click_at(hud: &mut Hud, at: Vec2) -> Vec<HudClick> {
+        let hands = Hands { pointer: Some(at), moved: true, ..default() };
+        let mut clicks = control(hud, &Hands { pressed: true, held: true, ..hands.clone() });
+        clicks.extend(control(hud, &Hands { released: true, ..hands }));
+        clicks
+    }
+
+    fn middle(hud: &Hud, id: &str, value: &str) -> Vec2 {
+        hud.hots.iter().find(|hot| hot.id == id && hot.value == value).unwrap().rect.center()
+    }
+
+    fn click(id: &str, value: &str) -> HudClick {
+        HudClick { id: id.into(), value: value.into() }
+    }
+
+    #[test]
+    fn mouse_clicks_buttons_but_not_locked_ones() {
+        let mut hud = open("pause");
+        let quit = middle(&hud, "quit", "");
+        assert_eq!(click_at(&mut hud, quit), [click("quit", "")]);
+        assert_eq!(hud.focus, 2);
+        let broken = middle(&hud, "broken", "");
+        assert_eq!(click_at(&mut hud, broken), []);
+        assert_eq!(click_at(&mut hud, Vec2::ZERO), []);
+        assert!(hud.over_ui());
+        // Pressed on one button and let go on another: nothing.
+        let resume = middle(&hud, "resume", "");
+        control(&mut hud, &Hands { pointer: Some(quit), pressed: true, held: true, ..default() });
+        let up = Hands { pointer: Some(resume), released: true, ..default() };
+        assert_eq!(control(&mut hud, &up), []);
+    }
+
+    #[test]
+    fn keys_move_between_buttons_and_press_them() {
+        let mut hud = open("pause");
+        assert_eq!(hud.focus, 0);
+        let down = Hands { steer: IVec2::new(0, 1), ..default() };
+        control(&mut hud, &down);
+        assert_eq!(hud.focus, 2, "the locked button is passed over");
+        control(&mut hud, &down);
+        assert_eq!(hud.focus, 0, "after the last comes the first");
+        assert_eq!(control(&mut hud, &Hands { accept: true, ..default() }), [click("resume", "")]);
+        assert_eq!(control(&mut hud, &Hands { back: true, ..default() }), [click("resume", "")]);
+    }
+
+    #[test]
+    fn switches_sliders_and_choices_change_at_once() {
+        let mut hud = open("settings");
+        let music = middle(&hud, "music", "");
+        assert_eq!(click_at(&mut hud, music), [click("music", "off")]);
+        assert_eq!(hud.chosen("music"), "off");
+        control(&mut hud, &Hands { steer: IVec2::new(0, 1), ..default() });
+        let louder = control(&mut hud, &Hands { steer: IVec2::new(1, 0), ..default() });
+        assert_eq!(louder, [click("loud", "0.55")]);
+        assert_eq!(louder[0].number(), 0.55);
+        let track = slider_track(hud.hots[1].rect);
+        assert_eq!(click_at(&mut hud, track.max)[0], click("loud", "1.00"));
+
+        let mut hud = open("loadout");
+        let bow = middle(&hud, "gun", "Bow");
+        assert_eq!(click_at(&mut hud, bow), [click("gun", "Bow")]);
+        control(&mut hud, &Hands { steer: IVec2::new(1, 0), ..default() });
+        assert_eq!(control(&mut hud, &Hands { accept: true, ..default() }), [click("gun", "Axe")]);
+        assert_eq!(hud.chosen("gun"), "Axe");
+    }
+
+    #[test]
+    fn keys_begin_on_what_is_chosen() {
+        let mut hud = open("");
+        hud.choose("gun", "Bow");
+        hud.screen("loadout");
+        assert_eq!(hud.focus, 1, "without a main button on the chosen option");
+    }
+
+    #[test]
+    fn a_thing_in_the_bag_is_shown_and_clicked() {
+        let mut hud = open("");
+        hud.fill_with_samples(true);
+        hud.screen("bag");
+        draw(&mut hud);
+        let said = |hud: &Hud, word: &str| hud.seen.texts.iter()
+            .any(|text| text.shown.to_lowercase() == word.to_lowercase());
+        assert!(said(&hud, "Sword") && said(&hud, "Sharp") && !said(&hud, "Key"));
+        let key = middle(&hud, "things", "1");
+        assert_eq!(click_at(&mut hud, key), [click("things", "1")]);
+        draw(&mut hud);
+        assert!(said(&hud, "Key") && said(&hud, "x 2"), "the place beside the bag follows");
+        let screen = Rect::new(0.0, 0.0, 1920.0, 1080.0);
+        assert_eq!(hud.hots.iter().filter(|hot| hot.id == "things").count(), 8);
+        assert!(hud.hots.iter().all(|hot| screen.union(hot.rect) == screen));
+    }
+
+    #[test]
+    fn nothing_lies_on_anything_at_the_end_of_a_round() {
+        let mut hud = open("victory");
+        assert!(!hud.seen.texts.iter().any(|text| ["Units lost", "-"].contains(&text.shown.as_str())), "nobody has counted them");
+        hud.text("time", "04:12");
+        hud.text("lost", 2);
+        draw(&mut hud);
+        let texts = &hud.seen.texts;
+        assert!(texts.len() >= 8, "title, line, two numbers with names, two buttons, one key");
+        for (number, one) in texts.iter().enumerate() {
+            for other in &texts[number + 1..] {
+                assert!(one.rect.intersect(other.rect).is_empty(), "{} {}", one.shown, other.shown);
+            }
+        }
+    }
+
+    #[test]
+    fn while_playing_only_plates_catch_the_mouse() {
+        let mut hud = open("");
+        hud.ready("scan");
+        draw(&mut hud);
+        control(&mut hud, &Hands { pointer: Some(Vec2::new(960.0, 540.0)), ..default() });
+        assert!(!hud.over_ui());
+        let scan = middle(&hud, "scan", "");
+        assert_eq!(click_at(&mut hud, scan), [click("scan", "")]);
+        assert!(hud.over_ui());
+        hud.press("scan");
+        assert_eq!(control(&mut hud, &Hands::default()), [click("scan", "")]);
+        control(&mut hud, &Hands { controls: true, ..default() });
+        assert!(hud.controls_open);
+    }
+
+    #[test]
+    fn answers_in_a_conversation() {
+        let mut hud = open("");
+        hud.dialog("talk", "Mara", "The bridge is gone.", &["We swim", "Turn back"]);
+        draw(&mut hud);
+        assert_eq!(control(&mut hud, &Hands { number: Some(1), ..default() }),
+                   [click("talk", "Turn back")]);
+        control(&mut hud, &Hands { steer: IVec2::new(1, 0), ..default() });
+        assert_eq!(control(&mut hud, &Hands { accept: true, ..default() }),
+                   [click("talk", "Turn back")]);
+    }
+}

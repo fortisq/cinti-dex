@@ -1,0 +1,513 @@
+//! The moment between the last stroke of a round and the page of its result: time slows softly, the camera leaves what it did and
+//! looks at what decided it, the music steps back for one sound, the people of the winner are glad, and paper or sparks fly
+//! (hud_moment.rs). Any key goes on. Whoever has lost sees it quietly and briefly, and nobody mocks him.
+//!
+//! How long it lasts and what flies belongs to the kind of game and stands in places.rs. A game says at most
+//!
+//! ```ignore
+//! flow.look_at(place);                         // here it was decided; without it the host looks where something happened last
+//! play_rounds(app, new_round).no_moment();     // a round every few seconds needs none
+//! ```
+//!
+//! The camera is only lent: what the game has set is put back before the game runs again, so it never notices. The same goes
+//! for the slow way round the place in the ending of the whole game (ending.rs). Films and photos show the game as it is.
+
+use bevy::camera::CameraUpdateSystems;
+use bevy::prelude::*;
+
+use crate::actors::DexModelIndex;
+use crate::film::{away_from_sun, Block, DexFilm, FilmCamera, Standing};
+use crate::flow::{DexFlow, Ending, Scene};
+use crate::fx::DexCalm;
+use crate::hud::Hud;
+use crate::hud_moment::soft;
+use crate::land::ground_height;
+use crate::look::{DexAir, DexCamera, DexSky};
+use crate::moves::{DexAct, DexFall, Fallen, Noise, Noises};
+use crate::places::ENDING;
+use crate::scene::{DexActor, MODELS};
+use crate::sound::{play_sound, DexHeard};
+
+/// Whoever still shoots means nothing by it: only after so many seconds a key goes on.
+const FIRST_LOOK: f32 = 0.9;
+/// Time runs this slow at the end of a round.
+const SLOWEST: f32 = 0.30;
+/// What was loud so many seconds ago has decided it.
+const JUST_NOW: f32 = 3.5;
+/// The camera goes at most so far to see it, in metres, and turns at most so far, in radians.
+const FARTHEST: f32 = 70.0;
+const MOST_TURN: f32 = 1.0;
+/// In the ending it goes so far to both sides, and swings in this rhythm.
+const ARC: f32 = 0.36;
+const SWING: f32 = 0.05;
+
+/// The moment itself. flow.rs has it as long as it runs.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Moment {
+    pub(crate) since: f32,
+    pub(crate) most: f32,
+    went: bool,
+}
+
+/// So many seconds this kind of game takes for it.
+pub(crate) fn length(ending: Ending) -> f32 {
+    match ending {
+        Ending::Won => ENDING.won,
+        Ending::Lost => ENDING.lost,
+        // A day is over, or a score is counted.
+        Ending::Over => ENDING.won.min(1.2),
+    }.clamp(0.0, 3.0)
+}
+
+impl Moment {
+    pub(crate) fn new(most: f32) -> Self {
+        Moment { most, ..default() }
+    }
+
+    pub(crate) fn step(&mut self, seconds: f32, pressed: bool) {
+        self.since += seconds;
+        self.went |= pressed && self.since >= FIRST_LOOK.min(self.most * 0.45);
+    }
+
+    pub(crate) fn over(&self) -> bool {
+        self.went || self.since >= self.most
+    }
+
+    /// How fast time runs in it. After a win it comes back before the page opens: one wants to see how glad they are.
+    pub(crate) fn pace(&self, won: bool) -> f32 {
+        let back = if won { 0.8 * soft((self.since - 0.9) / (self.most * 0.4).max(0.1)) } else { 0.0 };
+        1.0 - (1.0 - SLOWEST) * soft(self.since / 0.35) * (1.0 - back)
+    }
+}
+
+/// `unattended` = a film or a photo: they show the game itself.
+pub fn plugin(app: &mut App, unattended: bool) {
+    if unattended || !app.world().resource::<DexFlow>().handed_over() {
+        return;
+    }
+    app.init_resource::<Show>()
+        // The title has borrowed the camera before this file (title_view.rs), so it gets it back after it.
+        .add_systems(First, give_back.before(crate::title_view::give_back))
+        .add_systems(PostUpdate, (be_glad, look).chain()
+            .after(crate::flow::settle)
+            .before(TransformSystems::Propagate)
+            .before(CameraUpdateSystems));
+}
+
+/// What the host has borrowed and has to give back.
+#[derive(Resource, Default)]
+struct Show {
+    /// The camera, and where the game has it.
+    lent: Option<(Entity, Transform)>,
+    /// What hangs on it, a weapon before the eyes: it is not seen while the camera goes round the place.
+    held: Vec<(Entity, Visibility)>,
+    goes: Goes,
+    glad: Vec<(Entity, Option<DexAct>)>,
+    sounded: bool,
+}
+
+/// Where the camera of the host goes.
+#[derive(Clone, Debug, Default)]
+enum Goes {
+    #[default]
+    Nowhere,
+    /// From where the game has it to this place, and how far it is.
+    There(Transform, f32),
+    /// The same, but nothing is to be gained by moving.
+    Stays,
+    Round(Round),
+}
+
+// ---------------------------------------------------------------------------
+// Who is glad, and what is heard
+// ---------------------------------------------------------------------------
+
+#[allow(clippy::type_complexity)]
+fn be_glad(
+    mut commands: Commands,
+    mut show: ResMut<Show>,
+    flow: Res<DexFlow>,
+    heard: Res<DexHeard>,
+    time: Res<Time<Real>>,
+    people: Query<(Entity, &DexActor, Option<&DexModelIndex>, Option<&DexAct>), (Without<Fallen>, Without<DexFall>)>,
+) {
+    let (ending, since) = match flow.scene() {
+        Scene::Moment(ending, since) => (ending, since),
+        Scene::Round => {
+            // The next round has begun: whoever was there before the first one stops being glad.
+            show.sounded = false;
+            for (one, before) in std::mem::take(&mut show.glad) {
+                if let Ok(mut one) = commands.get_entity(one) {
+                    match before {
+                        Some(act) => one.try_insert(act),
+                        None => one.try_remove::<DexAct>(),
+                    };
+                }
+            }
+            return;
+        }
+        _ => return,
+    };
+    if since > 0.12 && !show.sounded {
+        show.sounded = true;
+        let began = time.elapsed_secs() - since - 0.6;
+        let by_the_game = heard.last.iter().any(|(at, name, ..)| *at > began && ["win", "lose"].iter().any(|own| name.starts_with(own)));
+        let name = match ending {
+            Ending::Won if ENDING.sign != "quiet" => "win",
+            Ending::Lost => "lose",
+            _ => "",
+        };
+        if !by_the_game && !name.is_empty() && play_sound(&mut commands, name) {
+            info!("DEX_MOMENT the sound of it is \"{name}\"");
+        }
+    }
+    if ending != Ending::Won || ENDING.sign == "quiet" {
+        return;
+    }
+    // Four neighbours may have four looks and one role.
+    let friend = |role: &str| ENDING.friends.contains(&role);
+    let glad = people.iter().filter(|(_, actor, model, _)| friend(&actor.role) || model.and_then(|model| MODELS.get(model.0)).is_some_and(|model| friend(model.look_of)));
+    for (number, (one, _, _, act)) in glad.enumerate() {
+        // Not all of them in the same instant.
+        let turn = 0.15 + 0.09 * (number * 5 % 8) as f32;
+        if since >= turn && !show.glad.iter().any(|(known, _)| *known == one) {
+            show.glad.push((one, act.copied()));
+            commands.entity(one).try_insert(DexAct::Cheer);
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The camera
+// ---------------------------------------------------------------------------
+
+/// Before the game runs again, its camera stands where it has put it.
+fn give_back(mut show: ResMut<Show>, mut places: Query<&mut Transform>, mut seen: Query<&mut Visibility>) {
+    if let Some((camera, place)) = show.lent.take() {
+        if let Ok(mut now) = places.get_mut(camera) {
+            *now = place;
+        }
+    }
+    for (thing, before) in std::mem::take(&mut show.held) {
+        if let Ok(mut now) = seen.get_mut(thing) {
+            *now = before;
+        }
+    }
+}
+
+type Eyes<'w, 's> = Query<'w, 's, (Entity, &'static Camera, &'static mut Transform, &'static Projection, Option<&'static ChildOf>),
+                          (With<DexCamera>, Without<FilmCamera>)>;
+
+#[allow(clippy::too_many_arguments)]
+fn look(
+    mut show: ResMut<Show>,
+    (flow, hud, calm): (Res<DexFlow>, Res<Hud>, Res<DexCalm>),
+    (wish, noises): (Res<DexFilm>, Res<Noises>),
+    (sky, air): (Res<DexSky>, Res<DexAir>),
+    standing: Standing,
+    (wholes, fallen): (Query<&GlobalTransform>, Query<(&Fallen, &GlobalTransform)>),
+    hangs: Query<&Children>,
+    models: Query<(), With<DexModelIndex>>,
+    mut seen: Query<&mut Visibility>,
+    mut eyes: Eyes,
+) {
+    let scene = flow.scene();
+    if scene == Scene::Round {
+        if !matches!(show.goes, Goes::Nowhere) {
+            show.goes = Goes::Nowhere;
+        }
+        return;
+    }
+    let Some((entity, _, mut place, projection, parent)) = eyes.iter_mut().filter(|(_, camera, ..)| camera.is_active)
+        .min_by_key(|(_, camera, ..)| camera.order) else { return; };
+    // A flat picture shows all there is.
+    if !matches!(projection, Projection::Perspective(_)) {
+        return;
+    }
+    let whole = parent.and_then(|parent| wholes.get(parent.parent()).ok()).map_or(GlobalTransform::IDENTITY, |whole| *whole);
+    let own = whole.mul_transform(*place).compute_transform();
+    let hand = parent.is_some() || hangs.iter_descendants(entity).any(|thing| models.contains(thing));
+    let eye = Eye { own, hand: hand || own.translation.y - ground_height(own.translation, &air) < 2.2, air: &air };
+    let decided = || flow.decided()
+        .or_else(|| last_fallen(fallen.iter().map(|(fallen, place)| (fallen.age, place.translation())), own.translation))
+        .or_else(|| last_heard(&noises, own.translation))
+        .or(wish.focus);
+    match scene {
+        Scene::Moment(ending, _) if matches!(show.goes, Goes::Nowhere) => {
+            show.goes = match calm.shaking.then(|| eye.closer(decided(), ending, &standing.blocks(0.8))).flatten() {
+                Some(there) => Goes::There(there, 0.0),
+                None => Goes::Stays,
+            };
+        }
+        Scene::Finale if !matches!(show.goes, Goes::Round(_)) && hud.finale.as_ref().is_some_and(|finale| finale.is_dark()) => {
+            let round = Round::choose(&eye, decided(), &standing, &sky);
+            info!("DEX_ENDING the camera goes {round:?}");
+            show.goes = Goes::Round(round);
+        }
+        _ => {}
+    }
+    if let (Scene::Moment(_, since), Goes::There(_, part)) = (scene, &mut show.goes) {
+        *part = soft(since / flow.length_of_the_moment().max(1.6));
+    }
+    let wanted = match &show.goes {
+        Goes::Nowhere | Goes::Stays => return,
+        Goes::There(there, part) => Transform {
+            translation: own.translation.lerp(there.translation, *part), rotation: own.rotation.slerp(there.rotation, *part), scale: own.scale,
+        },
+        Goes::Round(round) => {
+            // Whoever wants a picture that does not move has one that stands.
+            let time = if calm.shaking { hud.finale.as_ref().map_or(0.0, |finale| finale.all) } else { 24.0 };
+            round.at(time)
+        }
+    };
+    if scene == Scene::Finale {
+        for &thing in hangs.get(entity).into_iter().flatten() {
+            if let Ok(mut visible) = seen.get_mut(thing) {
+                show.held.push((thing, std::mem::replace(&mut *visible, Visibility::Hidden)));
+            }
+        }
+    }
+    show.lent = Some((entity, *place));
+    *place = Transform { scale: place.scale, ..Transform::from_matrix((whole.affine().inverse() * wanted.compute_affine()).into()) };
+}
+
+fn is_near(at: Vec3, eye: Vec3) -> bool {
+    at.is_finite() && at.distance(eye) < 220.0
+}
+
+/// Whoever fell last has decided it, more than the shot that is still in the air.
+fn last_fallen(all: impl Iterator<Item = (f32, Vec3)>, eye: Vec3) -> Option<Vec3> {
+    all.filter(|(age, at)| *age < JUST_NOW && is_near(*at, eye)).min_by(|a, b| a.0.total_cmp(&b.0)).map(|(_, at)| at)
+}
+
+/// The middle of what was loud last. A great noise counts more than a small one a moment later.
+fn last_heard(noises: &Noises, eye: Vec3) -> Option<Vec3> {
+    let weight = |noise: &Noise| noise.radius - 14.0 * noise.age;
+    let newest = noises.0.iter().filter(|noise| noise.age < JUST_NOW && is_near(noise.at, eye)).max_by(|a, b| weight(a).total_cmp(&weight(b)))?;
+    let beside: Vec<Vec3> = noises.0.iter().filter(|noise| (noise.age - newest.age).abs() < 0.8 && noise.at.distance(newest.at) < 12.0).map(|noise| noise.at).collect();
+    Some(beside.iter().sum::<Vec3>() / beside.len() as f32)
+}
+
+/// The view of the game.
+struct Eye<'a> {
+    own: Transform,
+    /// It is the view of somebody who stands there: it turns, and does not fly away.
+    hand: bool,
+    air: &'a DexAir,
+}
+
+impl Eye<'_> {
+    /// What it looks at on the ground; none when it looks at the sky.
+    fn looks_at(&self) -> Option<Vec3> {
+        let (from, ahead) = (self.own.translation, Vec3::from(self.own.forward()));
+        let far = (from.y - ground_height(from, self.air)) / -ahead.y;
+        (ahead.y < -0.06 && far > 0.5 && far < 220.0).then(|| from + ahead * far)
+    }
+
+    /// From above, as over a map or a table: such a view keeps its direction and only goes there.
+    fn from_above(&self) -> bool {
+        !self.hand && Vec3::from(self.own.forward()).y < -0.42
+    }
+
+    fn turned(&self, eye: Vec3, aim: Vec3, most: f32) -> Quat {
+        let wanted = (aim - eye).normalize_or(self.own.forward().into());
+        let whole = if wanted.y.abs() < 0.93 {
+            Transform::from_translation(eye).looking_to(wanted, Vec3::Y).rotation
+        } else {
+            Quat::from_rotation_arc(self.own.forward().into(), wanted) * self.own.rotation
+        };
+        let angle = self.own.rotation.angle_between(whole);
+        if angle > most { self.own.rotation.slerp(whole, most / angle) } else { whole }
+    }
+
+    /// Where the camera goes in the moment: nearer to what decided it when somebody has won, a little away when he has lost.
+    fn closer(&self, decided: Option<Vec3>, ending: Ending, blocks: &[Block]) -> Option<Transform> {
+        let (from, looked) = (self.own.translation, self.looks_at());
+        let ways: &[(f32, f32)] = match ending {
+            Ending::Won => &[(0.62, 0.15), (0.62, -0.15), (0.75, 0.08), (0.75, -0.08), (0.9, 0.0)],
+            Ending::Lost => &[(1.10, 0.05), (1.10, -0.05), (1.05, 0.0)],
+            Ending::Over => &[(0.92, 0.06), (0.92, -0.06), (0.96, 0.0)],
+        };
+        if self.hand {
+            // Only his head turns there, and only if it is before him.
+            let aim = decided? + Vec3::Y * 0.8;
+            let ahead = Vec3::from(self.own.forward()).angle_between((aim - from).normalize_or_zero());
+            let most = if ending == Ending::Won { 0.6 } else { 0.25 };
+            return (ahead < 1.4 && ahead > 0.02).then(|| Transform { rotation: self.turned(from, aim, most), ..self.own });
+        }
+        let aim = match (decided, looked) {
+            (Some(decided), Some(looked)) => looked + (decided - looked).clamp_length_max(FARTHEST) * if ending == Ending::Won { 1.0 } else { 0.5 },
+            (Some(decided), None) => decided,
+            (None, Some(looked)) => looked,
+            (None, None) => return None,
+        };
+        let base = if self.from_above() { looked.unwrap_or(aim) } else { aim };
+        let way = from - base;
+        let made = |scale: f32, turn: f32| {
+            let turn = Quat::from_rotation_y(turn);
+            // Never so near that one sees nothing but one stone.
+            let scale = if scale < 1.0 { scale.max((7.0 / way.length().max(0.1)).min(1.0)) } else { scale };
+            let eye = aim + turn * way * scale;
+            let rotation = if self.from_above() { turn * self.own.rotation } else { self.turned(eye, aim, if ending == Ending::Won { MOST_TURN } else { 0.25 }) };
+            Transform { translation: eye, rotation, scale: self.own.scale }
+        };
+        let trouble = |there: &Transform| {
+            let on_the_way: f32 = [0.35, 0.7, 1.0].iter().map(|part| {
+                let at = from.lerp(there.translation, *part);
+                let low = at.y < ground_height(at, self.air) + 1.0;
+                let through = blocks.iter().any(|block| block.gap(at) < 0.9 && block.gap(from) >= 0.9);
+                if low || through { 10.0 } else { 0.0 }
+            }).sum();
+            let top = aim + Vec3::Y * 1.0;
+            let hidden = blocks.iter().any(|block| block.gap(top) > 0.0 && block.hides(there.translation, top) && !block.hides(from, top));
+            on_the_way + if hidden { 3.0 } else { 0.0 }
+        };
+        let (least, best) = ways.iter().enumerate().map(|(number, (scale, turn))| {
+            let there = made(*scale, *turn);
+            (trouble(&there) + 0.1 * number as f32, there)
+        }).min_by(|a, b| a.0.total_cmp(&b.0))?;
+        (least < 10.0).then_some(best)
+    }
+}
+
+/// A slow way round the place, for the ending.
+#[derive(Clone, Debug, PartialEq)]
+struct Round {
+    aim: Vec3,
+    heading: f32,
+    rise: f32,
+    distance: f32,
+    floor: f32,
+}
+
+impl Round {
+    fn eye(&self, part: f32) -> Vec3 {
+        let heading = self.heading + ARC * part;
+        let way = Vec3::new(heading.sin() * self.rise.cos(), self.rise.sin(), heading.cos() * self.rise.cos());
+        let mut eye = self.aim + way * self.distance * (1.0 - 0.08 * part);
+        eye.y = eye.y.max(self.floor + 1.8);
+        eye
+    }
+
+    fn at(&self, seconds: f32) -> Transform {
+        Transform::from_translation(self.eye((seconds * SWING - 1.2).sin())).looking_at(self.aim, Vec3::Y)
+    }
+
+    fn trouble(&self, blocks: &[Block], sky: &DexSky, air: &DexAir) -> f32 {
+        [-1.0, -0.5, 0.0, 0.5, 1.0].iter().map(|part| {
+            let eye = self.eye(*part);
+            let stands: f32 = blocks.iter().map(|block| {
+                if block.gap(eye) < 1.8 { 10.0 } else if block.gap(self.aim) > 0.5 && block.hides(eye, self.aim) { 2.5 } else { 0.0 }
+            }).sum();
+            let outside = air.land > 0.0 && eye.xz().abs().max_element() > air.land - 1.0;
+            stands + away_from_sun(sky, eye, self.aim) + if outside { 20.0 } else { 0.0 }
+        }).sum::<f32>() / 5.0
+    }
+
+    /// The view the player has had all the time is one that shows the place: a little lower and nearer it is the first choice.
+    /// Somebody who has seen it with the eyes of his figure sees it from outside now.
+    fn choose(eye: &Eye, decided: Option<Vec3>, standing: &Standing, sky: &DexSky) -> Self {
+        let blocks = standing.blocks(0.8);
+        let looked = eye.looks_at();
+        let from = eye.own.translation;
+        let aim = if eye.hand { decided.or(looked) } else { looked.or(decided) }
+            .unwrap_or_else(|| from + Vec3::from(eye.own.forward()) * 10.0);
+        let aim = Vec3::new(aim.x, ground_height(aim, eye.air).max(if eye.hand { 0.0 } else { aim.y }) + 0.8, aim.z);
+        let away = from - aim;
+        let own = Round { aim, heading: away.x.atan2(away.z), rise: 0.0, distance: away.length().clamp(3.0, 90.0), floor: 0.0 };
+        let steep = (away.y / away.length().max(0.01)).clamp(-1.0, 1.0).asin();
+        let mut options: Vec<(f32, Round)> = Vec::new();
+        if !eye.hand {
+            for (lower, nearer, more) in [(0.78, 0.82, 0.0), (0.9, 0.92, 0.3), (1.0, 1.0, 0.6)] {
+                options.push((more, Round { rise: (steep * lower).clamp(0.16, 1.25), distance: own.distance * nearer, ..own.clone() }));
+            }
+        }
+        for distance in [15.0, 24.0, 36.0] {
+            for rise in [0.24, 0.40, 0.62] {
+                for option in 0..16 {
+                    options.push((1.8, Round { heading: option as f32 / 16.0 * std::f32::consts::TAU, rise, distance, ..own.clone() }));
+                }
+            }
+        }
+        options.into_iter().map(|(more, mut round)| {
+            round.floor = [-1.0, 0.0, 1.0].map(|part| ground_height(round.eye(part), eye.air)).into_iter().fold(0.0, f32::max);
+            (more + round.trouble(&blocks, sky, eye.air), round)
+        }).min_by(|a, b| a.0.total_cmp(&b.0)).map_or(own, |(_, round)| round)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn from(x: f32, y: f32, z: f32, to: Vec3) -> Transform {
+        Transform::from_xyz(x, y, z).looking_at(to, Vec3::Y)
+    }
+
+    fn house(x: f32, z: f32) -> Block {
+        Block { middle: Vec3::new(x, 4.0, z), half: Vec3::new(3.0, 4.0, 3.0), turn: 0.0, who: 0 }
+    }
+
+    #[test]
+    fn it_ends_by_itself_and_a_key_ends_it_but_not_the_last_shot() {
+        let mut moment = Moment::new(2.4);
+        moment.step(0.3, true);
+        assert!(!moment.over(), "he was still shooting");
+        moment.step(0.7, true);
+        assert!(moment.over());
+        let mut moment = Moment::new(2.4);
+        let mut slowest = 1.0f32;
+        while !moment.over() {
+            moment.step(1.0 / 60.0, false);
+            slowest = slowest.min(moment.pace(true));
+        }
+        assert!((moment.since - 2.4).abs() < 0.05 && slowest < 0.4 && moment.pace(true) > 0.7, "{slowest} {}", moment.pace(true));
+        assert!(moment.pace(false) < 0.35, "who has lost sees it stand nearly still");
+        assert!(Moment::new(0.0).over(), "a game that wants none has none");
+        for ending in [Ending::Won, Ending::Lost, Ending::Over] {
+            assert!((0.0..=3.0).contains(&length(ending)));
+        }
+    }
+
+    #[test]
+    fn a_view_from_above_goes_there_and_keeps_its_direction() {
+        let air = DexAir::default();
+        let eye = Eye { own: from(0.0, 40.0, 30.0, Vec3::ZERO), hand: false, air: &air };
+        assert!(eye.from_above() && eye.looks_at().unwrap().length() < 0.1);
+        let there = eye.closer(Some(Vec3::new(20.0, 0.0, -10.0)), Ending::Won, &[]).unwrap();
+        let sees = Eye { own: there, hand: false, air: &air }.looks_at().unwrap();
+        assert!(sees.distance(Vec3::new(20.0, 0.0, -10.0)) < 0.5, "{sees}");
+        assert!(there.translation.distance(sees) < 35.0 && there.rotation.angle_between(eye.own.rotation) < 0.2);
+        // Whoever has lost is not carried away.
+        let there = eye.closer(None, Ending::Lost, &[]).unwrap();
+        assert!(there.translation.distance(eye.own.translation) < 8.0);
+        assert!(there.translation.length() > eye.own.translation.length());
+    }
+
+    #[test]
+    fn it_flies_through_nothing_and_the_view_of_a_figure_only_turns() {
+        let air = DexAir::default();
+        let eye = Eye { own: from(0.0, 6.0, 20.0, Vec3::ZERO), hand: false, air: &air };
+        let walls: Vec<Block> = [(0.0, 12.0), (4.0, 12.0), (-4.0, 12.0), (0.0, 9.0)].map(|(x, z)| house(x, z)).to_vec();
+        if let Some(there) = eye.closer(Some(Vec3::ZERO), Ending::Won, &walls) {
+            assert!(walls.iter().all(|wall| wall.gap(there.translation) >= 0.9), "{there:?}");
+        }
+        let figure = Eye { own: from(0.0, 1.7, 0.0, Vec3::new(0.0, 1.7, -10.0)), hand: true, air: &air };
+        let there = figure.closer(Some(Vec3::new(6.0, 0.0, -10.0)), Ending::Won, &[]).unwrap();
+        assert!(there.translation == figure.own.translation && there.rotation.angle_between(figure.own.rotation) > 0.2);
+        assert!(figure.closer(Some(Vec3::new(0.0, 0.0, 30.0)), Ending::Won, &[]).is_none(), "nobody turns him round");
+    }
+
+    #[test]
+    fn who_fell_last_counts_and_then_the_newest_noise() {
+        let fell = [(3.0, Vec3::X), (0.4, Vec3::Y), (0.1, Vec3::Z * 900.0), (9.0, Vec3::NEG_X)];
+        assert_eq!(last_fallen(fell.into_iter(), Vec3::ZERO), Some(Vec3::Y));
+        assert_eq!(last_fallen([(9.0, Vec3::X)].into_iter(), Vec3::ZERO), None);
+        let noise = |x: f32, age: f32| Noise { at: Vec3::new(x, 0.0, 0.0), radius: 30.0, age };
+        let noises = Noises(vec![noise(50.0, 2.0), noise(10.0, 0.2), noise(14.0, 0.4), noise(-90.0, 9.0)]);
+        assert_eq!(last_heard(&noises, Vec3::ZERO), Some(Vec3::new(12.0, 0.0, 0.0)));
+        assert_eq!(last_heard(&Noises(vec![noise(0.0, 8.0)]), Vec3::ZERO), None);
+        let burst = Noise { radius: 80.0, ..noise(-40.0, 0.7) };
+        assert_eq!(last_heard(&Noises(vec![burst, noise(10.0, 0.1)]), Vec3::ZERO), Some(burst.at), "not the shot of somebody else after it");
+    }
+}

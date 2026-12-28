@@ -1,0 +1,43 @@
+<!DOCTYPE html>
+<html lang="en-us">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>{{{ PRODUCT_NAME }}}</title>
+  <link rel="icon" href="data:,">
+  <style>
+    html, body { height: 100%; margin: 0; overflow: hidden; background: {{{ BACKGROUND_COLOR }}}; }
+    #unity-canvas { display: block; width: 100%; height: 100%; background: {{{ BACKGROUND_COLOR }}}; }
+    #unity-loading {
+      position: absolute; left: 50%; top: 50%; transform: translate(-50%, -50%);
+      color: #e2e8f0; font-family: Segoe UI, Arial, sans-serif; font-size: 16px;
+    }
+  </style>
+</head>
+<body>
+  <div id="unity-loading">Loading {{{ PRODUCT_NAME }}}…</div>
+  <canvas id="unity-canvas" width={{{ WIDTH }}} height={{{ HEIGHT }}} tabindex="-1"></canvas>
+  <script src="Build/{{{ LOADER_FILENAME }}}"></script>
+  <script>
+    const canvas = document.querySelector("#unity-canvas");
+    const loading = document.querySelector("#unity-loading");
+    createUnityInstance(canvas, {
+      dataUrl: "Build/{{{ DATA_FILENAME }}}",
+      frameworkUrl: "Build/{{{ FRAMEWORK_FILENAME }}}",
+      codeUrl: "Build/{{{ CODE_FILENAME }}}",
+      streamingAssetsUrl: "StreamingAssets",
+      companyName: "{{{ COMPANY_NAME }}}",
+      productName: "{{{ PRODUCT_NAME }}}",
+      productVersion: "{{{ PRODUCT_VERSION }}}"
+    }, (progress) => {
+      loading.textContent = "Loading " + Math.round(progress * 100) + "%";
+    }).then((instance) => {
+      loading.remove();
+      window.unityInstance = instance;
+    }).catch((message) => {
+      loading.textContent = "Failed to load: " + message;
+      console.error(message);
+    });
+  </script>
+</body>
+</html>

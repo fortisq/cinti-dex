@@ -1,0 +1,663 @@
+//! The first steps of a new player: three to five small things out of the plan of the game, shown one after the other while he
+//! plays, and gone in the moment in which he has done them. places.rs has them, hud_steps.rs draws them.
+//!
+//! What can be seen from here is counted here: that somebody moves, looks around, strikes or presses a button of the screen.
+//! Everything else the game says, as often as it happens and from wherever it likes:
+//!
+//! ```ignore
+//! did("send");                       // the squad was sent somewhere; places.rs has the names
+//! ```
+//!
+//! Whoever does a later step first has done it, and it never comes. Whoever does nothing for a while is reminded once and
+//! then left in peace. What was done is remembered, so the next day begins without them; a button in the settings brings them
+//! back. Only a game that hands its rounds over (flow.rs) has them, and never a film or a photo.
+
+use bevy::ecs::message::MessageCursor;
+use bevy::input::mouse::{AccumulatedMouseMotion, AccumulatedMouseScroll, MouseScrollUnit};
+use bevy::input::InputSystems;
+use bevy::prelude::*;
+use bevy::window::CursorMoved;
+use serde_json::{json, Value};
+use std::sync::Mutex;
+
+use crate::flow::DexFlow;
+use crate::hud::{Hud, HudClick};
+use crate::hud_steps::Shown;
+use crate::places::{DexStep, STEPS};
+use crate::words::word;
+
+/// Seconds: before the first one, between two, how long one stays, how long it then rests, how long the reminder stays, and
+/// how long the praise.
+const FIRST: f32 = 1.6;
+const BETWEEN: f32 = 0.7;
+const STAYS: f32 = 25.0;
+const RESTS: f32 = 20.0;
+const REMINDS: f32 = 14.0;
+const PRAISES: f32 = 1.3;
+/// It comes and goes softly.
+const SOFT: f32 = 0.25;
+
+/// What counts as done: so many seconds on the way, or so many taps in a game that goes from field to field; so many points
+/// with the mouse; so many notches of its wheel.
+const ON_THE_WAY: f32 = 0.6;
+const TAPS: f32 = 3.0;
+const LOOKED: f32 = 240.0;
+const NOTCHES: f32 = 2.0;
+const PRAISE: [&str; 3] = ["step_good", "step_right", "step_well"];
+
+static SAID: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+/// The player has done this first step, by its name in places.rs. Said a hundred times it counts once.
+pub fn did(step: &str) {
+    let mut said = SAID.lock().unwrap_or_else(|broken| broken.into_inner());
+    if said.len() < 64 && !said.iter().any(|known| known == step) {
+        said.push(step.into());
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Phase {
+    /// The next one comes after so many seconds.
+    Wait(f32),
+    Shown,
+    Rests,
+    /// The second time.
+    Again,
+    Praise,
+    /// Nothing is said any more, until he goes on by himself.
+    Peace,
+}
+
+/// What hands and game did in one picture.
+#[derive(Default)]
+struct Did<'a> {
+    keys: Option<&'a ButtonInput<KeyCode>>,
+    mouse: Option<&'a ButtonInput<MouseButton>>,
+    /// The pointer is on a plate: this click is none in the world.
+    on_a_plate: bool,
+    moved: f32,
+    wheel: f32,
+    /// How far the two sticks of a gamepad are pushed.
+    sticks: Vec2,
+    clicked: Vec<String>,
+    said: Vec<String>,
+}
+
+#[derive(Resource)]
+struct Steps {
+    rows: Vec<DexStep>,
+    /// How much of it is done; 1 = all.
+    much: Vec<f32>,
+    /// Shown twice and not done: it does not come again.
+    left: Vec<bool>,
+    phase: Phase,
+    /// The one that is on now, and for how long.
+    now: usize,
+    since: f32,
+    praised: usize,
+    clicks: MessageCursor<HudClick>,
+    pointer: MessageCursor<CursorMoved>,
+    at: Option<Vec2>,
+    /// The game shows them itself, or calls one that is not there.
+    by_game: bool,
+    complained: bool,
+    /// What the tester was told last.
+    told: Option<(Phase, usize, usize, bool)>,
+}
+
+/// `unattended` = a film or a photo: nobody learns anything there.
+pub fn plugin(app: &mut App, unattended: bool) {
+    begin(app, STEPS, unattended);
+}
+
+fn begin(app: &mut App, rows: &[DexStep], unattended: bool) {
+    if unattended || rows.is_empty() || !app.world().resource::<DexFlow>().handed_over() {
+        return;
+    }
+    // The settings have a button that brings them back.
+    app.world_mut().resource_mut::<Hud>().teaches = true;
+    app.insert_resource(Steps::new(rows))
+        .add_systems(PreUpdate, watch.after(crate::flow::carry_out).after(InputSystems));
+}
+
+/// flow.rs: "Show the first steps again" was pressed, or everything was erased.
+pub(crate) fn again(world: &mut World) {
+    crate::remember::forget(&kept_as());
+    if let Some(mut steps) = world.get_resource_mut::<Steps>() {
+        let rows = std::mem::take(&mut steps.rows);
+        let (clicks, pointer) = (std::mem::take(&mut steps.clicks), std::mem::take(&mut steps.pointer));
+        *steps = Steps { clicks, pointer, ..Steps::new(&rows) };
+    }
+}
+
+fn kept_as() -> String {
+    let name = crate::remember::FIRST_STEPS.to_string();
+    // The tests of the host play beside each other in one memory.
+    #[cfg(test)]
+    let name = format!("{name} {:?}", std::thread::current().id());
+    name
+}
+
+/// After flow.rs: what was meant for a page is no step.
+fn watch(world: &mut World) {
+    world.resource_scope(|world, mut steps: Mut<Steps>| {
+        let steps = &mut *steps;
+        let clicked: Vec<String> = steps.clicks.read(world.resource::<Messages<HudClick>>()).map(|click| click.id.clone()).collect();
+        let said = std::mem::take(&mut *SAID.lock().unwrap_or_else(|broken| broken.into_inner()));
+        let mut way = 0.0;
+        if let Some(moves) = world.get_resource::<Messages<CursorMoved>>() {
+            for moved in steps.pointer.read(moves) {
+                way += steps.at.replace(moved.position).map_or(0.0, |before| before.distance(moved.position));
+            }
+        }
+        let mut sticks = Vec2::ZERO;
+        for pad in world.query::<&Gamepad>().iter(world) {
+            sticks = sticks.max(Vec2::new(pad.left_stick().length(), pad.right_stick().length()));
+        }
+        let hud = world.resource::<Hud>();
+        let plays = world.resource::<DexFlow>().playing();
+        let time = world.resource::<Time<Real>>().delta_secs().min(0.25);
+        if plays {
+            // A caught mouse only tells how far it went, a free one also where it is: the larger of both, not both.
+            way = way.max(world.get_resource::<AccumulatedMouseMotion>().map_or(0.0, |moved| moved.delta.length()));
+            let wheel = world.get_resource::<AccumulatedMouseScroll>().map_or(0.0, |wheel| {
+                wheel.delta.y.abs() / if wheel.unit == MouseScrollUnit::Line { 1.0 } else { 100.0 }
+            });
+            let did = Did {
+                keys: world.get_resource(), mouse: world.get_resource(), on_a_plate: hud.over_ui(), moved: way, wheel, sticks, clicked, said,
+            };
+            steps.hear(&did, time);
+            // Two of the same would be one too many: a game that shows them itself goes on doing it.
+            steps.by_game |= hud.prompt.as_ref().is_some_and(|(_, text, _)| steps.rows.iter().any(|row| row.text.eq_ignore_ascii_case(text.trim())));
+        } else {
+            // The last stroke of a round is one, even when its result is open already.
+            steps.hear(&Did { said, ..default() }, 0.0);
+        }
+        let dark = hud.cover.as_ref().is_some_and(|(tone, strength, ..)| *strength > 0.5 && crate::hud_paint::is_dark(tone));
+        // Only to hurry the others is something for the time in which they play.
+        let later = hud.others_turn && steps.phase != Phase::Praise && steps.rows.get(steps.now).is_some_and(|row| !row.keys.contains(&"Space"));
+        let quiet = !plays || hud.talking() || dark || later;
+        if !quiet {
+            steps.go_on(time);
+        }
+        let shown = steps.shown().filter(|_| !quiet);
+        let now = Some((steps.phase, steps.now, steps.done().len(), shown.is_some()));
+        if steps.told != now {
+            steps.told = now;
+            world.resource_mut::<DexFlow>().steps = steps.tell(shown.is_some());
+        }
+        let mut hud = world.resource_mut::<Hud>();
+        if hud.step != shown {
+            hud.step = shown;
+        }
+    });
+}
+
+impl Steps {
+    fn new(rows: &[DexStep]) -> Self {
+        let kept = crate::remember::recall(&kept_as()).unwrap_or_default();
+        let known = |list: &str, row: &DexStep| kept[list].as_array().is_some_and(|names| names.iter().any(|name| name == row.name));
+        let much = rows.iter().map(|row| if known("done", row) { 1.0 } else { 0.0 }).collect();
+        let left = rows.iter().map(|row| known("left", row)).collect();
+        let phase = if kept["peace"] == true { Phase::Peace } else { Phase::Wait(FIRST) };
+        Steps {
+            rows: rows.to_vec(), much, left, phase, now: 0, since: 0.0, praised: 0, clicks: default(), pointer: default(), at: None, by_game: false,
+            complained: false, told: None,
+        }
+    }
+
+    fn is_done(&self, number: usize) -> bool {
+        self.much[number] >= 1.0
+    }
+
+    fn next(&self) -> Option<usize> {
+        (0..self.rows.len()).find(|number| !self.is_done(*number) && !self.left[*number])
+    }
+
+    fn done(&self) -> Vec<&'static str> {
+        self.those(|number| self.is_done(number))
+    }
+
+    fn those(&self, which: impl Fn(usize) -> bool) -> Vec<&'static str> {
+        (0..self.rows.len()).filter(|number| which(*number)).map(|number| self.rows[number].name).collect()
+    }
+
+    /// Every step is watched all the time, not only the one that is shown.
+    fn hear(&mut self, did: &Did, time: f32) {
+        if let Some(name) = did.said.iter().find(|name| !self.rows.iter().any(|row| row.name == **name)).filter(|_| !self.complained) {
+            self.complained = true;
+            warn!("DEX_STEPS this game has no first step \"{name}\"; they are called {:?}", self.rows.iter().map(|row| row.name).collect::<Vec<_>>());
+        }
+        let mut new = false;
+        for number in 0..self.rows.len() {
+            if self.is_done(number) {
+                continue;
+            }
+            let more = done_of(&self.rows[number], did, time);
+            self.much[number] = (self.much[number] + more).min(1.0);
+            if self.is_done(number) {
+                new = true;
+                info!("DEX_STEPS done: {}", self.rows[number].name);
+                if number == self.now && matches!(self.phase, Phase::Shown | Phase::Again) {
+                    (self.phase, self.since) = (Phase::Praise, 0.0);
+                } else if self.phase == Phase::Peace {
+                    // He goes on by himself, so the next one may be welcome.
+                    (self.phase, self.since) = (Phase::Wait(BETWEEN), 0.0);
+                }
+            }
+        }
+        if new {
+            self.keep();
+        }
+    }
+
+    fn keep(&self) {
+        let left = self.those(|number| self.left[number]);
+        crate::remember::remember(&kept_as(), json!({ "done": self.done(), "left": left, "peace": self.phase == Phase::Peace }));
+    }
+
+    /// Time that is played goes by; under a page and while somebody talks it stands still.
+    fn go_on(&mut self, time: f32) {
+        self.since += time;
+        let turn = |steps: &mut Steps, phase: Phase| (steps.phase, steps.since) = (phase, 0.0);
+        match self.phase {
+            Phase::Wait(long) if self.since >= long => {
+                if let Some(next) = self.next() {
+                    self.now = next;
+                    turn(self, Phase::Shown);
+                }
+            }
+            // Done in the pause between: the next one comes instead.
+            Phase::Rests if self.is_done(self.now) => turn(self, Phase::Wait(BETWEEN)),
+            Phase::Shown if self.since >= STAYS => turn(self, Phase::Rests),
+            Phase::Rests if self.since >= RESTS => turn(self, Phase::Again),
+            Phase::Again if self.since >= REMINDS => {
+                self.left[self.now] = true;
+                turn(self, Phase::Peace);
+                self.keep();
+            }
+            Phase::Praise if self.since >= PRAISES => {
+                self.praised += 1;
+                turn(self, Phase::Wait(BETWEEN));
+            }
+            _ => {}
+        }
+    }
+
+    fn shown(&self) -> Option<Shown> {
+        let lasts = match self.phase {
+            Phase::Shown => STAYS,
+            Phase::Again => REMINDS,
+            Phase::Praise => PRAISES,
+            _ => return None,
+        };
+        if self.by_game {
+            return None;
+        }
+        let row = self.rows.get(self.now)?;
+        let praised = self.phase == Phase::Praise;
+        let last = self.next().is_none();
+        let praise = if !praised { "" } else if last { word("step_last") } else { word(PRAISE[self.praised % PRAISE.len()]) };
+        // Praise stands there at once; only a new plate comes softly.
+        let comes = if praised { 1.0 } else { self.since / SOFT };
+        Some(Shown {
+            text: row.text.into(), keys: row.keys.iter().map(|key| key.to_string()).collect(), slot: row.slot.into(),
+            number: self.now, of: self.rows.len(), praise: praise.into(), since: self.since,
+            solid: comes.min((lasts - self.since) / SOFT).clamp(0.02, 1.0), again: self.phase == Phase::Again,
+        })
+    }
+
+    /// For a tester (GET /state): what is asked for now, with which keys, and who sees that it is done.
+    fn tell(&self, there: bool) -> Value {
+        let mut state = json!({ "of": self.rows.len(), "done": self.done(), "shown": there });
+        if there {
+            let row = &self.rows[self.now];
+            let more = json!({ "now": row.name, "text": row.text, "keys": row.keys, "seen": row.seen, "slot": row.slot, "number": self.now + 1,
+                               "praise": self.phase == Phase::Praise, "again": self.phase == Phase::Again });
+            state.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+        }
+        state
+    }
+}
+
+/// How much of this step was done in this picture.
+fn done_of(step: &DexStep, did: &Did, time: f32) -> f32 {
+    if did.said.iter().any(|name| name == step.name) {
+        return 1.0;
+    }
+    let down = |keys: &ButtonInput<KeyCode>| codes(step.keys).any(|key| keys.pressed(key));
+    let taps = || did.keys.map_or(0, |keys| codes(step.keys).filter(|key| keys.just_pressed(*key)).count()) as f32;
+    let buttons = || step.keys.iter().filter_map(|sign| match *sign {
+        "Left" => Some(MouseButton::Left),
+        "Right" => Some(MouseButton::Right),
+        "Middle" => Some(MouseButton::Middle),
+        _ => None,
+    });
+    // Only keys, only the mouse, or both of them together: "Shift + click".
+    let pressed = || {
+        let click = !did.on_a_plate && did.mouse.is_some_and(|mouse| buttons().any(|button| mouse.just_pressed(button)));
+        let together = step.keys.contains(&"+");
+        let held = did.keys.is_some_and(|keys| step.keys.iter().filter(|sign| code(sign).next().is_some()).all(|sign| code(sign).any(|key| keys.pressed(key))));
+        if buttons().next().is_some() { click && (!together || held) } else { taps() > 0.0 && (!together || held) }
+    };
+    let all = |yes: bool| if yes { 1.0 } else { 0.0 };
+    match step.seen {
+        "move" => {
+            let going = did.keys.is_some_and(down) || did.sticks.x > 0.4;
+            all(going) * time / ON_THE_WAY + taps() / TAPS
+        }
+        "look" => {
+            let held = !step.keys.contains(&"Drag") || did.mouse.is_some_and(|mouse| mouse.get_pressed().next().is_some());
+            all(held) * did.moved / LOOKED + if did.sticks.y > 0.4 { time / ON_THE_WAY } else { 0.0 }
+        }
+        "zoom" => did.wheel / NOTCHES,
+        "strike" | "key" => all(pressed()),
+        "button" => all(did.clicked.iter().any(|id| id == step.slot) || pressed()),
+        _ => 0.0,
+    }
+}
+
+/// The keys behind the signs of a step.
+fn codes(signs: &'static [&'static str]) -> impl Iterator<Item = KeyCode> {
+    let digit = |sign: &&str| sign.parse::<u8>().ok();
+    // "1 - 4" is each of them.
+    let range = match (signs.first().and_then(digit), signs.last().and_then(digit)) {
+        (Some(first), Some(last)) if signs.contains(&"-") => first..last + 1,
+        _ => 0..0,
+    };
+    signs.iter().flat_map(|sign| code(sign)).chain(range.flat_map(|digit| number(digit)))
+}
+
+fn number(digit: u8) -> impl Iterator<Item = KeyCode> {
+    use KeyCode::*;
+    const TOP: [KeyCode; 10] = [Digit0, Digit1, Digit2, Digit3, Digit4, Digit5, Digit6, Digit7, Digit8, Digit9];
+    const PAD: [KeyCode; 10] = [Numpad0, Numpad1, Numpad2, Numpad3, Numpad4, Numpad5, Numpad6, Numpad7, Numpad8, Numpad9];
+    let digit = usize::from(digit);
+    TOP.get(digit).into_iter().chain(PAD.get(digit)).copied()
+}
+
+fn code(sign: &str) -> impl Iterator<Item = KeyCode> + use<> {
+    use KeyCode::*;
+    const LETTERS: [KeyCode; 26] = [KeyA, KeyB, KeyC, KeyD, KeyE, KeyF, KeyG, KeyH, KeyI, KeyJ, KeyK, KeyL, KeyM, KeyN, KeyO, KeyP, KeyQ, KeyR, KeyS,
+                                    KeyT, KeyU, KeyV, KeyW, KeyX, KeyY, KeyZ];
+    const ROW: [KeyCode; 12] = [F1, F2, F3, F4, F5, F6, F7, F8, F9, F10, F11, F12];
+    let keys: Vec<KeyCode> = match sign {
+        // Whoever goes with the arrows goes too.
+        "WASD" | "Arrows" => vec![KeyW, KeyA, KeyS, KeyD, ArrowUp, ArrowLeft, ArrowDown, ArrowRight],
+        "Space" => vec![Space],
+        "Shift" => vec![ShiftLeft, ShiftRight],
+        "Ctrl" => vec![ControlLeft, ControlRight],
+        "Alt" => vec![AltLeft, AltRight],
+        "Enter" => vec![Enter, NumpadEnter],
+        "Tab" => vec![Tab],
+        "Esc" => vec![Escape],
+        "Back" => vec![Backspace],
+        "Del" => vec![Delete],
+        _ => {
+            let bytes = sign.as_bytes();
+            match bytes {
+                [letter @ b'A'..=b'Z'] => vec![LETTERS[usize::from(letter - b'A')]],
+                [digit @ b'0'..=b'9'] => number(digit - b'0').collect(),
+                [b'F', rest @ ..] => std::str::from_utf8(rest).ok().and_then(|text| text.parse::<usize>().ok())
+                    .and_then(|place| ROW.get(place.wrapping_sub(1))).into_iter().copied().collect(),
+                _ => Vec::new(),
+            }
+        }
+    };
+    keys.into_iter()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::flow::play_rounds;
+    use crate::hud_spec::Spec;
+    use bevy::time::{TimePlugin, TimeUpdateStrategy};
+    use std::time::Duration;
+
+    const fn step(name: &'static str, text: &'static str, keys: &'static [&'static str], seen: &'static str, slot: &'static str) -> DexStep {
+        DexStep { name, text, keys, seen, slot }
+    }
+
+    const FOUR: [DexStep; 4] = [
+        step("walk", "Walk a little", &["WASD"], "move", ""), step("look", "Look around", &["Mouse"], "look", ""),
+        step("smoke", "Hide in smoke", &["Q"], "button", "smoke"), step("talk", "Talk to Helena", &["E"], "game", ""),
+    ];
+
+    fn on(steps: &Steps) -> &'static str {
+        steps.shown().map_or("", |_| steps.rows[steps.now].name)
+    }
+
+    /// Time that is played, a fifth of a second at a time.
+    fn wait(steps: &mut Steps, seconds: f32) {
+        (0..(seconds / 0.2).round() as usize).for_each(|_| steps.go_on(0.2));
+    }
+
+    fn say(steps: &mut Steps, name: &str) {
+        steps.hear(&Did { said: vec![name.into()], ..default() }, 0.2);
+    }
+
+    #[test]
+    fn hands_are_counted_and_only_the_right_ones() {
+        let keys = |down: &[KeyCode]| {
+            let mut keys = ButtonInput::default();
+            down.iter().for_each(|key| keys.press(*key));
+            keys
+        };
+        let much = |step: &DexStep, keys: &ButtonInput<KeyCode>, mouse: &[MouseButton], on_a_plate: bool| {
+            let mut all = ButtonInput::default();
+            mouse.iter().for_each(|button| all.press(*button));
+            done_of(step, &Did { keys: Some(keys), mouse: Some(&all), on_a_plate, ..default() }, 0.2)
+        };
+        let none = keys(&[]);
+        // Moving takes a moment, with letters or arrows; three taps are as good, in a game that goes from field to field.
+        let walk = FOUR[0];
+        let part = much(&walk, &keys(&[KeyCode::KeyW]), &[], false);
+        assert!(part > 0.3 && part < 1.0 && much(&walk, &keys(&[KeyCode::ArrowUp]), &[], false) == part, "{part}");
+        assert_eq!((much(&walk, &keys(&[KeyCode::KeyE]), &[], false), much(&walk, &none, &[MouseButton::Left], false)), (0.0, 0.0));
+        // A stroke into the world counts, a click on a plate does not.
+        let fire = step("fire", "Fire once", &["Left"], "strike", "");
+        assert_eq!([(false, 1.0), (true, 0.0)].map(|(plate, _)| much(&fire, &none, &[MouseButton::Left], plate)), [1.0, 0.0]);
+        assert_eq!(much(&fire, &none, &[MouseButton::Right], false), 0.0);
+        // Two together, and one of several.
+        let sprint = step("sprint", "Sprint", &["Shift", "+", "W"], "key", "");
+        assert_eq!((much(&sprint, &keys(&[KeyCode::KeyW]), &[], false), much(&sprint, &keys(&[KeyCode::KeyW, KeyCode::ShiftRight]), &[], false)), (0.0, 1.0));
+        let choose = step("choose", "Choose a tool", &["1", "-", "4"], "key", "");
+        assert_eq!([KeyCode::Digit1, KeyCode::Digit3, KeyCode::Numpad4, KeyCode::Digit5].map(|key| much(&choose, &keys(&[key]), &[], false)), [1.0, 1.0, 1.0, 0.0]);
+        // The mouse has to go some way, the wheel two notches; to drag, a button is down.
+        let far = |step: &DexStep, moved: f32, wheel: f32, mouse: Option<&ButtonInput<MouseButton>>| done_of(step, &Did { moved, wheel, mouse, ..default() }, 0.2);
+        assert!(far(&FOUR[1], 100.0, 0.0, None) < 1.0 && far(&FOUR[1], 260.0, 0.0, None) >= 1.0);
+        let pan = step("pan", "Pan the view", &["Left", "Drag"], "look", "");
+        let mut held = ButtonInput::default();
+        assert_eq!(far(&pan, 900.0, 0.0, Some(&held)), 0.0);
+        held.press(MouseButton::Left);
+        assert!(far(&pan, 900.0, 0.0, Some(&held)) >= 1.0);
+        assert!(far(&step("zoom", "Zoom in", &["Wheel"], "zoom", ""), 0.0, 1.0, None) < 1.0 && far(&step("zoom", "Zoom in", &["Wheel"], "zoom", ""), 0.0, 2.0, None) >= 1.0);
+        // What only the game knows no key can do.
+        assert_eq!(much(&FOUR[3], &keys(&[KeyCode::KeyE]), &[], false), 0.0);
+    }
+
+    #[test]
+    fn one_after_the_other_and_gone_when_it_is_done() {
+        let _alone = crate::levels::ALONE.lock().unwrap_or_else(|broken| broken.into_inner());
+        crate::remember::forget(&kept_as());
+        let mut steps = Steps::new(&FOUR);
+        wait(&mut steps, 1.0);
+        assert_eq!(on(&steps), "", "one looks around first");
+        wait(&mut steps, 1.0);
+        assert_eq!((on(&steps), steps.tell(true)["now"].as_str()), ("walk", Some("walk")));
+        // Done: praise in its place at once, then a moment of nothing, then the next one.
+        say(&mut steps, "walk");
+        let praised = steps.shown().unwrap();
+        assert_eq!((praised.praise.as_str(), praised.solid), (word("step_good"), 1.0));
+        wait(&mut steps, PRAISES + 0.2);
+        assert_eq!(on(&steps), "");
+        wait(&mut steps, 1.0);
+        assert_eq!(on(&steps), "look");
+        // A later one done first never comes, and nobody is praised for what was not asked yet.
+        say(&mut steps, "smoke");
+        assert_eq!((on(&steps), steps.shown().unwrap().praise.as_str()), ("look", ""));
+        say(&mut steps, "look");
+        wait(&mut steps, 3.0);
+        assert_eq!((on(&steps), steps.shown().unwrap().number), ("talk", 3));
+        // Closed in the middle: the next day it goes on there.
+        let mut tomorrow = Steps::new(&FOUR);
+        wait(&mut tomorrow, 2.0);
+        assert_eq!(on(&tomorrow), "talk");
+        say(&mut tomorrow, "talk");
+        assert_eq!(tomorrow.shown().unwrap().praise, word("step_last"));
+        wait(&mut tomorrow, 60.0);
+        assert_eq!(on(&tomorrow), "");
+        // The second start shows none.
+        let mut again = Steps::new(&FOUR);
+        wait(&mut again, 60.0);
+        assert_eq!((on(&again), again.done().len()), ("", 4));
+        crate::remember::forget(&kept_as());
+    }
+
+    #[test]
+    fn who_does_nothing_is_reminded_once_and_left_in_peace() {
+        let _alone = crate::levels::ALONE.lock().unwrap_or_else(|broken| broken.into_inner());
+        crate::remember::forget(&kept_as());
+        let mut steps = Steps::new(&FOUR);
+        let mut times = Vec::new();
+        let mut before = "";
+        for _ in 0..1500 {
+            steps.go_on(0.2);
+            let now = on(&steps);
+            if now != before && !now.is_empty() {
+                times.push((now, steps.shown().unwrap().again));
+            }
+            before = now;
+        }
+        assert_eq!(times, [("walk", false), ("walk", true)], "in five minutes");
+        // Nor the next day.
+        let mut steps = Steps::new(&FOUR);
+        wait(&mut steps, 100.0);
+        assert_eq!(on(&steps), "");
+        // He begins by himself: the next one may help, the old one never comes back.
+        say(&mut steps, "look");
+        wait(&mut steps, 1.0);
+        assert_eq!(on(&steps), "smoke");
+        for name in ["smoke", "talk"] {
+            say(&mut steps, name);
+        }
+        wait(&mut steps, 60.0);
+        assert_eq!((on(&steps), steps.is_done(0)), ("", false));
+        crate::remember::forget(&kept_as());
+    }
+
+    const PAGES: &str = r#"{"play":[{"id":"skills","type":"abilities","anchor":"bottom","items":[{"id":"smoke","name":"Smoke","key":"Q"}]}],"screens":{
+        "main_menu":{"title":"T","items":[{"id":"start","type":"button","text":"Start"},{"id":"open_settings","type":"button","text":"Settings"}]},
+        "settings":{"title":"Settings","items":[{"id":"settings_back","type":"button","text":"Back","back":true}]},
+        "victory":{"title":"Won","items":[{"id":"victory_to_menu","type":"button","text":"Menu","back":true}]}}}"#;
+
+    fn game(rows: &[DexStep], unattended: bool, hands_over: bool) -> App {
+        let mut app = App::new();
+        app.add_plugins(TimePlugin).insert_resource(TimeUpdateStrategy::ManualDuration(Duration::from_millis(200)))
+            .add_message::<HudClick>().add_message::<CursorMoved>()
+            .init_resource::<ButtonInput<KeyCode>>().init_resource::<ButtonInput<MouseButton>>()
+            .init_resource::<crate::DexInput>().init_resource::<crate::DexPlaytest>().init_resource::<crate::film::DexFilm>().init_resource::<Hud>();
+        crate::dice::plugin(&mut app, true);
+        app.world_mut().resource_mut::<Hud>().begin(Spec::parse(PAGES).unwrap());
+        crate::flow::plugin(&mut app);
+        if hands_over {
+            play_rounds(&mut app, || {});
+        }
+        begin(&mut app, rows, unattended);
+        app.update();
+        app
+    }
+
+    fn plays(app: &mut App, seconds: f32) -> String {
+        (0..(seconds / 0.2).round() as usize).for_each(|_| app.update());
+        app.world().resource::<Hud>().step.as_ref().map_or(String::new(), |step| if step.praise.is_empty() { step.text.clone() } else { step.praise.clone() })
+    }
+
+    fn click(app: &mut App, id: &str) {
+        app.world_mut().write_message(HudClick { id: id.into(), value: String::new() });
+        app.update();
+    }
+
+    #[test]
+    fn a_game_shows_them_while_it_is_played_and_never_over_a_page() {
+        let _alone = crate::levels::ALONE.lock().unwrap_or_else(|broken| broken.into_inner());
+        crate::remember::forget(&kept_as());
+        let mut app = game(&FOUR, false, true);
+        assert_eq!(plays(&mut app, 5.0), "", "not on the title");
+        click(&mut app, "start");
+        assert_eq!(plays(&mut app, 2.0), "Walk a little");
+        let told = app.world().resource::<DexFlow>().steps.clone();
+        assert_eq!((told["now"].as_str(), told["seen"].as_str(), told["number"].as_u64(), told["of"].as_u64()), (Some("walk"), Some("move"), Some(1), Some(4)));
+        // Under the pause it is gone and waits; what is pressed there is no step.
+        app.world_mut().resource_mut::<ButtonInput<KeyCode>>().press(KeyCode::Escape);
+        app.update();
+        app.world_mut().resource_mut::<ButtonInput<KeyCode>>().reset_all();
+        app.world_mut().resource_mut::<ButtonInput<KeyCode>>().press(KeyCode::KeyW);
+        assert_eq!(plays(&mut app, 30.0), "");
+        app.world_mut().resource_mut::<ButtonInput<KeyCode>>().reset_all();
+        click(&mut app, "resume");
+        assert_eq!(plays(&mut app, 0.4), "Walk a little", "it has waited");
+        // At a table it waits until it is one's own turn.
+        app.world_mut().resource_mut::<Hud>().others_turn = true;
+        assert_eq!(plays(&mut app, 30.0), "");
+        app.world_mut().resource_mut::<Hud>().others_turn = false;
+        assert_eq!(plays(&mut app, 0.4), "Walk a little");
+        app.world_mut().resource_mut::<ButtonInput<KeyCode>>().press(KeyCode::KeyW);
+        assert_eq!(plays(&mut app, 0.8), word("step_good"));
+        assert_eq!(plays(&mut app, 2.4), "Look around");
+        // The slot of the play screen is one the host sees, the talk only the game.
+        click(&mut app, "smoke");
+        steps_said(&mut app, "look");
+        assert_eq!(plays(&mut app, 2.4), "Talk to Helena");
+        // Who shows it himself is not helped a second time.
+        app.world_mut().resource_mut::<Hud>().prompt("E", "Talk to Helena");
+        assert_eq!(plays(&mut app, 1.0), "");
+        assert_eq!(app.world().resource::<DexFlow>().steps["shown"], false);
+        crate::remember::forget(&kept_as());
+    }
+
+    /// As `did`, for this game alone: the other tests have games of their own.
+    fn steps_said(app: &mut App, name: &str) {
+        app.world_mut().resource_mut::<Steps>().hear(&Did { said: vec![name.into()], ..default() }, 0.0);
+    }
+
+    #[test]
+    fn the_settings_bring_them_back_and_a_film_has_none() {
+        let _alone = crate::levels::ALONE.lock().unwrap_or_else(|broken| broken.into_inner());
+        crate::remember::forget(&kept_as());
+        let mut app = game(&FOUR, false, true);
+        click(&mut app, "start");
+        for step in &FOUR {
+            steps_said(&mut app, step.name);
+        }
+        assert_eq!(plays(&mut app, 30.0), "");
+        // Another day.
+        let mut app = game(&FOUR, false, true);
+        assert!(app.world().resource::<Hud>().has(crate::hud_settings::STEPS));
+        click(&mut app, "open_settings");
+        click(&mut app, crate::hud_settings::STEPS);
+        let hud = app.world().resource::<Hud>();
+        assert_eq!((hud.states[crate::hud_settings::STEPS].note.as_deref(), hud.open()), (Some(word("steps_come")), Some("settings")));
+        click(&mut app, "settings_back");
+        click(&mut app, "start");
+        assert_eq!(plays(&mut app, 2.0), "Walk a little");
+        // Nothing of it in a film, in a game without steps, and in one that turns its pages itself.
+        for (rows, unattended, hands_over) in [(&FOUR[..], true, true), (&[][..], false, true), (&FOUR[..], false, false)] {
+            let mut app = game(rows, unattended, hands_over);
+            click(&mut app, "start");
+            assert_eq!(plays(&mut app, 5.0), "");
+            assert!(!app.world().contains_resource::<Steps>() && !app.world().resource::<Hud>().has(crate::hud_settings::STEPS));
+        }
+        crate::remember::forget(&kept_as());
+    }
+
+    #[test]
+    fn a_game_says_what_only_it_knows() {
+        did("a step for this test alone");
+        did("a step for this test alone");
+        let mut said = SAID.lock().unwrap();
+        assert_eq!(said.iter().filter(|name| name.starts_with("a step for this")).count(), 1);
+        said.retain(|name| !name.starts_with("a step for this"));
+    }
+}

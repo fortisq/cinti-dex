@@ -1,0 +1,243 @@
+//! Chance. In play every round is a new one; while testing and filming the dice always fall
+//! the same way, so a tester and a camera see what they saw before.
+//!
+//! `dice.new_round()` at the start of every round, then ask `ResMut<DexDice>` for all chance.
+
+use bevy::prelude::*;
+use serde_json::{json, Value};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+#[derive(Resource)]
+pub struct DexDice {
+    state: u64,
+    start: u64,
+    /// How many rounds have begun.
+    round: u64,
+    fixed: bool,
+    /// The line-up of the last round, for each number of line-ups that was asked for.
+    last: Vec<(usize, usize)>,
+    now: Vec<(usize, usize)>,
+    /// The host has thrown them for the round that is being built now.
+    thrown: bool,
+}
+
+/// `fixed` = nobody plays: a tester or a camera.
+pub fn plugin(app: &mut App, fixed: bool) {
+    let seed = if fixed {
+        1
+    } else {
+        SystemTime::now().duration_since(UNIX_EPOCH).map(|time| time.as_nanos() as u64).unwrap_or(1)
+    };
+    app.insert_resource(DexDice::new(seed, fixed));
+}
+
+fn mix(mut value: u64) -> u64 {
+    value = (value ^ (value >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    value = (value ^ (value >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+    value ^ (value >> 31)
+}
+
+impl DexDice {
+    pub fn new(seed: u64, fixed: bool) -> Self {
+        DexDice { state: mix(seed), start: seed, round: 0, fixed, last: Vec::new(), now: Vec::new(), thrown: false }
+    }
+
+    /// flow.rs: a round is about to be built. A `new_round` of the game does nothing more then.
+    pub(crate) fn begin_round(&mut self) {
+        self.thrown = false;
+        self.new_round();
+        self.thrown = true;
+    }
+
+    pub(crate) fn round_is_built(&mut self) {
+        self.thrown = false;
+    }
+
+    /// Call it at the start of every round, also of the first.
+    pub fn new_round(&mut self) {
+        if self.thrown {
+            return;
+        }
+        self.round += 1;
+        self.state = mix(self.start.wrapping_add(self.round.wrapping_mul(0x9E37_79B9_7F4A_7C15)));
+        for (choices, lineup) in std::mem::take(&mut self.now) {
+            self.last.retain(|old| old.0 != choices);
+            self.last.push((choices, lineup));
+        }
+    }
+
+    /// Which of so many line-ups this round has: 0, 1, 2... Never the one of the round before,
+    /// and the same however often one asks within a round.
+    pub fn lineup(&mut self, choices: usize) -> usize {
+        if choices < 2 {
+            return 0;
+        }
+        if let Some((_, lineup)) = self.now.iter().find(|now| now.0 == choices) {
+            return *lineup;
+        }
+        let last = self.last.iter().find(|last| last.0 == choices).map(|last| last.1);
+        let lineup = if self.fixed {
+            self.round.saturating_sub(1) as usize % choices
+        } else {
+            match last {
+                Some(last) => (last + 1 + self.whole(0, choices as i32 - 2) as usize) % choices,
+                None => self.whole(0, choices as i32 - 1) as usize,
+            }
+        };
+        self.now.push((choices, lineup));
+        lineup
+    }
+
+    /// 0 to 1, never quite 1.
+    pub fn roll(&mut self) -> f32 {
+        self.state = self.state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        (mix(self.state) >> 40) as f32 / (1u64 << 24) as f32
+    }
+
+    pub fn range(&mut self, from: f32, to: f32) -> f32 {
+        from + (to - from) * self.roll()
+    }
+
+    /// A whole number; both ends can come up.
+    pub fn whole(&mut self, from: i32, to: i32) -> i32 {
+        let (low, high) = (from.min(to) as i64, from.max(to) as i64);
+        (low + (self.roll() as f64 * (high - low + 1) as f64) as i64).min(high) as i32
+    }
+
+    /// True so often: 0.25 = every fourth time.
+    pub fn chance(&mut self, part: f32) -> bool {
+        self.roll() < part
+    }
+
+    /// One of the list. Never call it with an empty list, that ends the game: when a list can be
+    /// empty, ask `pick_or_none`.
+    #[track_caller]
+    pub fn pick<'a, T>(&mut self, list: &'a [T]) -> &'a T {
+        self.pick_or_none(list).expect("dice.pick() got an empty list; use dice.pick_or_none()")
+    }
+
+    /// One of the list, `None` when it is empty.
+    pub fn pick_or_none<'a, T>(&mut self, list: &'a [T]) -> Option<&'a T> {
+        list.get(self.whole(0, (list.len() as i32 - 1).max(0)) as usize)
+    }
+
+    /// For a saved game (things.rs): where they are.
+    pub(crate) fn write_down(&self) -> Value {
+        json!({ "start": self.start, "round": self.round, "state": self.state, "last": self.last, "now": self.now })
+    }
+
+    /// The next round is built once more as it was, `anew`: a new one of the same game.
+    pub(crate) fn take_up(&mut self, kept: &Value, anew: bool) {
+        let (Some(start), Some(round)) = (kept["start"].as_u64(), kept["round"].as_u64()) else { return; };
+        (self.start, self.round) = (start, if anew { round } else { round.saturating_sub(1) });
+        (self.last, self.now) = (lineups(&kept["last"]), if anew { lineups(&kept["now"]) } else { Vec::new() });
+    }
+
+    /// It is built: from here they fall as they would have.
+    pub(crate) fn go_on(&mut self, kept: &Value) {
+        if let Some(state) = kept["state"].as_u64() {
+            (self.state, self.now) = (state, lineups(&kept["now"]));
+        }
+    }
+
+    /// How many rounds have begun.
+    pub fn round(&self) -> u64 {
+        self.round
+    }
+
+    pub fn shuffle<T>(&mut self, list: &mut [T]) {
+        for last in (1..list.len()).rev() {
+            let other = self.whole(0, last as i32) as usize;
+            list.swap(last, other);
+        }
+    }
+}
+
+fn lineups(kept: &Value) -> Vec<(usize, usize)> {
+    kept.as_array().into_iter().flatten().filter_map(|one| Some((one[0].as_u64()? as usize, one[1].as_u64()? as usize))).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_saved_game_throws_the_same_again() {
+        let mut dice = DexDice::new(77, false);
+        for _ in 0..3 {
+            dice.new_round();
+            dice.lineup(4);
+        }
+        let mut there = DexDice::new(77, false);
+        for _ in 0..3 {
+            there.new_round();
+            there.lineup(4);
+        }
+        let built = (there.lineup(4), there.roll(), there.roll());
+        let kept = serde_json::from_str::<Value>(&there.write_down().to_string()).unwrap();
+        // Tomorrow, with other dice.
+        let mut later = DexDice::new(5, false);
+        later.take_up(&kept, false);
+        later.new_round();
+        assert_eq!((later.lineup(4), later.roll(), later.roll()), built);
+        later.roll();
+        later.go_on(&kept);
+        assert_eq!((later.roll(), later.lineup(4), later.round()), (there.roll(), there.lineup(4), 3));
+        // Nothing kept: nothing changes.
+        let before = (later.state, later.start, later.round);
+        later.take_up(&Value::Null, false);
+        later.go_on(&Value::Null);
+        assert_eq!((later.state, later.start, later.round), before);
+        // And the day after is another day.
+        later.take_up(&kept, true);
+        later.new_round();
+        there.new_round();
+        assert_eq!((later.round(), later.roll(), later.lineup(4)), (4, there.roll(), there.lineup(4)));
+    }
+
+    #[test]
+    fn a_tester_sees_the_same_game_twice() {
+        let game = || {
+            let mut dice = DexDice::new(1, true);
+            dice.new_round();
+            (dice.lineup(3), dice.roll(), dice.whole(1, 6))
+        };
+        assert_eq!(game(), game());
+        assert_eq!(game().0, 0);
+    }
+
+    #[test]
+    fn no_line_up_comes_twice_in_a_row() {
+        for (seed, fixed) in [(5, false), (77, false), (1, true)] {
+            let mut dice = DexDice::new(seed, fixed);
+            let mut before = usize::MAX;
+            let mut seen = [false; 3];
+            for _ in 0..40 {
+                dice.new_round();
+                let lineup = dice.lineup(3);
+                assert_eq!(lineup, dice.lineup(3));
+                assert_ne!(lineup, before);
+                (before, seen[lineup]) = (lineup, true);
+            }
+            assert_eq!(seen, [true; 3]);
+        }
+    }
+
+    #[test]
+    fn dice_keep_to_their_borders() {
+        let mut dice = DexDice::new(9, false);
+        let mut faces = [0; 6];
+        for _ in 0..6000 {
+            faces[dice.whole(1, 6) as usize - 1] += 1;
+            assert!((2.0..5.0).contains(&dice.range(2.0, 5.0)));
+        }
+        assert!(faces.iter().all(|count| (800..1200).contains(count)), "{faces:?}");
+        let mut list = [1, 2, 3, 4, 5];
+        dice.shuffle(&mut list);
+        list.sort();
+        assert_eq!(list, [1, 2, 3, 4, 5]);
+        assert_eq!(*dice.pick(&[8]), 8);
+        assert_eq!((dice.pick_or_none::<u8>(&[]), dice.pick_or_none(&[7])), (None, Some(&7)));
+        assert_eq!((dice.whole(4, 4), dice.lineup(1), dice.lineup(0)), (4, 0, 0));
+    }
+}

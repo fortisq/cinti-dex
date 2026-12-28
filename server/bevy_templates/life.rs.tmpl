@@ -1,0 +1,838 @@
+//! Life in the background: passers-by and animals that walk about, stop, look, eat, talk, run
+//! from what is loud and come back. They mean nothing to the rules of the game: they are no
+//! `DexActor`s, nothing hits them, and `clear_life` takes them all away again.
+
+use bevy::prelude::*;
+use std::f32::consts::TAU;
+
+use crate::actors::{place_model, DexAssets, DexModelIndex, Ground};
+use crate::dice::DexDice;
+use crate::land::Roads;
+use crate::look::DexAir;
+use crate::moves::{Dice, DexAct, Fallen, Noises};
+use crate::parts::Travel;
+use crate::places::{DANGERS, MAPS};
+use crate::scene::{DexModel, MODELS};
+use crate::title_view::LifeTime as Time; // life goes on behind the title, where the game stands still
+
+const MOST_PEOPLE: f32 = 26.0;
+const MOST_ANIMALS: f32 = 24.0;
+const MOST_BIRDS: f32 = 5.0;
+/// More people than this with one face are a crowd of twins.
+const MOST_ALIKE: usize = 4;
+/// So near nobody lets a wolf or a robber come: people, animals.
+const DANGER_NEAR: (f32, f32) = (12.0, 9.0);
+
+/// Somebody in the background.
+#[derive(Component)]
+pub struct DexLife {
+    kind: Kind,
+    area: Rect,
+    /// Animals stay around the place of their herd.
+    home: Vec2,
+    range: f32,
+    walk: f32,
+    run: f32,
+    mood: Mood,
+    until: f32,
+    goal: Vec2,
+    friend: Option<Entity>,
+    speed: f32,
+    yaw: f32,
+    scared_at: Option<Vec2>,
+    height_after: f32,
+    ground: f32,
+    /// Where it belongs when a round begins anew.
+    start: Vec2,
+    /// It was only a far bang: this one stays and looks.
+    curious: bool,
+    /// When it next asks itself whether it stands well here.
+    doubt_after: f32,
+    dice: Dice,
+    luck: u32,
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Kind {
+    Person,
+    Animal,
+    /// Circles in the sky.
+    Bird,
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Mood {
+    Stands,
+    Walks,
+    /// Has heard something and starts to run at the time in `until`.
+    Startled,
+    Flees,
+    Hides,
+}
+
+/// The areas somebody asked life for, with the frames until it appears: the game builds its
+/// world in the meantime.
+#[derive(Resource, Default)]
+struct Plans(Vec<(Rect, u32)>);
+
+/// Things to walk around.
+#[derive(Resource, Default)]
+struct Obstacles {
+    all: Vec<Obstacle>,
+    after: f32,
+    /// The ground has hills: heights are looked up again and again.
+    hilly: bool,
+    /// The place the player looks at: life likes to be there.
+    seen: Option<Vec2>,
+    /// Somebody drives in this game, so other roads than those of asphalt are roads for cars too.
+    traffic: bool,
+}
+
+#[derive(Clone, Copy)]
+pub struct Obstacle {
+    pub at: Vec2,
+    half: Vec2,
+    side: Vec2,
+    ahead: Vec2,
+}
+
+/// The box on the ground of a model that stands in the way; `None` for people and for what is flat.
+pub fn obstacle_of(place: &GlobalTransform, model: &DexModel) -> Option<Obstacle> {
+    let (scale, turn, at) = place.to_scale_rotation_translation();
+    if model.kind == "character" || model.height * scale.y < 0.25 {
+        return None;
+    }
+    // One walks under a tree, not through its trunk.
+    let half = if model.kind == "nature" && model.height * scale.y > 2.5 {
+        Vec2::splat(0.4)
+    } else {
+        Vec2::new(model.width * scale.x, model.length * scale.z) / 2.0
+    };
+    let side = flat(turn * Vec3::X).normalize_or(Vec2::X);
+    let ahead = flat(turn * Vec3::Z).normalize_or(Vec2::Y);
+    Some(Obstacle::new(flat(at), half, side, ahead))
+}
+
+impl Obstacle {
+    pub fn new(at: Vec2, half: Vec2, side: Vec2, ahead: Vec2) -> Self {
+        Obstacle { at, half, side, ahead }
+    }
+
+    /// Does the straight way from `a` to `b` touch it, with `gap` metres to spare?
+    pub fn blocks(&self, a: Vec2, b: Vec2, gap: f32) -> bool {
+        let local = |point: Vec2| Vec2::new((point - self.at).dot(self.side), (point - self.at).dot(self.ahead));
+        let (from, way) = (local(a), local(b) - local(a));
+        let half = self.half + gap;
+        let (mut enter, mut leave) = (0.0_f32, 1.0_f32);
+        for (start, along, size) in [(from.x, way.x, half.x), (from.y, way.y, half.y)] {
+            if along.abs() < 1e-5 {
+                if start.abs() > size {
+                    return false;
+                }
+                continue;
+            }
+            let (one, two) = ((-size - start) / along, (size - start) / along);
+            enter = enter.max(one.min(two));
+            leave = leave.min(one.max(two));
+        }
+        enter <= leave
+    }
+}
+
+pub fn plugin(app: &mut App) {
+    app.init_resource::<Plans>()
+        .init_resource::<Obstacles>()
+        .add_systems(Update, (look_around, settle, begin_anew, live, circle).chain());
+}
+
+/// Fills an area (metres on the ground, x and z) with the passers-by and animals of this game.
+/// A second call for the same area replaces the first. Does nothing when the game has none.
+pub fn spawn_life(commands: &mut Commands, area: Rect) {
+    commands.queue(move |world: &mut World| {
+        world.resource_mut::<Plans>().0.push((area, 0));
+        crate::flow::life_was_asked_for(world);
+    });
+}
+
+/// Takes all background life away.
+pub fn clear_life(commands: &mut Commands) {
+    commands.queue(|world: &mut World| {
+        world.resource_mut::<Plans>().0.clear();
+        let all: Vec<Entity> = world.query_filtered::<Entity, With<DexLife>>().iter(world).collect();
+        for one in all {
+            world.despawn(one);
+        }
+    });
+}
+
+fn flat(place: Vec3) -> Vec2 {
+    place.xz()
+}
+
+/// What stands around, looked at now and then.
+fn look_around(
+    time: Res<Time>,
+    mut obstacles: ResMut<Obstacles>,
+    plans: Res<Plans>,
+    life: Query<(), With<DexLife>>,
+    things: Query<(&GlobalTransform, &DexModelIndex), Without<DexLife>>,
+    cameras: Query<(&Camera, &GlobalTransform), With<Camera3d>>,
+) {
+    let now = time.elapsed_secs();
+    if (life.is_empty() && plans.0.is_empty()) || now < obstacles.after {
+        return;
+    }
+    obstacles.after = now + 0.7;
+    obstacles.seen = cameras.iter().find(|(camera, _)| camera.is_active).map(|(_, place)| {
+        let (eye, way) = (place.translation(), *place.forward());
+        let far = if way.y < -0.05 { (eye.y / -way.y).clamp(5.0, 45.0) } else { 18.0 };
+        flat(eye + way * far)
+    });
+    obstacles.all.clear();
+    obstacles.all.extend(things.iter().filter_map(|(place, index)| obstacle_of(place, &MODELS[index.0])));
+}
+
+fn is_free(obstacles: &[Obstacle], from: Vec2, to: Vec2, gap: f32) -> bool {
+    !obstacles.iter().any(|one| {
+        if !one.blocks(from, to, gap) || one.blocks(from, from, 0.0) {
+            return false;                    // who already stands in something may walk out of it
+        }
+        // Who only stands close to a fence may walk away from it, but not through it.
+        !one.blocks(from, from, gap) || one.blocks(from, to, 0.02)
+    })
+}
+
+/// Nobody stands on a road, not even on a path through a village; a wide square is no road.
+fn on_road(roads: &Roads, traffic: bool, place: Vec2) -> bool {
+    roads.0.iter().any(|(_, road)| (road.paved || traffic || road.half < 3.5) && road.holds(place, 0.6))
+}
+
+/// How many metres of a way lie on a road where cars drive.
+fn road_on_way(roads: &Roads, traffic: bool, from: Vec2, to: Vec2) -> f32 {
+    let steps = (from.distance(to) / 1.5).ceil().max(1.0);
+    (1..=steps as i32).filter(|step| {
+        let place = from.lerp(to, *step as f32 / steps);
+        roads.0.iter().any(|(_, road)| (road.paved || traffic) && road.holds(place, 0.6))
+    }).count() as f32 * 1.5
+}
+
+/// A place in the area, twice out of three times rather one that the player sees.
+fn seen_place(area: Rect, seen: Option<Vec2>, dice: &mut Dice) -> Vec2 {
+    let place = anywhere(area, dice);
+    match seen.filter(|_| dice.roll() < 0.67) {
+        Some(seen) => nearer(seen, place, nearer(seen, anywhere(area, dice), anywhere(area, dice))),
+        None => place,
+    }
+}
+
+fn nearer(to: Vec2, a: Vec2, b: Vec2) -> Vec2 {
+    if a.distance_squared(to) <= b.distance_squared(to) { a } else { b }
+}
+
+fn anywhere(area: Rect, dice: &mut Dice) -> Vec2 {
+    Vec2::new(dice.between(area.min.x, area.max.x), dice.between(area.min.y, area.max.y))
+}
+
+fn settle(
+    mut commands: Commands,
+    mut plans: ResMut<Plans>,
+    mut obstacles: ResMut<Obstacles>,
+    assets: Res<DexAssets>,
+    time: Res<Time>,
+    mut ground: Ground,
+    old: Query<(Entity, &DexLife)>,
+    (roads, air): (Res<Roads>, Res<DexAir>),
+    mut areas: Local<u32>,
+) {
+    if plans.0.is_empty() || !assets.ready {
+        return;
+    }
+    for plan in &mut plans.0 {
+        plan.1 += 1;
+    }
+    let Some(ready) = plans.0.iter().position(|plan| plan.1 > 4) else {
+        obstacles.after = 0.0;
+        return;
+    };
+    let (area, _) = plans.0.swap_remove(ready);
+    for (entity, life) in &old {
+        if !life.area.intersect(area).is_empty() {
+            commands.entity(entity).despawn();
+        }
+    }
+    *areas += 1;
+    let mut dice = Dice::new(((area.min.x * 7.0 + area.max.y * 3.0) as i32 as u32).wrapping_add(*areas * 1013));
+    // Rats belong into the crypt and hens into the village.
+    let belongs = MAPS.iter().find(|map| !air.map.is_empty() && map.name == air.map).map(|map| map.life);
+    let heights: Vec<f32> = (0..24).filter_map(|_| {
+        let place = anywhere(area, &mut dice);
+        ground.below(Vec3::new(place.x, 400.0, place.y))
+    }).collect();
+    let low = heights.iter().copied().fold(f32::MAX, f32::min);
+    let high = heights.iter().copied().fold(f32::MIN, f32::max);
+    obstacles.hilly = high - low > 0.05;
+
+    let of_kind = |kind: Kind| -> Vec<usize> {
+        MODELS.iter().enumerate().filter(|(index, model)| {
+            let person = assets.clip(*index, "fall-forward").is_some() || assets.clip(*index, "talk").is_some();
+            let is = match model.moves {
+                "fly" => Kind::Bird,
+                "swim" | "" => return false,
+                _ if person => Kind::Person,
+                _ => Kind::Animal,
+            };
+            model.used == "life" && model.animated && is == kind
+                && belongs.is_none_or(|roles| roles.contains(&model.role))
+        }).map(|(index, _)| index).collect()
+    };
+    let size = area.width() * area.height();
+    let mut turn = 0;
+    let traffic = obstacles.traffic;
+    let mut faces: Vec<(Vec2, usize)> = Vec::new();
+    let mut place = |kind: Kind, looks: &[usize], home: Vec2, range: f32, dice: &mut Dice| -> Option<(Entity, Vec2)> {
+        let spot = (0..12).map(|_| home + Vec2::from_angle(dice.between(0.0, TAU)) * range * dice.roll().sqrt())
+            .find(|spot| area.contains(*spot) && !obstacles.all.iter().any(|one| one.blocks(*spot, *spot, 0.6))
+                  && !on_road(&roads, traffic, *spot))?;
+        turn += 1;
+        let index = freshest(looks, spot, &faces, dice);
+        faces.push((spot, index));
+        let model = &MODELS[index];
+        let stride = |name: &str, usual: f32| assets.clip(index, name)
+            .map(|clip| clip.2).filter(|speed| *speed > 0.05).unwrap_or(usual * model.height / 1.8);
+        let person = kind == Kind::Person;
+        let life = DexLife {
+            kind, area, home, range,
+            walk: stride("walk", 1.45) * dice.between(0.85, 1.05),
+            run: if person { dice.between(3.4, 4.4) } else { stride("run", 3.0) * dice.between(1.1, 1.4) },
+            mood: Mood::Stands,
+            until: time.elapsed_secs() + dice.between(0.0, 8.0),
+            goal: spot,
+            friend: None,
+            speed: 0.0,
+            yaw: dice.between(0.0, TAU),
+            scared_at: None,
+            height_after: 0.0,
+            ground: ground.below(Vec3::new(spot.x, 400.0, spot.y)).unwrap_or(0.0),
+            start: spot,
+            curious: false,
+            doubt_after: 0.0,
+            dice: Dice::new(turn as u32 * 77 + index as u32),
+            luck: turn as u32,
+        };
+        let start = Transform::from_xyz(spot.x, life.ground, spot.y)
+            .with_rotation(Quat::from_rotation_y(life.yaw))
+            .with_scale(Vec3::splat(dice.between(0.95, 1.05)));
+        let entity = place_model(&mut commands, index, start);
+        commands.entity(entity).insert(life);
+        Some((entity, spot))
+    };
+    let people = of_kind(Kind::Person);
+    let mut talks: Vec<(Entity, Entity)> = Vec::new();
+    let mut works: Vec<Entity> = Vec::new();
+    if !people.is_empty() {
+        let mut left = ((size / 330.0).clamp(3.0, MOST_PEOPLE) as usize).min(people.len() * MOST_ALIKE);
+        while left > 0 {
+            left -= 1;
+            let home = seen_place(area, obstacles.seen, &mut dice);
+            let Some((first, at)) = place(Kind::Person, &people, home, 6.0, &mut dice) else { continue; };
+            // Two or three stand together and talk, others have something to do.
+            let company = [0, 1, 1, 2][dice.pick(4)].min(left);
+            if company == 0 && dice.roll() < 0.5 {
+                works.push(first);
+            }
+            let around = dice.between(0.0, TAU);
+            for number in 0..company {
+                left -= 1;
+                let beside = at + Vec2::from_angle(around + number as f32 * 1.7) * 1.3;
+                if let Some((other, _)) = place(Kind::Person, &people, beside, 0.0, &mut dice) {
+                    talks.push((other, first));
+                    if number == 0 {
+                        talks.push((first, other));
+                    }
+                }
+            }
+        }
+    }
+    let animals = of_kind(Kind::Animal);
+    let mut herds: Vec<Vec<usize>> = Vec::new();
+    for index in animals {
+        let family = MODELS[index].look_of;
+        match herds.iter_mut().find(|herd| MODELS[herd[0]].look_of == family) {
+            Some(herd) => herd.push(index),
+            None => herds.push(vec![index]),
+        }
+    }
+    if !herds.is_empty() {
+        let mut left = (size / 380.0).clamp(4.0, MOST_ANIMALS) as i32;
+        let mut number = 0;
+        while left > 0 {
+            let herd = &herds[number % herds.len()];
+            number += 1;
+            let home = seen_place(area, obstacles.seen, &mut dice);
+            let heads = (2 + dice.pick(4) as i32).min(left);
+            left -= heads;
+            for _ in 0..heads {
+                place(Kind::Animal, herd, home, 5.0 + MODELS[herd[0]].length * 2.0, &mut dice);
+            }
+        }
+    }
+    let birds = of_kind(Kind::Bird);
+    if !birds.is_empty() {
+        for _ in 0..(size / 3000.0).clamp(1.0, MOST_BIRDS) as usize {
+            let home = anywhere(area, &mut dice);
+            place(Kind::Bird, &birds, home, 6.0, &mut dice);
+        }
+    }
+    let now = time.elapsed_secs();
+    for (who, with) in talks {
+        let until = now + dice.between(9.0, 24.0);
+        commands.entity(who).insert(DexAct::Talk).entry::<DexLife>()
+            .and_modify(move |mut life| (life.friend, life.until) = (Some(with), until));
+    }
+    for who in works {
+        let until = now + dice.between(8.0, 20.0);
+        commands.entity(who).insert(DexAct::Dig).entry::<DexLife>().and_modify(move |mut life| life.until = until);
+    }
+}
+
+/// The look whose nearest double is farthest away: nobody meets himself at the next corner.
+fn freshest(looks: &[usize], spot: Vec2, faces: &[(Vec2, usize)], dice: &mut Dice) -> usize {
+    let away = |look: usize| faces.iter().filter(|face| face.1 == look)
+        .map(|face| face.0.distance(spot)).fold(f32::INFINITY, f32::min);
+    let best = looks.iter().map(|look| away(*look)).fold(0.0, f32::max);
+    let free: Vec<usize> = looks.iter().copied().filter(|look| away(*look) >= best).collect();
+    if free.is_empty() { looks[0] } else { free[dice.pick(free.len())] }
+}
+
+/// A new round: nobody still hides from the bangs of the old one, and nobody stands on the road.
+fn begin_anew(
+    mut commands: Commands,
+    time: Res<Time>,
+    rounds: Option<Res<DexDice>>,
+    mut last: Local<u64>,
+    mut noises: ResMut<Noises>,
+    mut all: Query<(Entity, &mut DexLife, &mut Transform)>,
+) {
+    let round = rounds.map_or(0, |dice| dice.round());
+    let before = std::mem::replace(&mut *last, round);
+    if round == before || before == 0 {
+        return;
+    }
+    noises.0.clear();
+    for (entity, mut life, mut place) in all.iter_mut().filter(|one| one.1.kind != Kind::Bird) {
+        let life = &mut *life;
+        (life.mood, life.friend, life.scared_at, life.speed) = (Mood::Stands, None, None, 0.0);
+        life.until = time.elapsed_secs() + life.dice.between(0.5, 7.0);
+        (place.translation.x, place.translation.z) = (life.start.x, life.start.y);
+        commands.entity(entity).remove::<DexAct>();
+    }
+}
+
+/// Where to go next: free, not where it was loud, and no cliff on the way.
+fn next_goal(
+    life: &mut DexLife, here: Vec2, obstacles: &Obstacles, roads: &Roads, noises: &Noises, ground: &mut Ground,
+) -> Option<Vec2> {
+    let mut known: Option<Vec2> = None;
+    for _ in 0..10 {
+        let goal = if life.kind == Kind::Person {
+            let far = life.dice.between(4.0, 26.0);
+            here + Vec2::from_angle(life.dice.between(0.0, TAU)) * far
+        } else {
+            life.home + Vec2::from_angle(life.dice.between(0.0, TAU)) * life.range * life.dice.roll().sqrt()
+        };
+        let goal = if life.area.contains(goal) { goal } else { anywhere(life.area, &mut life.dice) };
+        let loud = noises.0.iter()
+            .any(|noise| noise.age < 9.0 && flat(noise.at).distance(goal) < (noise.radius * 0.6).min(30.0));
+        if loud || goal.distance(here) < 1.5 || !is_free(&obstacles.all, here, goal, 0.5)
+            || on_road(roads, obstacles.traffic, goal)
+        {
+            continue;
+        }
+        // Now and then somebody crosses the road; most stay on their side.
+        if road_on_way(roads, obstacles.traffic, here, goal) > 0.0 && life.dice.roll() > 0.12 {
+            continue;
+        }
+        if obstacles.hilly {
+            let Some(height) = ground.below(Vec3::new(goal.x, 400.0, goal.y)) else { continue; };
+            if (height - life.ground).abs() > 0.4 * goal.distance(here) {
+                continue;
+            }
+        }
+        let Some(seen) = obstacles.seen.filter(|_| life.kind == Kind::Person) else { return Some(goal); };
+        match known {
+            Some(other) => return Some(nearer(seen, goal, other)),
+            None if life.dice.roll() < 0.3 => return Some(goal),
+            None => known = Some(goal),
+        }
+    }
+    known
+}
+
+/// Away from a place, on a free way: to the wall of a house rather than over a road, and never
+/// to a stop on one.
+fn way_out(life: &mut DexLife, here: Vec2, from: Vec2, obstacles: &Obstacles, roads: &Roads) -> Option<Vec2> {
+    let away = (here - from).normalize_or(Vec2::from_angle(life.dice.between(0.0, TAU)));
+    let far = life.dice.between(13.0, 22.0);
+    let edge = life.area.inflate(3.0);
+    let mut best: Option<(f32, Vec2)> = None;
+    for step in 0..13 {
+        let side = (step as f32 / 2.0).ceil() * if step % 2 == 0 { 1.0 } else { -1.0 };
+        let turned = Vec2::from_angle(side * 0.3 + life.dice.between(-0.1, 0.1)).rotate(away);
+        for share in [1.0, 0.6, 0.3] {
+            let goal = (here + turned * far * share).clamp(edge.min, edge.max);
+            if goal.distance(here) > 2.0 && is_free(&obstacles.all, here, goal, 0.5)
+                && !on_road(roads, obstacles.traffic, goal)
+            {
+                let sheltered = obstacles.all.iter()
+                    .any(|one| one.half.max_element() > 2.0 && one.blocks(goal, goal, 3.0));
+                let gain = goal.distance(from) + if sheltered { 6.0 } else { 0.0 }
+                    - 2.5 * road_on_way(roads, obstacles.traffic, here, goal);
+                if best.is_none_or(|(known, _)| gain > known) {
+                    best = Some((gain, goal));
+                }
+                break;
+            }
+        }
+    }
+    best.map(|(_, goal)| goal)
+}
+
+/// The nearest place beside: out of the way of a car, off the road, out of the hay.
+fn step_aside(here: Vec2, first: Vec2, obstacles: &Obstacles, roads: &Roads) -> Option<Vec2> {
+    for far in [3.0, 4.5, 6.5, 9.0, 12.0, 16.0] {
+        for turn in [0.0, 0.5, -0.5, 3.14, 1.0, -1.0, 1.6, -1.6, 2.3, -2.3] {
+            let goal = here + Vec2::from_angle(turn).rotate(first) * far;
+            if !on_road(roads, obstacles.traffic, goal) && is_free(&obstacles.all, here, goal, 0.4)
+                && !obstacles.all.iter().any(|one| one.blocks(goal, goal, 0.3))
+            {
+                return Some(goal);
+            }
+        }
+    }
+    None
+}
+
+#[allow(clippy::too_many_arguments)]
+fn live(
+    mut commands: Commands,
+    time: Res<Time>,
+    mut obstacles: ResMut<Obstacles>,
+    roads: Res<Roads>,
+    hunters: Query<(&GlobalTransform, &DexModelIndex), (Without<DexLife>, Without<Fallen>)>,
+    noises: Res<Noises>,
+    mut ground: Ground,
+    vehicles: Query<(&GlobalTransform, &Travel, &DexModelIndex), Without<DexLife>>,
+    mut all: Query<(Entity, &mut DexLife, &mut Transform, Option<&DexAct>)>,
+) {
+    let now = time.elapsed_secs();
+    let delta = time.delta_secs().min(0.1);
+    if all.is_empty() || delta <= 0.0 {
+        return;
+    }
+    let driving: Vec<(Vec2, Vec2, f32)> = vehicles.iter()
+        .filter(|(_, travel, index)| MODELS[index.0].kind == "vehicle" && travel.velocity.xz().length() > 2.0)
+        .filter(|(place, ..)| place.translation().y < 3.0)
+        .map(|(place, travel, index)| (flat(place.translation()), travel.velocity.xz(), MODELS[index.0].length))
+        .collect();
+    if !driving.is_empty() && !obstacles.traffic {
+        obstacles.traffic = true;
+    }
+    let obstacles = &*obstacles;
+    let dangers: Vec<Vec2> = hunters.iter()
+        .filter(|(_, index)| DANGERS.contains(&MODELS[index.0].role) || DANGERS.contains(&MODELS[index.0].look_of))
+        .map(|(place, _)| flat(place.translation())).collect();
+    let crowd: Vec<(Entity, Vec2, Kind, Mood, bool)> = all.iter()
+        .map(|(entity, life, place, _)| (entity, flat(place.translation), life.kind, life.mood, life.friend.is_some()))
+        .collect();
+    // (who, what it is asked to do, by whom, until when)
+    let mut asked: Vec<(Entity, bool, Entity, f32)> = Vec::new();
+    for (entity, mut life, mut place, act) in &mut all {
+        if life.kind == Kind::Bird {
+            continue;
+        }
+        let life = &mut *life;
+        let here = flat(place.translation);
+        let person = life.kind == Kind::Person;
+        let mut wanted_act = act.copied();
+
+        let near = |radius: f32| radius * if person { 0.9 } else { 0.7 };
+        let noise = noises.0.iter()
+            .filter(|noise| noise.age < 0.6 && flat(noise.at).distance(here) < near(noise.radius))
+            .min_by(|a, b| flat(a.at).distance(here).total_cmp(&flat(b.at).distance(here)));
+        let runs = matches!(life.mood, Mood::Startled | Mood::Flees);
+        // Nobody waits for the wolf.
+        let reach = if person { DANGER_NEAR.0 } else { DANGER_NEAR.1 };
+        let danger = dangers.iter().copied().filter(|at| at.distance(here) < reach)
+            .min_by(|a, b| a.distance(here).total_cmp(&b.distance(here)));
+        if let Some(at) = danger {
+            if !runs {
+                (life.mood, life.friend, life.curious) = (Mood::Startled, None, false);
+                life.until = now + life.dice.between(0.05, 0.35);
+                wanted_act = None;
+            }
+            life.scared_at = Some(at);
+        } else if let Some(noise) = noise {
+            let far = flat(noise.at).distance(here) > near(noise.radius) * 0.55;
+            if runs {
+            } else if far && life.mood == Mood::Hides && life.curious {
+                life.until = life.until.max(now + 2.5);
+            } else if far && person && life.mood != Mood::Hides && life.dice.roll() < 0.4 {
+                (life.mood, life.friend, life.curious) = (Mood::Hides, None, true);
+                life.until = now + life.dice.between(4.0, 9.0);
+                wanted_act = None;
+            } else {
+                (life.mood, life.friend, life.curious) = (Mood::Startled, None, false);
+                life.until = now + life.dice.between(0.05, 0.6);
+                wanted_act = None;
+            }
+            life.scared_at = Some(flat(noise.at));
+        } else if !runs {
+            // Nobody stays in front of a moving car.
+            for (at, velocity, length) in &driving {
+                let to = here - *at;
+                let way = velocity.normalize_or(Vec2::X);
+                let (ahead, aside) = (to.dot(way), to.perp_dot(way).abs());
+                if ahead > -1.0 && ahead < length / 2.0 + velocity.length() * 1.2 && aside < 2.6 {
+                    let side = if to.perp_dot(way) > 0.0 { -way.perp() } else { way.perp() };
+                    let Some(goal) = step_aside(here, side, obstacles, &roads) else { continue; };
+                    life.goal = goal;
+                    life.mood = Mood::Flees;
+                    life.friend = None;
+                    life.scared_at = None;
+                    life.until = now + 4.0;
+                    wanted_act = None;
+                }
+            }
+        }
+
+        // Off the road, and out of what somebody put down here: nobody stands in a bale of hay.
+        if now > life.doubt_after && matches!(life.mood, Mood::Stands | Mood::Hides) {
+            life.doubt_after = now + life.dice.between(0.4, 0.8);
+            let stuck = obstacles.all.iter().any(|one| one.blocks(here, here, 0.0));
+            if stuck || on_road(&roads, obstacles.traffic, here) {
+                let first = Vec2::from_angle(life.dice.between(0.0, TAU));
+                if let Some(goal) = step_aside(here, first, obstacles, &roads) {
+                    (life.goal, life.friend, life.until) = (goal, None, now + 8.0);
+                    life.mood = if life.mood == Mood::Hides { Mood::Flees } else { Mood::Walks };
+                    wanted_act = None;
+                }
+            }
+        }
+
+        let mut target = 0.0;
+        match life.mood {
+            Mood::Startled => {
+                if let Some(at) = life.scared_at {
+                    face(life, at - here, delta, 5.0);
+                }
+                if now >= life.until {
+                    let from = life.scared_at.unwrap_or(here);
+                    match way_out(life, here, from, obstacles, &roads) {
+                        Some(goal) => (life.mood, life.goal, life.until) = (Mood::Flees, goal, now + 12.0),
+                        None => (life.mood, life.until) = (Mood::Hides, now + life.dice.between(6.0, 12.0)),
+                    }
+                }
+            }
+            Mood::Flees => {
+                target = life.run;
+                if here.distance(life.goal) < 0.8 || now > life.until {
+                    let still_loud = noises.0.iter().find(|noise| {
+                        noise.age < 2.5 && flat(noise.at).distance(here) < near(noise.radius)
+                    });
+                    let from = danger.or(still_loud.map(|noise| flat(noise.at)))
+                        .filter(|_| life.area.inflate(2.0).contains(here));
+                    let further = from.and_then(|from| way_out(life, here, from, obstacles, &roads));
+                    match further {
+                        Some(goal) => (life.goal, life.until) = (goal, now + 12.0),
+                        None => (life.mood, life.until) = (Mood::Hides, now + life.dice.between(5.0, 13.0)),
+                    }
+                }
+            }
+            Mood::Hides => {
+                if let Some(at) = life.scared_at {
+                    face(life, at - here, delta, 4.0);
+                }
+                let ducks = person && !life.curious && life.luck % 2 == 0;
+                wanted_act = Some(if ducks { DexAct::Duck } else { DexAct::Look });
+                let quiet = life.curious || !noises.0.iter()
+                    .any(|noise| noise.age < 6.0 && flat(noise.at).distance(here) < near(noise.radius));
+                if now > life.until && quiet && !dangers.iter().any(|at| at.distance(here) < reach * 1.4) {
+                    life.mood = Mood::Stands;
+                    life.until = now;
+                    wanted_act = None;
+                }
+            }
+            Mood::Walks => {
+                target = life.walk;
+                if let Some(friend) = life.friend {
+                    match crowd.iter().find(|one| one.0 == friend) {
+                        Some((_, at, _, Mood::Stands, _)) if at.distance(here) < 1.7 => {
+                            let until = now + life.dice.between(7.0, 16.0);
+                            asked.push((friend, true, entity, until));
+                            (life.mood, life.until) = (Mood::Stands, until);
+                            wanted_act = Some(DexAct::Talk);
+                        }
+                        Some((_, _, _, Mood::Stands, _)) => {}
+                        _ => life.friend = None,
+                    }
+                }
+                if life.mood == Mood::Walks && here.distance(life.goal) < 0.5 {
+                    life.mood = Mood::Stands;
+                    life.friend = None;
+                    let luck = life.dice.roll();
+                    (life.until, wanted_act) = if person {
+                        if luck < 0.2 {
+                            (now + life.dice.between(8.0, 18.0), Some(DexAct::Dig))
+                        } else {
+                            (now + life.dice.between(3.0, 9.0), None)
+                        }
+                    } else if luck < 0.65 {
+                        (now + life.dice.between(8.0, 20.0), Some(DexAct::Eat))
+                    } else {
+                        (now + life.dice.between(4.0, 12.0), None)
+                    };
+                }
+            }
+            Mood::Stands => {
+                if let Some((_, at, ..)) = life.friend.and_then(|friend| crowd.iter().find(|one| one.0 == friend)) {
+                    face(life, *at - here, delta, 4.0);
+                }
+                if now >= life.until {
+                    wanted_act = None;
+                    life.friend = None;
+                    let company = crowd.iter().filter(|one| {
+                        one.0 != entity && one.2 == Kind::Person && one.3 == Mood::Stands && !one.4
+                            && (2.0..22.0).contains(&one.1.distance(here))
+                    }).min_by(|a, b| a.1.distance(here).total_cmp(&b.1.distance(here)));
+                    let visit = company.filter(|_| person && life.dice.roll() < 0.4).and_then(|(friend, at, ..)| {
+                        let goal = *at + (here - *at).normalize_or(Vec2::X) * 1.25;
+                        (is_free(&obstacles.all, here, goal, 0.4)
+                            && road_on_way(&roads, obstacles.traffic, here, goal) == 0.0).then_some((*friend, goal))
+                    });
+                    if let Some((friend, goal)) = visit {
+                        asked.push((friend, false, entity, now + goal.distance(here) / life.walk + 3.0));
+                        (life.mood, life.goal, life.friend) = (Mood::Walks, goal, Some(friend));
+                    } else if let Some(goal) = next_goal(life, here, obstacles, &roads, &noises, &mut ground) {
+                        (life.mood, life.goal) = (Mood::Walks, goal);
+                    } else {
+                        life.until = now + life.dice.between(1.0, 3.0);
+                    }
+                }
+            }
+        }
+
+        if target > 0.0 {
+            let way = life.goal - here;
+            let swift = if life.mood == Mood::Flees { 8.0 } else { 3.2 };
+            let off = face(life, way, delta, swift);
+            // First turn, then go: nobody walks sideways.
+            target *= ((1.25 - off.abs()) / 1.25).clamp(0.08, 1.0) * (way.length() / 0.6).clamp(0.4, 1.0);
+        }
+        let hurry = if target > life.speed { 4.5 } else { 7.0 } * delta;
+        life.speed += (target - life.speed).clamp(-hurry, hurry);
+        if life.speed > 0.01 {
+            let mut step = Vec2::new(life.yaw.sin(), life.yaw.cos()) * life.speed;
+            for (other, at, ..) in &crowd {
+                let gap = here - *at;
+                if *other != entity && gap.length() < 0.8 {
+                    step += gap.normalize_or(Vec2::X) * 0.7;
+                }
+            }
+            // A closed gate is closed, also for a sheep that turns in a wide bend.
+            let nose = here + step * delta + step.normalize_or_zero() * 0.2;
+            if obstacles.all.iter().any(|one| one.blocks(here, nose, 0.05) && !one.blocks(here, here, 0.05)) {
+                step = Vec2::ZERO;
+                life.speed = 0.0;
+                life.until = now + if life.mood == Mood::Flees { 0.0 } else { 0.6 };
+                life.mood = if life.mood == Mood::Flees { Mood::Hides } else { Mood::Stands };
+            }
+            place.translation += Vec3::new(step.x, 0.0, step.y) * delta;
+            if obstacles.hilly && now > life.height_after {
+                life.height_after = now + 0.12;
+                let from = place.translation + Vec3::Y * 3.0;
+                life.ground = ground.below(from).unwrap_or(life.ground);
+            }
+            place.translation.y += (life.ground - place.translation.y) * (12.0 * delta).min(1.0);
+        }
+        place.rotation = Quat::from_rotation_y(life.yaw);
+        if wanted_act != act.copied() {
+            match wanted_act {
+                Some(act) => { commands.entity(entity).insert(act); }
+                None => { commands.entity(entity).remove::<DexAct>(); }
+            }
+        }
+    }
+    for (who, talks, with, until) in asked {
+        let Ok((_, mut life, ..)) = all.get_mut(who) else { continue; };
+        if life.mood != Mood::Stands {
+            continue;
+        }
+        life.until = life.until.max(until);
+        if talks {
+            life.friend = Some(with);
+            life.until = until;
+            commands.entity(who).insert(DexAct::Talk);
+        }
+    }
+}
+
+/// Turns towards a direction; returns how far it still is from it.
+fn face(life: &mut DexLife, way: Vec2, delta: f32, swift: f32) -> f32 {
+    if way.length_squared() < 0.01 {
+        return 0.0;
+    }
+    let wanted = way.x.atan2(way.y);
+    let off = (wanted - life.yaw + std::f32::consts::PI).rem_euclid(TAU) - std::f32::consts::PI;
+    life.yaw += off.clamp(-swift * delta, swift * delta);
+    off
+}
+
+/// Birds of prey draw their circles, wider and higher when it is loud below.
+fn circle(time: Res<Time>, noises: Res<Noises>, mut birds: Query<(&mut DexLife, &mut Transform)>) {
+    let (now, delta) = (time.elapsed_secs(), time.delta_secs().min(0.1));
+    for (mut life, mut place) in birds.iter_mut().filter(|bird| bird.0.kind == Kind::Bird) {
+        let loud = noises.0.iter()
+            .any(|noise| noise.age < 8.0 && flat(noise.at).distance(life.home) < noise.radius + 10.0);
+        let wide = life.range * 2.2 + 3.0 + if loud { 12.0 } else { 0.0 };
+        life.speed += (wide - life.speed) * (0.5 * delta).min(1.0);
+        let round = life.speed.max(4.0);
+        life.yaw = (life.yaw + if loud { 11.0 } else { 7.0 } / round * delta) % TAU;
+        let high = life.ground + 13.0 + life.walk * 3.0 + (now * 0.23 + life.home.x).sin() * 1.5 + (round - 16.0).max(0.0) * 0.3;
+        let (sin, cos) = life.yaw.sin_cos();
+        place.translation = Vec3::new(life.home.x + sin * round, high, life.home.y + cos * round);
+        // Flies along the circle and leans into it.
+        place.rotation = Quat::from_rotation_y(life.yaw + TAU / 4.0) * Quat::from_rotation_z(-0.3);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_house_blocks_the_way_through_it_and_not_the_way_past_it() {
+        let turn = Vec2::from_angle(0.6);
+        let house = Obstacle { at: Vec2::new(10.0, 0.0), half: Vec2::new(3.0, 5.0), side: turn, ahead: turn.perp() };
+        assert!(house.blocks(Vec2::ZERO, Vec2::new(20.0, 0.0), 0.5));
+        assert!(!house.blocks(Vec2::ZERO, Vec2::new(0.0, 20.0), 0.5));
+        assert!(!house.blocks(Vec2::ZERO, Vec2::new(3.0, 0.0), 0.5));
+        assert!(is_free(&[house], Vec2::new(10.0, 0.0), Vec2::new(30.0, 0.0), 0.5));
+    }
+
+    #[test]
+    fn who_stands_at_a_fence_does_not_walk_through_it() {
+        let fence = [Obstacle { at: Vec2::ZERO, half: Vec2::new(1.5, 0.05), side: Vec2::X, ahead: Vec2::Y }];
+        let sheep = Vec2::new(0.0, 0.3);
+        assert!(is_free(&fence, sheep, Vec2::new(0.0, 6.0), 0.5));
+        assert!(is_free(&fence, sheep, Vec2::new(5.0, 0.4), 0.5));
+        assert!(!is_free(&fence, sheep, Vec2::new(0.0, -6.0), 0.5));
+    }
+
+    #[test]
+    fn neighbours_do_not_wear_the_same_face() {
+        let mut dice = Dice::new(5);
+        let faces = [(Vec2::ZERO, 3), (Vec2::X * 4.0, 7), (Vec2::X * 40.0, 9)];
+        assert_eq!(freshest(&[3, 7, 9], Vec2::X, &faces, &mut dice), 9);
+        assert_eq!(freshest(&[3, 7, 9, 11], Vec2::X, &faces, &mut dice), 11);
+    }
+}

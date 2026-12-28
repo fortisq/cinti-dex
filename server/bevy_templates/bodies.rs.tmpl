@@ -1,0 +1,1029 @@
+//! Bodies: which movement suits an act, what somebody who works has before him, and, while DEX
+//! tests a game, whether a body is where it belongs: upright when it should be, outside of tables
+//! and walls, with its feet on something.
+//!
+//! The name of a movement says little: "work" was somebody on his knees, and card players lay over
+//! their table with it. So the import measures every movement (postures.py), and what is measured
+//! decides here.
+
+use bevy::camera::primitives::Aabb;
+use bevy::ecs::system::SystemParam;
+use bevy::light::NotShadowCaster;
+use bevy::mesh::skinning::{SkinnedMesh, SkinnedMeshInverseBindposes};
+use bevy::picking::mesh_picking::ray_cast::{MeshRayCast, MeshRayCastSettings, RayCastVisibility};
+use bevy::prelude::*;
+use serde_json::{json, Value};
+use std::collections::HashMap;
+
+use crate::actors::{DexAssets, DexModelIndex};
+use crate::moves::{DexAct, DexAnimationPlayer, Fallen};
+use crate::parts::Travel;
+use crate::scene::{DexActor, DexGround, DexModel, MODELS};
+
+/// The head of somebody upright never comes lower than this part of where it is while he stands.
+const UPRIGHT: f32 = 0.8;
+/// Lower than this he is bent, kneels or lies, and everybody sees it.
+const BENT: f32 = 0.72;
+/// Seconds until he who works looks again what stands before him. In the open he looks sooner: a table may come after him.
+const AGAIN: f32 = 9.0;
+const OPEN: f32 = 1.5;
+/// So many of them look in one frame.
+const A_FRAME: usize = 3;
+
+/// Whoever does this is right to be low.
+pub fn is_low(act: DexAct) -> bool {
+    matches!(act, DexAct::Duck | DexAct::Dig | DexAct::Sit | DexAct::Down)
+}
+
+/// How somebody is in a movement: (how low his head comes, how high his hands are), both as a part of
+/// the height of his standing head. `None`: nobody measured it.
+pub fn pose(model: &DexModel, name: &str) -> Option<(f32, f32)> {
+    let clips = model.clips.as_ref()?;
+    let number = clips.every.iter().position(|clip| clip.0 == name)?;
+    clips.poses.get(number).copied().filter(|pose| pose.0 > 0.0)
+}
+
+/// Whether a movement may show an act: nobody lies down to sort his cards, and nobody digs upright.
+/// What nobody has measured may show anything, as ever.
+pub fn suits(model: &DexModel, name: &str, act: Option<DexAct>) -> bool {
+    let Some((low, _)) = pose(model, name) else { return true; };
+    match act {
+        Some(DexAct::Dig) => low < UPRIGHT,
+        Some(act) if is_low(act) => true,
+        _ => low >= UPRIGHT,
+    }
+}
+
+/// What somebody who works has before him.
+#[derive(Component, Clone, Copy, Debug, PartialEq)]
+pub struct Bench {
+    /// A table, a counter, a wall, a car: he stays upright. On open ground he bends down to it.
+    pub stands: bool,
+    /// How high its top is over his feet; 0 = there is none to lay his hands on.
+    pub top: f32,
+    /// It is flat and as high as a table: nobody digs in it, whatever the game says.
+    pub table: bool,
+    at: Vec3,
+    again: f32,
+    looks: u32,
+}
+
+impl Bench {
+    /// He still stands at it, whatever he does now.
+    pub fn holds(&self, feet: Vec3) -> bool {
+        self.stands && self.at.distance_squared(feet) < 0.25
+    }
+}
+
+/// What a person does by the place he is at: work on open ground is work at the ground, and nobody digs in a table.
+/// At a table the hands go where its top is.
+pub fn act_here(act: Option<DexAct>, bench: Option<&Bench>, feet: Vec3) -> Option<DexAct> {
+    match act {
+        Some(DexAct::Work) if !bench.is_some_and(|bench| bench.stands) => Some(DexAct::Dig),
+        Some(DexAct::Dig) if bench.is_some_and(|bench| bench.table && bench.holds(feet)) => Some(DexAct::Work),
+        act => act,
+    }
+}
+
+/// The movement with the hands just over the table. Too high a table for all of them: the highest hands.
+pub fn at_the_bench(model: &DexModel, names: &[&'static str], top: f32, size: f32) -> Option<&'static str> {
+    let head = model.clips.as_ref()?.head * size;
+    let mut known: Vec<(f32, &'static str)> = names.iter().filter(|name| suits(model, name, Some(DexAct::Work)))
+        .filter_map(|name| Some((pose(model, name)?.1 * head, *name))).collect();
+    known.sort_by(|a, b| a.0.total_cmp(&b.0));
+    known.iter().find(|one| one.0 >= top + 0.04).or(known.last().filter(|_| top > 0.0)).map(|one| one.1)
+}
+
+/// The heights that were met before somebody: twice the same one, as high as hands work.
+fn is_table(tops: &[f32], tall: f32) -> bool {
+    tops.windows(2).any(|two| (two[0] - two[1]).abs() < 0.03 * tall && two[0] < 0.75 * tall)
+}
+
+/// Looks for what stands before those who work: from above onto its top, and straight on for a wall.
+#[allow(clippy::type_complexity)]
+pub fn find_benches(
+    mut commands: Commands,
+    time: Res<Time>,
+    workers: Query<(Entity, &DexModelIndex, &Transform, &DexAct, Option<&Bench>), Without<Fallen>>,
+    parents: Query<&ChildOf>,
+    models: Query<&DexModelIndex>,
+    grounds: Query<(), With<DexGround>>,
+    mut rays: MeshRayCast,
+) {
+    let (now, mut looked) = (time.elapsed_secs(), 0);
+    for (who, index, place, act, known) in &workers {
+        let model = &MODELS[index.0];
+        let same = known.filter(|bench| bench.at.distance_squared(place.translation) < 0.04);
+        if !matches!(*act, DexAct::Work | DexAct::Dig) || model.clips.is_none() || looked == A_FRAME || same.is_some_and(|bench| now < bench.again) {
+            continue;
+        }
+        looked += 1;
+        // Neither the ground nor anybody who lives, himself above all, is a table.
+        let thing = |entity: Entity| !std::iter::once(entity).chain(parents.iter_ancestors(entity)).any(|above| {
+            grounds.contains(above) || models.get(above).is_ok_and(|index| MODELS[index.0].kind == "character")
+        });
+        let settings = MeshRayCastSettings::default().with_visibility(RayCastVisibility::Visible).with_filter(&thing);
+        let (tall, feet, ahead) = (model.height * place.scale.y.abs(), place.translation, place.rotation * Vec3::Z);
+        // One kneels down to a plant, and to the wheel of a car.
+        let kneels = |entity: Entity| std::iter::once(entity).chain(parents.iter_ancestors(entity))
+            .any(|above| models.get(above).is_ok_and(|index| matches!(MODELS[index.0].kind, "nature" | "vehicle" | "building")));
+        let (mut top, mut tops): (f32, Vec<f32>) = (0.0, Vec::new());
+        for reach in [0.2, 0.33, 0.46] {
+            let from = feet + ahead * reach * tall + Vec3::Y * tall * 0.85;
+            let Some((what, high)) = rays.cast_ray(Ray3d::new(from, Dir3::NEG_Y), &settings).first().map(|hit| (hit.0, hit.1.point.y - feet.y)) else { continue; };
+            if high > tall * 0.3 {
+                top = top.max(high);
+                tops.extend((!kneels(what)).then_some(high));
+            }
+        }
+        let table = is_table(&tops, tall);
+        let wall = |rays: &mut MeshRayCast| Dir3::new(ahead).is_ok_and(|ahead| {
+            rays.cast_ray(Ray3d::new(feet + Vec3::Y * tall * 0.55, ahead), &settings).first().is_some_and(|hit| hit.1.distance < tall * 0.6)
+        });
+        let stands = top > 0.0 || wall(&mut rays);
+        let looks = same.map_or(0, |bench| bench.looks + 1).min(4);
+        let again = now + if stands { AGAIN } else { OPEN * (1 << looks) as f32 };
+        commands.entity(who).try_insert(Bench { stands, top, table, at: feet, again, looks });
+    }
+}
+
+// ---------------------------------------------------------------------------
+// While a game is tested: is every body where it belongs?
+// ---------------------------------------------------------------------------
+
+/// The game means it: he flies, climbs, swims or hangs there. Nobody asks any more what is below his feet.
+#[derive(Component, Default, Clone, Copy, Debug)]
+pub struct DexAloft;
+
+/// So many bodies are looked at closely in one look, and no longer than this in seconds; the others have their turn at the next one.
+const CLOSELY: usize = 14;
+const LONG_ENOUGH: f32 = 0.003;
+/// What was seen this long ago still belongs to what is seen now, in seconds.
+const GOES_ON: f32 = 4.0;
+/// A body may be wrong for a moment, between two movements or on its way past a table.
+const MOMENT: f32 = 2.0;
+/// Shorter than that it is still wrong when it comes again and again: so long each time, so often, and so long in all.
+const A_GO: f32 = 0.9;
+const OFTEN: u32 = 3;
+const IN_ALL: f32 = 3.0;
+const HEAD: &str = "through the head";
+/// So deep (part of his size) his feet may be in the ground, and so high over it.
+const DEEP: f32 = 0.12;
+const HIGH: f32 = 0.16;
+/// A cat a hand's breadth over the grass is nothing anybody sees: less than this many metres is never too deep or too high.
+const SEEN: f32 = 0.25;
+/// Somebody sits when there is a seat this near below his hips, as a part of his size.
+const SEAT: f32 = 0.16;
+/// The ground is looked for this far below him, and above him when he is under it, in metres.
+const FAR: f32 = 60.0;
+/// Whoever goes faster than this without moving his legs glides, in metres a second.
+const GLIDES: f32 = 0.5;
+
+/// The bones by which a body is judged.
+#[derive(Clone)]
+struct Bones {
+    head: Entity,
+    chest: Option<Entity>,
+    hips: Option<Entity>,
+    feet: Vec<Entity>,
+    /// Shoulder and hand, left and right.
+    arms: Vec<(Entity, Entity)>,
+    /// How the head sits on the chest as the model was built.
+    neck: Option<Quat>,
+}
+
+/// One thing that is wrong with one body.
+#[derive(Clone, Default)]
+struct Wrong {
+    since: f32,
+    until: f32,
+    /// In this one go: looks at which it was wrong, and at which it was not.
+    looks: (u32, u32),
+    /// Seconds in one go, a short pause included, and all the seconds in which it really was wrong.
+    longest: f32,
+    all: f32,
+    /// When he was last looked at for this, right or wrong. Then the seconds without any pause, whether it was right since then,
+    /// and how often it lasted.
+    looked: f32,
+    run: f32,
+    broken: bool,
+    goes: u32,
+    /// As it was at its worst.
+    told: Value,
+    worst: f32,
+}
+
+/// Where somebody was, for what only shows with time.
+#[derive(Clone, Copy)]
+struct Seen {
+    since: f32,
+    until: f32,
+    looks: u32,
+    at: Vec3,
+    tall: f32,
+    /// The lowest and the highest he was, in the world and over what was below him.
+    height: (f32, f32),
+    over: (f32, f32),
+    /// There is water over him or around him.
+    wet: bool,
+}
+
+impl Seen {
+    fn new(clock: f32, at: Vec3, tall: f32) -> Self {
+        Self { since: clock, until: clock, looks: 0, at, tall, height: (at.y, at.y), over: (f32::MAX, f32::MIN), wet: false }
+    }
+
+    /// Why he may be meant to have no ground under his feet: the game lifts him up and lets him down, or he is in the water.
+    /// Who only follows the hills goes up and down with them, and who was set down wrong stays where he is.
+    fn meant(&self) -> Option<&'static str> {
+        let much = SEEN.max(0.12 * self.tall);
+        if self.wet {
+            Some("there is water")
+        } else if self.height.1 - self.height.0 > much && self.over.1 - self.over.0 > much {
+            Some("the game itself moves it up and down there")
+        } else {
+            None
+        }
+    }
+}
+
+/// What was seen of the bodies of one map.
+#[derive(Default)]
+pub struct Bodies {
+    wrong: HashMap<(Entity, &'static str), Wrong>,
+    seen: HashMap<Entity, Seen>,
+    /// Who was not judged, and why.
+    aside: HashMap<Entity, &'static str>,
+    turn: usize,
+    clock: f32,
+    /// When everybody was last looked at closely, and how long that took.
+    all_at: f32,
+    a_turn: f32,
+    /// Seconds a look took: together, the longest one, and how many looks.
+    cost: (f32, f32, u32),
+}
+
+impl Bodies {
+    fn note(&mut self, who: Entity, what: &'static str, clock: f32, worst: f32, told: impl FnOnce() -> Value) {
+        if self.wrong.len() > 400 && !self.wrong.contains_key(&(who, what)) {
+            return;
+        }
+        // Who is bent is asked at every look, all else only when his turn comes.
+        let goes_on = if what == "bent" { GOES_ON } else { GOES_ON.max(self.a_turn * 1.6) };
+        let one = self.wrong.entry((who, what)).or_insert_with(|| Wrong { since: clock, until: clock, looked: clock, worst: f32::MIN, ..default() });
+        // Each look stands for the time since the one before, so that a short bow is not made shorter by the looks before and after it.
+        let step = if clock - one.looked > goes_on { 0.0 } else { clock - one.looked };
+        if clock - one.until > goes_on {
+            (one.since, one.looks) = (clock, (0, 0));
+        }
+        if clock - one.until > goes_on || one.broken || one.looks.0 == 0 {
+            (one.run, one.broken) = (0.0, false);
+            // What goes through a head does so for a moment, and every time counts.
+            one.goes += u32::from(what == HEAD);
+        }
+        one.goes += u32::from(what != HEAD && one.run < A_GO && one.run + step >= A_GO);
+        one.run += step;
+        one.all += step;
+        (one.until, one.looked, one.looks.0) = (clock, clock, one.looks.0 + 1);
+        if one.looks.0 > one.looks.1 {
+            one.longest = one.longest.max(clock - one.since);
+        }
+        if worst > one.worst {
+            (one.worst, one.told) = (worst, told());
+        }
+    }
+
+    /// It was looked at again and is right now. Kneeling down and standing up again and again is one thing
+    /// that goes on, but brushing past three tables on the way is not.
+    fn right(&mut self, who: Entity, what: &'static str) {
+        if let Some(one) = self.wrong.get_mut(&(who, what)) {
+            one.looked = self.clock;
+            one.looks.1 += 1;
+            one.broken = true;
+        }
+    }
+
+    fn put_aside(&mut self, who: Entity, why: &'static str) {
+        if self.aside.len() < 3000 && !self.seen.contains_key(&who) {
+            self.aside.insert(who, why);
+        }
+    }
+
+    /// {"watched": bodies, "seconds": the longest one was watched, "wrong": [...], "aside": {why: bodies}}
+    pub fn tell(&self) -> Value {
+        let mut all: Vec<(&(Entity, &'static str), &Wrong)> = self.wrong.iter()
+            .filter(|((_, what), one)| one.longest >= MOMENT || one.goes >= OFTEN && (*what == HEAD || one.all >= IN_ALL)).collect();
+        all.sort_by(|a, b| b.1.all.total_cmp(&a.1.all));
+        let round = |value: f32| (f64::from(value) * 10.0).round() / 10.0;
+        let wrong: Vec<Value> = all.into_iter().take(24).map(|((who, what), one)| {
+            let mut told = one.told.clone();
+            told["seconds"] = round(one.longest).into();
+            told["all"] = round(one.all).into();
+            told["goes"] = one.goes.into();
+            told["now"] = (self.clock - one.until < self.a_turn.max(1.0)).into();
+            if let Some(why) = self.seen.get(who).filter(|_| matches!(*what, "floats" | "sunk")).and_then(Seen::meant) {
+                told["maybe"] = why.into();
+            }
+            told
+        }).collect();
+        let mut aside: HashMap<&str, usize> = HashMap::new();
+        for (_, why) in self.aside.iter().filter(|(who, _)| !self.seen.contains_key(*who)) {
+            *aside.entry(*why).or_default() += 1;
+        }
+        let longest = self.seen.values().map(|seen| seen.until - seen.since).fold(0.0, f32::max);
+        let ms = |seconds: f32| (f64::from(seconds) * 100_000.0).round() / 100.0;
+        json!({ "watched": self.seen.len(), "seconds": round(longest), "wrong": wrong, "aside": aside,
+                "look_ms": { "mean": ms(self.cost.0 / self.cost.2.max(1) as f32), "most": ms(self.cost.1) } })
+    }
+}
+
+/// What a line through a body meets.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Thing {
+    Model(usize),
+    Ground,
+    /// Something the game has made of its own.
+    Made,
+}
+
+impl Thing {
+    fn name(self) -> String {
+        match self {
+            Thing::Model(index) => MODELS[index].name.to_string(),
+            Thing::Ground => "the ground".into(),
+            Thing::Made => "something the game has built".into(),
+        }
+    }
+
+    fn role(self) -> &'static str {
+        if let Thing::Model(index) = self { MODELS[index].role } else { "" }
+    }
+
+    fn is_called(self, words: &[&str]) -> bool {
+        let name = format!("{} {}", self.role(), self.name()).to_lowercase();
+        words.iter().any(|word| name.contains(word))
+    }
+
+    /// Whoever lies in it may sink into it.
+    fn is_bed(self) -> bool {
+        self.is_called(&["bed", "mattress", "pillow", "sofa", "couch", "bunk", "blanket", "hammock", "stretcher", "hay", "coffin"])
+    }
+
+    /// One stands in it up to the chest: a field of corn, a tub, a pit. What the game has made of its own has no name, so there it may be so.
+    fn holds_him(self) -> Option<&'static str> {
+        let tub = self.is_called(&["barrel", "tub", "bath", "basket", "boat", "canoe", "raft", "well", "pit", "pool", "cockpit", "trench", "corn", "wheat", "crop", "hedge", "bush"]);
+        (tub || self == Thing::Made).then_some("it may be something to stand in, such as a field, a tub or a pit")
+    }
+
+    /// Somebody may be in it, unseen.
+    fn is_room(self) -> bool {
+        matches!(self, Thing::Model(index) if matches!(MODELS[index].kind, "building" | "vehicle"))
+            || self.is_called(&["tent", "hut", "shed", "booth", "cabin", "house", "shelter", "bunker", "lift", "elevator", "cage", "container", "wagon", "tunnel"])
+    }
+}
+
+/// What a line looks for: something that cuts through a body, what is under his feet, a floor of glass, a seat, the ground alone, or water.
+#[derive(Clone, Copy, PartialEq)]
+enum Look {
+    Through,
+    Floor,
+    Glass,
+    Seat,
+    Ground,
+    Water,
+}
+
+fn half_size(bounds: &Aabb, place: &GlobalTransform) -> Vec3 {
+    place.affine().transform_vector3(Vec3::from(bounds.half_extents)).abs()
+}
+
+fn is_large(bounds: &Aabb, place: &GlobalTransform) -> bool {
+    let size = half_size(bounds, place);
+    size.x.max(size.z) > 6.0 && size.x.min(size.z) > 1.0
+}
+
+/// What stands in the world, and lines through it.
+#[derive(SystemParam)]
+#[allow(clippy::type_complexity)]
+pub struct Space<'w, 's> {
+    things: Things<'w, 's>,
+    rays: MeshRayCast<'w, 's>,
+}
+
+#[derive(SystemParam)]
+#[allow(clippy::type_complexity)]
+pub struct Things<'w, 's> {
+    boxes: Query<'w, 's, (&'static Aabb, &'static GlobalTransform)>,
+    parents: Query<'w, 's, &'static ChildOf>,
+    models: Query<'w, 's, &'static DexModelIndex>,
+    grounds: Query<'w, 's, (), With<DexGround>>,
+    made: Query<'w, 's, (&'static MeshMaterial3d<StandardMaterial>, Has<NotShadowCaster>)>,
+    materials: Res<'w, Assets<StandardMaterial>>,
+}
+
+impl Things<'_, '_> {
+    /// What this is for somebody who looks for that. Light, marks and living things are no things, and nobody is cut by
+    /// leaves; but one may stand on a rock, and a bridge comes from the same shelf.
+    fn what(&self, entity: Entity, look: Look) -> Option<Thing> {
+        for above in std::iter::once(entity).chain(self.parents.iter_ancestors(entity)) {
+            if self.grounds.contains(above) {
+                return (look != Look::Water).then_some(Thing::Ground);
+            }
+            if let Ok(index) = self.models.get(above) {
+                if matches!(look, Look::Ground | Look::Water) {
+                    return None;
+                }
+                if MODELS[index.0].kind == "character" {
+                    return (look == Look::Seat).then_some(Thing::Made); // a horse is a seat, but nobody stands inside of it
+                }
+                return (look != Look::Through || MODELS[index.0].kind != "nature").then_some(Thing::Model(index.0));
+            }
+        }
+        let (material, light) = self.made.get(entity).ok()?;
+        let material = self.materials.get(&material.0).filter(|material| !material.unlit)?;
+        let firm = matches!(material.alpha_mode, AlphaMode::Opaque | AlphaMode::Mask(_));
+        let (bounds, place) = self.boxes.get(entity).ok()?;
+        let large = is_large(bounds, place);
+        match look {
+            Look::Water => (!firm && half_size(bounds, place).xz().min_element() > 1.2).then_some(Thing::Made),
+            Look::Ground => (firm && large).then_some(Thing::Ground),
+            _ => ((firm || look == Look::Glass) && (large || !light)).then_some(if large && firm { Thing::Ground } else { Thing::Made }),
+        }
+    }
+
+    /// He hangs on something that carries him: a car, a horse, a raft. A nameless knot that only keeps things together carries nobody.
+    fn carry(&self, who: Entity) -> bool {
+        self.parents.iter_ancestors(who).any(|above| !self.grounds.contains(above) && (self.models.contains(above) || self.boxes.contains(above)))
+    }
+}
+
+impl Space<'_, '_> {
+    /// The first of them on the way from one point to another.
+    fn between(&mut self, from: Vec3, to: Vec3, look: Look) -> Option<(Thing, Vec3)> {
+        self.first(from, to, look, |_| true).map(|(_, thing, at)| (thing, at))
+    }
+
+    fn first(&mut self, from: Vec3, to: Vec3, look: Look, asked: impl Fn(Entity) -> bool) -> Option<(Entity, Thing, Vec3)> {
+        let long = from.distance(to);
+        let way = Dir3::new(to - from).ok()?;
+        let middle = (from + to) / 2.0;
+        let things = &self.things;
+        let near = |entity: Entity| {
+            asked(entity) && things.boxes.get(entity).is_ok_and(|(bounds, place)| {
+                let size = place.affine().transform_vector3(Vec3::from(bounds.half_extents)).length()
+                    .max(Vec3::from(bounds.half_extents).length() * place.to_scale_rotation_translation().0.abs().max_element());
+                place.transform_point(bounds.center.into()).distance(middle) <= size + long / 2.0
+            }) && things.what(entity, look).is_some()
+        };
+        let settings = MeshRayCastSettings::default().with_visibility(RayCastVisibility::Visible).with_filter(&near);
+        let (entity, hit) = self.rays.cast_ray(Ray3d::new(from, way), &settings).first()
+            .map(|(entity, hit)| (*entity, (hit.point, hit.distance)))?;
+        (hit.1 <= long).then(|| self.things.what(entity, look).map(|thing| (entity, thing, hit.0))).flatten()
+    }
+
+    /// Something solid between two points of a body, seen from either side.
+    fn cut(&mut self, one: Vec3, other: Vec3) -> Option<(Thing, Vec3)> {
+        self.between(one, other, Look::Through).or_else(|| self.between(other, one, Look::Through))
+    }
+
+    /// Whoever is wholly inside of a solid thing is cut by none of its sides. From outside one meets it whichever way one
+    /// comes, and from inside there is nothing to be seen of it; a room has walls within, and a house may hide somebody.
+    fn closed_in(&mut self, at: Vec3) -> Option<Thing> {
+        let (entity, thing, _) = self.first(at + Vec3::Y * 12.0, at, Look::Through, |_| true)?;
+        if thing == Thing::Ground || thing.is_room() {
+            return None;
+        }
+        [Vec3::X, Vec3::NEG_X, Vec3::Z, Vec3::NEG_Z].into_iter().all(|way| {
+            self.first(at + way * 12.0, at, Look::Through, |one| one == entity).is_some()
+                && self.first(at, at + way * 12.0, Look::Through, |one| one == entity).is_none()
+        }).then_some(thing)
+    }
+
+    /// Water over him, or up to his chest.
+    fn is_wet(&mut self, hips: Vec3) -> bool {
+        self.between(hips + Vec3::Y * 15.0, hips, Look::Water).is_some()
+    }
+
+    /// How far the nearest seat is below the hips: 0 or less when they are on it or in its cushion. The hips of a movement come
+    /// down behind the place of the figure, so a seat there or on the way there counts too. `own`: the parts of his own body.
+    fn seat(&mut self, hips: Vec3, place: Vec3, tall: f32, own: &[Entity]) -> Option<f32> {
+        [0.0, 0.5, 1.0].into_iter().filter_map(|part| {
+            let at = hips.lerp(place.with_y(hips.y), part);
+            self.first(at + Vec3::Y * tall * 0.28, at - Vec3::Y * tall * 3.0, Look::Seat, |one| !own.contains(&one)).map(|(_, _, seat)| hips.y - seat.y)
+        }).min_by(f32::total_cmp)
+    }
+}
+
+/// What a test needs to look at bodies.
+#[derive(SystemParam)]
+#[allow(clippy::type_complexity)]
+pub struct Eyes<'w, 's> {
+    actors: Query<'w, 's, (Entity, &'static DexModelIndex, &'static GlobalTransform, Option<&'static DexAct>, Option<&'static DexActor>,
+                           Has<ChildOf>, &'static InheritedVisibility, Has<DexAloft>), (With<Travel>, Without<Fallen>)>,
+    rigs: Query<'w, 's, &'static DexAnimationPlayer>,
+    names: Query<'w, 's, &'static Name>,
+    places: Query<'w, 's, &'static GlobalTransform>,
+    children: Query<'w, 's, &'static Children>,
+    skins: Query<'w, 's, &'static SkinnedMesh>,
+    binds: Res<'w, Assets<SkinnedMeshInverseBindposes>>,
+    assets: Res<'w, DexAssets>,
+    space: Space<'w, 's>,
+    bones: Local<'s, HashMap<Entity, Bones>>,
+}
+
+/// One figure in one look.
+struct Body {
+    who: Entity,
+    model: usize,
+    place: GlobalTransform,
+    act: Option<DexAct>,
+    name: String,
+    role: String,
+    /// Tipped over as a whole, by the game itself: somebody asleep, a dead one, a diver. Only what he lies in is looked at.
+    laid: bool,
+    aloft: bool,
+}
+
+/// Both arms straight out to the side: a figure that nobody moves, as it came out of its box.
+fn arms_are_out(arms: &[(Vec3, Vec3)], right: Vec3) -> bool {
+    arms.len() == 2 && arms[0].1.distance(arms[1].1) > arms[0].0.distance(arms[1].0) && arms.iter().all(|(shoulder, hand)| {
+        let arm = (*hand - *shoulder).normalize_or_zero();
+        arm.y.abs() < 0.3 && arm.dot(right).abs() > 0.88
+    })
+}
+
+/// How far the head is turned away from where the model has it, in radians.
+fn turned(neck: Quat, chest: Quat, head: Quat) -> f32 {
+    (chest.inverse() * head).angle_between(neck)
+}
+
+impl Eyes<'_, '_> {
+    fn bones_of(&mut self, who: Entity) -> Option<Bones> {
+        if let Some(known) = self.bones.get(&who).filter(|bones| self.places.contains(bones.head)) {
+            return Some(known.clone());
+        }
+        let mut named: HashMap<String, Entity> = HashMap::new();
+        for part in self.children.iter_descendants(who) {
+            if let Ok(name) = self.names.get(part) {
+                named.entry(name.as_str().to_ascii_lowercase()).or_insert(part);
+            }
+        }
+        let find = |names: &[&str]| names.iter().find_map(|name| named.get(*name).copied());
+        let (head, chest) = (find(&["head"])?, find(&["spine_03", "spine_02"]));
+        let neck = chest.and_then(|chest| self.children.iter_descendants(who).find_map(|part| {
+            let skin = self.skins.get(part).ok()?;
+            let binds = self.binds.get(&skin.inverse_bindposes)?;
+            let turn = |bone: Entity| {
+                let number = skin.joints.iter().position(|joint| *joint == bone)?;
+                Some(binds.get(number)?.to_scale_rotation_translation().1)
+            };
+            Some((turn(chest)? * turn(head)?.inverse()).normalize())
+        }));
+        let bones = Bones {
+            head,
+            chest,
+            hips: find(&["pelvis", "hips"]),
+            feet: ["foot_l", "foot_r"].iter().filter_map(|name| named.get(*name).copied()).collect(),
+            arms: [("upperarm_l", "hand_l"), ("upperarm_r", "hand_r")].iter()
+                .filter_map(|(upper, hand)| Some((*named.get(*upper)?, *named.get(*hand)?))).collect(),
+            neck,
+        };
+        if self.bones.len() > 2000 {
+            self.bones.clear();
+        }
+        self.bones.insert(who, bones.clone());
+        Some(bones)
+    }
+
+    /// Looks at the bodies once. `clock`: seconds the game has run on this map.
+    pub fn look(&mut self, found: &mut Bodies, clock: f32) {
+        let began = std::time::Instant::now();
+        self.look_at_all(found, clock, began);
+        let took = began.elapsed().as_secs_f32();
+        found.cost = (found.cost.0 + took, found.cost.1.max(took), found.cost.2 + 1);
+    }
+
+    /// Everybody there is to judge. Who is not judged is counted with the reason, so that nobody says he was fine.
+    fn everybody(&self, found: &mut Bodies) -> Vec<Body> {
+        let rides: Vec<(Vec3, f32)> = self.actors.iter().filter(|one| MODELS[one.1.0].kind == "vehicle").map(|one| {
+            let (model, size) = (&MODELS[one.1.0], one.2.to_scale_rotation_translation().0.abs().max_element());
+            (one.2.translation(), model.width.max(model.length) * size * 0.55)
+        }).collect();
+        let mut out = Vec::new();
+        for (who, index, place, act, actor, hangs, shown, aloft) in &self.actors {
+            let model = &MODELS[index.0];
+            if model.kind != "character" || !matches!(model.moves, "" | "walk" | "hop") || !shown.get() {
+                continue;
+            }
+            if hangs && self.space.things.carry(who) {
+                found.put_aside(who, "on something that carries them");
+                continue;
+            }
+            if rides.iter().any(|(at, near)| at.xz().distance(place.translation().xz()) < *near) {
+                found.put_aside(who, "in a vehicle or right beside it");
+                continue;
+            }
+            out.push(Body {
+                who, model: index.0, place: *place, act: act.copied(), aloft,
+                // Whoever talks, works or eats while he is tipped over was not laid down.
+                laid: place.up().y <= 0.8 && act.is_none_or(|act| is_low(*act)),
+                name: actor.map(|actor| actor.name.clone()).filter(|name| !name.is_empty()).unwrap_or(model.name.into()),
+                role: actor.map(|actor| actor.role.clone()).unwrap_or(model.role.into()),
+            });
+        }
+        out
+    }
+
+    fn look_at_all(&mut self, found: &mut Bodies, clock: f32, began: std::time::Instant) {
+        let mut rigs: HashMap<Entity, (Option<DexAct>, Option<AnimationNodeIndex>, Option<usize>)> = HashMap::new();
+        for rig in &self.rigs {
+            rigs.insert(rig.actor, (rig.act(), rig.movement(), rig.playing));
+        }
+        let bodies = self.everybody(found);
+        found.clock = clock;
+        let first = if found.turn < bodies.len() { found.turn } else { 0 };
+        let mut full = false;
+        for (step, body) in bodies.iter().cycle().skip(first).take(bodies.len()).enumerate() {
+            let model = &MODELS[body.model];
+            let size = body.place.to_scale_rotation_translation().0.y.abs().max(0.001);
+            let (feet_at, tall) = (body.place.translation(), model.height * size);
+            let head_stands = model.clips.as_ref().map_or(0.0, |clips| clips.head) * size;
+            let (shown, node, playing) = rigs.get(&body.who).copied().unwrap_or_default();
+            // What he does by the word of the game, or because the host lets him duck or bend to the ground.
+            let act = shown.or(body.act);
+            let movement = node.and_then(|node| self.assets.name_of(body.model, node)).unwrap_or("");
+            let tell = |what: &str, more: Value| {
+                let mut told = json!({
+                    "who": body.name, "role": body.role, "what": what, "movement": movement,
+                    "act": body.act.map_or(String::new(), |act| format!("{act:?}")),
+                    "at": [(feet_at.x * 10.0).round() / 10.0, (feet_at.z * 10.0).round() / 10.0], "clock": clock.round(),
+                });
+                if let (Value::Object(told), Value::Object(more)) = (&mut told, more) {
+                    told.extend(more);
+                }
+                told
+            };
+            let bones = self.bones_of(body.who);
+            let at = |eyes: &Self, bone: Entity| eyes.places.get(bone).ok().map(GlobalTransform::translation);
+            let turn = |eyes: &Self, bone: Entity| eyes.places.get(bone).ok().map(|place| place.to_scale_rotation_translation().1);
+            let head = bones.as_ref().and_then(|bones| at(self, bones.head));
+            // A blow and a wince are over in a moment.
+            let calm = !matches!(playing, Some(2 | 4 | 5));
+            if let Some(head) = head.filter(|_| head_stands > 0.0 && calm && !body.laid) {
+                let share = (head.y - feet_at.y) / head_stands;
+                if share < BENT && !act.is_some_and(is_low) {
+                    found.note(body.who, "bent", clock, 1.0 - share, || tell("bent", json!({ "head": (share * 100.0).round() / 100.0 })));
+                } else {
+                    found.right(body.who, "bent");
+                }
+            }
+            if !full && step > 0 && (step >= CLOSELY || began.elapsed().as_secs_f32() > LONG_ENOUGH) {
+                full = true;
+                found.turn = (first + step) % bodies.len();
+                if first + step >= bodies.len() {
+                    (found.a_turn, found.all_at) = (clock - found.all_at, clock);
+                }
+            }
+            // Watched is who was looked at closely, and nobody else.
+            if full || found.seen.len() >= 3000 && !found.seen.contains_key(&body.who) {
+                continue;
+            }
+            let mut seen = found.seen.get(&body.who).copied().unwrap_or(Seen::new(clock, feet_at, tall));
+            let (gone, took) = ((feet_at - seen.at).xz().length(), clock - seen.until);
+            (seen.until, seen.at, seen.looks) = (clock, feet_at, seen.looks + 1);
+            seen.height = (seen.height.0.min(feet_at.y), seen.height.1.max(feet_at.y));
+            if !body.laid {
+                found.seen.insert(body.who, seen);
+            }
+            if act == Some(DexAct::Down) && !body.laid {
+                continue;
+            }
+            let sits = act == Some(DexAct::Sit);
+            let hips = bones.as_ref().and_then(|bones| bones.hips).and_then(|bone| at(self, bone)).unwrap_or(feet_at + Vec3::Y * tall * 0.5);
+            let chest = bones.as_ref().and_then(|bones| bones.chest).and_then(|bone| at(self, bone));
+            let mut earth = None;
+            if let Some((head, chest)) = head.zip(chest) {
+                // A little above the joint, where the face is, but below any hat.
+                let face = head + (head - chest).normalize_or_zero() * tall * 0.04;
+                let mut inside = self.space.cut(if sits { chest } else { hips }, face)
+                    .map(|(thing, at)| (if sits || at.distance(face) < at.distance(chest) { "head" } else { "chest" }, thing, at));
+                if let Some((_, Thing::Ground, at)) = inside {
+                    // Up to the chest in the ground is too deep, and no table he leans over.
+                    (earth, inside) = (Some(at.y).filter(|_| !body.laid), None);
+                } else if inside.is_none() && !body.laid && seen.looks % 4 == 1 {
+                    inside = self.space.closed_in(face).map(|thing| ("whole", thing, face));
+                }
+                match inside.filter(|(_, thing, _)| !(body.laid && thing.is_bed())) {
+                    Some((part, thing, _)) => found.note(body.who, "inside", clock, if part == "chest" { 1.0 } else { 2.0 }, || {
+                        let mut told = tell("inside", json!({ "part": part, "thing": thing.name(), "thing_role": thing.role() }));
+                        if let Some(why) = thing.holds_him().filter(|_| part == "chest") {
+                            told["maybe"] = why.into();
+                        }
+                        told
+                    }),
+                    // Whether he is closed in is only asked now and then: until then it stays as it was.
+                    None if seen.looks % 4 == 1 || !found.wrong.get(&(body.who, "inside")).is_some_and(|one| one.told["part"] == "whole") => found.right(body.who, "inside"),
+                    None => {}
+                }
+                if body.laid {
+                    found.put_aside(body.who, "laid down by the game itself");
+                    continue;
+                }
+                // Something small that goes through the head, such as a card on its way to the hand.
+                let (ahead, right) = (body.place.rotation() * Vec3::Z, body.place.rotation() * Vec3::X);
+                let across = (ahead + right).normalize_or_zero() * tall * 0.055;
+                match self.space.between(face - across, face + across, Look::Through).filter(|(thing, _)| *thing != Thing::Ground) {
+                    Some((thing, _)) => found.note(body.who, HEAD, clock, 1.0, || {
+                        tell(HEAD, json!({ "thing": thing.name(), "thing_role": thing.role() })) }),
+                    None => found.right(body.who, HEAD),
+                }
+                let bones = bones.as_ref();
+                let arms: Vec<(Vec3, Vec3)> = bones.map(|bones| bones.arms.iter()
+                    .filter_map(|(shoulder, hand)| Some((at(self, *shoulder)?, at(self, *hand)?))).collect()).unwrap_or_default();
+                if calm && arms_are_out(&arms, right) {
+                    found.note(body.who, "stiff arms", clock, 1.0, || tell("stiff arms", json!({})));
+                } else {
+                    found.right(body.who, "stiff arms");
+                }
+                let away = bones.and_then(|bones| Some(turned(bones.neck?, turn(self, bones.chest?)?, turn(self, bones.head)?))).unwrap_or(0.0);
+                if calm && away > 1.95 {
+                    found.note(body.who, "head turned", clock, away, || tell("head turned", json!({ "degrees": away.to_degrees().round() })));
+                } else {
+                    found.right(body.who, "head turned");
+                }
+            } else if body.laid {
+                found.put_aside(body.who, "laid down by the game itself");
+                continue;
+            }
+            if body.place.up().y <= 0.8 {
+                continue;
+            }
+            if sits {
+                // A cat sits on the ground. Only of a person the host knows where his hips are.
+                if bones.as_ref().and_then(|bones| bones.hips).is_none() || body.aloft {
+                    continue;
+                }
+                let own: Vec<Entity> = self.children.iter_descendants(body.who).collect();
+                let Some(gap) = self.space.seat(hips, feet_at, tall, &own) else { continue; };
+                if gap > (SEAT * tall).max(0.2) {
+                    found.note(body.who, "no seat", clock, gap, || tell("no seat", json!({ "metres": (gap * 100.0).round() / 100.0 })));
+                } else {
+                    found.right(body.who, "no seat");
+                }
+                continue;
+            }
+            if body.aloft {
+                continue;
+            }
+            // What is below him: a floor, a step, the ground. Whoever is under the ground has it above him.
+            let below = match earth {
+                Some(top) => Some((Thing::Ground, top)),
+                None => self.space.between(hips, hips - Vec3::Y * FAR, Look::Floor)
+                    .or_else(|| self.space.between(hips + Vec3::Y * FAR, hips, Look::Ground)).map(|(thing, at)| (thing, at.y)),
+            };
+            let Some((thing, floor)) = below else {
+                found.seen.remove(&body.who);
+                found.put_aside(body.who, "where the game has no ground that can be measured");
+                continue;
+            };
+            let walks = matches!(playing, Some(1 | 3));
+            let feet = bones.as_ref().map(|bones| bones.feet.iter().filter_map(|bone| at(self, *bone)).map(|at| at.y).fold(f32::MAX, f32::min))
+                .filter(|low| *low < f32::MAX).unwrap_or(feet_at.y + tall * 0.035) - tall * 0.035;
+            // Who walks lifts his feet, so his place counts.
+            let (deep, high) = ((floor - feet) / tall, (if walks { feet_at.y } else { feet } - floor) / tall);
+            seen.over = (seen.over.0.min(feet_at.y - floor), seen.over.1.max(feet_at.y - floor));
+            let metres = |part: f32| json!({ "metres": ((part * tall) * 100.0).round() / 100.0, "thing": thing.name(), "thing_role": thing.role() });
+            let leaves = matches!(thing, Thing::Model(index) if MODELS[index].kind == "nature");
+            let sunk = deep > DEEP.max(SEEN / tall) && !leaves && (!walks || thing == Thing::Ground);
+            // Water and glass both let one look through. He stands on the glass, and he wades in the water.
+            let floats = high > HIGH.max(SEEN / tall) && !(walks && model.moves == "hop") && !self.space.between(hips, hips - Vec3::Y * tall, Look::Glass)
+                .is_some_and(|(_, at)| (at.y - feet).abs() < SEEN.max(HIGH * tall));
+            seen.wet = seen.wet || (sunk || floats) && self.space.is_wet(hips);
+            found.seen.insert(body.who, seen);
+            if sunk {
+                found.note(body.who, "sunk", clock, deep, || tell("sunk", metres(deep)));
+            } else {
+                found.right(body.who, "sunk");
+            }
+            if floats {
+                found.note(body.who, "floats", clock, high, || tell("floats", metres(high)));
+            } else {
+                found.right(body.who, "floats");
+            }
+            // The game carries him along, and his legs stand still. On something that drives he may.
+            let speed = if took > 0.05 { gone / took } else { 0.0 };
+            if (GLIDES..25.0).contains(&speed) && matches!(playing, Some(0 | 6)) && model.clips.is_some() && thing == Thing::Ground && !floats && !sunk
+                && !act.is_some_and(is_low) {
+                found.note(body.who, "glides", clock, speed, || tell("glides", json!({ "speed": (speed * 10.0).round() / 10.0 })));
+            } else {
+                found.right(body.who, "glides");
+            }
+        }
+        if !full {
+            (found.turn, found.a_turn, found.all_at) = (0, 0.0, clock);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::scene::DexClips;
+
+    fn person(every: &'static [(&'static str, usize, f32, f32)], poses: &'static [(f32, f32)]) -> DexModel {
+        DexModel {
+            role: "neighbour", name: "Neighbour", kind: "character", height: 1.8, width: 0.6, length: 0.6, animated: true, path: "", texture: "",
+            far: 0, far_points: 0, materials: &[], look_of: "neighbour", used: "", map: "", moves: "walk", armed: false,
+            clips: Some(DexClips { count: every.len(), idle: 0, walk: 0, run: 0, attack: 0, attack_seconds: 1.0, every, head: 1.56, poses }),
+        }
+    }
+
+    const CLIPS: &[(&str, usize, f32, f32)] = &[("idle", 0, 2.0, 0.0), ("work", 1, 5.0, 0.0), ("work-high", 2, 2.0, 0.0), ("dig", 3, 5.0, 0.0)];
+
+    #[test]
+    fn nobody_kneels_to_sort_his_cards_and_nobody_digs_upright() {
+        let today = person(CLIPS, &[(1.0, 0.51), (0.94, 0.6), (0.99, 0.77), (0.56, 0.3)]);
+        assert!(suits(&today, "work", Some(DexAct::Work)) && !suits(&today, "dig", Some(DexAct::Work)));
+        assert!(suits(&today, "dig", Some(DexAct::Dig)) && !suits(&today, "work", Some(DexAct::Dig)));
+        assert!(suits(&today, "dig", Some(DexAct::Sit)) && !suits(&today, "dig", None));
+        // Brought in before today: its "work" is somebody on his knees.
+        let before = person(&CLIPS[..2], &[(1.0, 0.51), (0.53, 0.28)]);
+        assert!(!suits(&before, "work", Some(DexAct::Work)) && suits(&before, "work", Some(DexAct::Dig)));
+        // Nobody measured it: as ever.
+        assert!(suits(&person(CLIPS, &[]), "work", Some(DexAct::Work)));
+    }
+
+    #[test]
+    fn the_hands_are_over_the_table() {
+        let model = person(CLIPS, &[(1.0, 0.51), (0.94, 0.6), (0.99, 0.77), (0.56, 0.3)]);
+        let names = ["work", "work-high", "dig"];
+        assert_eq!(at_the_bench(&model, &names, 0.75, 1.0), Some("work"));
+        // A child at the same table has his hands before his chest, and at a wall there is no top.
+        assert_eq!(at_the_bench(&model, &names, 0.75, 0.7), Some("work-high"));
+        assert_eq!(at_the_bench(&model, &names, 1.5, 1.0), Some("work-high"));
+        assert_eq!(at_the_bench(&model, &names, 0.0, 1.0), Some("work"));
+        assert_eq!(at_the_bench(&person(CLIPS, &[]), &names, 0.75, 1.0), None);
+    }
+
+    #[test]
+    fn a_table_holds_him_until_he_goes() {
+        let bench = Bench { stands: true, top: 0.75, table: true, at: Vec3::X, again: 0.0, looks: 0 };
+        assert!(bench.holds(Vec3::new(1.2, 0.0, 0.1)) && !bench.holds(Vec3::ZERO));
+        assert!(!Bench { stands: false, ..bench }.holds(Vec3::X));
+        // Dig at a table: he sorts his cards, and does not put his head through it.
+        assert_eq!(act_here(Some(DexAct::Dig), Some(&bench), Vec3::X), Some(DexAct::Work));
+        assert_eq!(act_here(Some(DexAct::Dig), Some(&Bench { table: false, ..bench }), Vec3::X), Some(DexAct::Dig));
+        assert_eq!(act_here(Some(DexAct::Dig), Some(&bench), Vec3::ZERO), Some(DexAct::Dig), "he has gone on to the field");
+        assert_eq!(act_here(Some(DexAct::Dig), None, Vec3::X), Some(DexAct::Dig));
+        assert_eq!(act_here(Some(DexAct::Work), None, Vec3::X), Some(DexAct::Dig));
+        assert_eq!(act_here(Some(DexAct::Sit), Some(&bench), Vec3::X), Some(DexAct::Sit));
+    }
+
+    #[test]
+    fn a_moment_is_no_fault_and_coming_back_to_it_is_one_thing() {
+        let mut found = Bodies::default();
+        let who = Entity::PLACEHOLDER;
+        let told = || json!({ "who": "Nell" });
+        found.note(who, "bent", 1.0, 0.3, told);
+        found.note(who, "bent", 1.5, 0.4, told);
+        assert_eq!(found.tell()["wrong"], json!([]));
+        found.clock = 2.0;
+        found.right(who, "bent");
+        found.note(who, "bent", 4.0, 0.2, told);
+        assert_eq!(found.tell()["wrong"][0]["seconds"], 3.0);
+        // Long after it is another time.
+        found.note(who, "bent", 60.0, 0.2, told);
+        found.note(who, "bent", 60.5, 0.2, told);
+        assert_eq!(found.tell()["wrong"][0]["seconds"], 3.0);
+        assert_eq!(found.tell()["wrong"][0]["all"], 3.0, "half a second, the two before the third look, and half a second");
+        // Past one table after the other: hardly ever wrong, so nothing is said.
+        let mut found = Bodies::default();
+        for look in 0..12 {
+            found.clock = look as f32 * 0.5;
+            if look % 4 == 0 { found.note(who, "inside", look as f32 * 0.5, 1.0, told) } else { found.right(who, "inside") }
+        }
+        assert_eq!(found.tell()["wrong"], json!([]));
+    }
+
+    #[test]
+    fn two_seconds_at_every_turn_are_told_however_long_the_others_take() {
+        let (who, told) = (Entity::PLACEHOLDER, || json!({ "who": "Nell" }));
+        let mut found = Bodies::default();
+        // She is bent for a second and a half, and then seven seconds long she is not.
+        for turn in 0..5 {
+            for look in 0..17 {
+                let clock = turn as f32 * 8.5 + look as f32 * 0.5;
+                found.clock = clock;
+                if look < 4 { found.note(who, "bent", clock, 0.4, told) } else { found.right(who, "bent") }
+            }
+            assert_eq!(found.tell()["wrong"].as_array().map(Vec::len), Some(usize::from(turn >= 2)), "after turn {turn}");
+        }
+        let one = &found.tell()["wrong"][0];
+        assert_eq!((one["goes"].as_u64(), one["seconds"].as_f64(), one["all"].as_f64()), (Some(5), Some(1.5), Some(9.5)));
+    }
+
+    #[test]
+    fn who_is_lifted_by_the_game_may_be_meant_and_who_was_set_down_wrong_is_not() {
+        let mut seen = Seen::new(0.0, Vec3::Y * 2.0, 1.8);
+        (seen.height, seen.over) = ((2.0, 2.0), (2.0, 2.0));
+        assert_eq!(seen.meant(), None, "he hangs there and nothing moves him");
+        (seen.height, seen.over) = ((2.0, 9.0), (0.5, 0.5));
+        assert_eq!(seen.meant(), None, "he follows the hills, half a metre over them");
+        (seen.height, seen.over) = ((2.0, 2.0), (0.0, 4.0));
+        assert_eq!(seen.meant(), None, "the ground falls away under him, and he does not follow it");
+        (seen.height, seen.over) = ((0.0, 2.3), (0.0, 2.3));
+        assert!(seen.meant().is_some(), "a jump, a rope, a pair of wings");
+        assert!(Seen { wet: true, ..Seen::new(0.0, Vec3::ZERO, 1.8) }.meant().is_some());
+        // And it is told beside the fact, for the one who judges.
+        let (mut found, who) = (Bodies::default(), Entity::PLACEHOLDER);
+        found.seen.insert(who, seen);
+        for look in 0..6 {
+            found.note(who, "floats", look as f32 * 0.5, 1.0, || json!({ "who": "Hero" }));
+            found.note(who, "bent", look as f32 * 0.5, 1.0, || json!({ "who": "Hero", "what": "bent" }));
+        }
+        let told = found.tell();
+        let rows = told["wrong"].as_array().expect("rows");
+        assert_eq!(rows.iter().filter(|row| row["maybe"].is_string()).count(), 1);
+    }
+
+    #[test]
+    fn who_was_not_judged_is_counted() {
+        let (mut found, one) = (Bodies::default(), Entity::PLACEHOLDER);
+        found.put_aside(one, "on something that carries them");
+        assert_eq!(found.tell()["aside"]["on something that carries them"], 1);
+        found.seen.insert(one, Seen::new(0.0, Vec3::ZERO, 1.8));
+        assert_eq!(found.tell()["aside"], json!({}));
+    }
+
+    #[test]
+    fn a_figure_out_of_its_box_and_a_head_back_to_front() {
+        let out = [(Vec3::new(0.2, 1.4, 0.0), Vec3::new(0.75, 1.42, 0.0)), (Vec3::new(-0.2, 1.4, 0.0), Vec3::new(-0.75, 1.42, 0.0))];
+        assert!(arms_are_out(&out, Vec3::X));
+        assert!(!arms_are_out(&out, Vec3::Z), "arms stretched out to the front carry something");
+        let down = [(out[0].0, Vec3::new(0.3, 0.9, 0.1)), (out[1].0, Vec3::new(-0.3, 0.9, 0.1))];
+        assert!(!arms_are_out(&down, Vec3::X) && !arms_are_out(&out[..1], Vec3::X));
+        let neck = Quat::from_rotation_x(0.3);
+        let chest = Quat::from_rotation_y(1.0);
+        assert!(turned(neck, chest, chest * neck) < 0.01);
+        assert!(turned(neck, chest, chest * Quat::from_rotation_y(1.2) * neck) < 1.95, "a look over the shoulder");
+        assert!(turned(neck, chest, chest * Quat::from_rotation_y(3.0) * neck) > 1.95);
+    }
+
+    #[test]
+    fn a_table_is_flat_and_a_furrow_is_none() {
+        assert!(is_table(&[0.75, 0.75, 0.76], 1.8) && is_table(&[1.1, 0.75, 0.75], 1.8));
+        assert!(!is_table(&[], 1.8) && !is_table(&[0.75], 1.8), "a fence");
+        assert!(!is_table(&[0.6, 0.8, 1.1], 1.8), "a heap of earth");
+        assert!(!is_table(&[1.5, 1.5, 1.5], 1.8), "a wall");
+    }
+
+    /// A little world of blocks for the lines.
+    fn blocks(all: &[(Vec3, Vec3, bool)]) -> World {
+        bevy::tasks::ComputeTaskPool::get_or_init(bevy::tasks::TaskPool::default);
+        let mut world = World::new();
+        world.init_resource::<Assets<Mesh>>();
+        world.init_resource::<Assets<StandardMaterial>>();
+        for (size, at, firm) in all {
+            let mesh = world.resource_mut::<Assets<Mesh>>().add(Cuboid::from_size(*size));
+            let paint = StandardMaterial { alpha_mode: if *firm { AlphaMode::Opaque } else { AlphaMode::Blend }, ..default() };
+            let paint = world.resource_mut::<Assets<StandardMaterial>>().add(paint);
+            world.spawn((Mesh3d(mesh), MeshMaterial3d(paint), GlobalTransform::from_translation(*at), Visibility::Visible, InheritedVisibility::VISIBLE,
+                         Aabb::from_min_max(-*size / 2.0, *size / 2.0)));
+        }
+        world
+    }
+
+    #[test]
+    fn glass_carries_water_is_seen_and_a_block_hides_nobody() {
+        let ground = (Vec3::new(80.0, 0.2, 80.0), Vec3::Y * -0.1, true);
+        let mut world = blocks(&[ground, (Vec3::new(1.4, 2.6, 1.4), Vec3::new(10.0, 1.3, 0.0), true), (Vec3::new(2.0, 0.05, 2.0), Vec3::new(20.0, 1.0, 0.0), false),
+                                 (Vec3::new(4.0, 0.02, 4.0), Vec3::new(30.0, 0.0, 0.0), false), (Vec3::new(1.6, 0.45, 0.5), Vec3::new(-10.0, 0.225, 0.0), true)]);
+        let bench: Vec<Entity> = world.query::<(Entity, &GlobalTransform)>().iter(&world).filter(|(_, place)| place.translation().x == -10.0).map(|one| one.0).collect();
+        let mut state = bevy::ecs::system::SystemState::<Space>::new(&mut world);
+        let mut space = state.get_mut(&mut world).expect("the lines");
+        let below = |space: &mut Space, at: Vec3| space.between(at, at - Vec3::Y * FAR, Look::Floor);
+        // Seven metres up there is still ground below, and the glass is a floor though nobody is cut by it. Whoever wades stands on the ground.
+        assert_eq!(below(&mut space, Vec3::new(0.0, 8.0, 0.0)).map(|hit| hit.0), Some(Thing::Ground));
+        assert!(space.between(Vec3::new(20.0, 2.0, 0.0), Vec3::new(20.0, 0.1, 0.0), Look::Glass).is_some_and(|hit| hit.1.y > 1.0));
+        assert!(below(&mut space, Vec3::new(20.0, 2.0, 0.0)).is_some_and(|hit| hit.1.y.abs() < 0.01));
+        assert_eq!(space.cut(Vec3::new(20.0, 0.5, 0.0), Vec3::new(20.0, 1.5, 0.0)), None);
+        // Under the ground there is nothing below, but the ground is over him.
+        assert_eq!(below(&mut space, Vec3::new(0.0, -1.2, 0.0)), None);
+        assert!(space.between(Vec3::Y * FAR, Vec3::new(0.0, -1.2, 0.0), Look::Ground).is_some_and(|hit| hit.1.y.abs() < 0.01));
+        // Wholly inside of a block no side of it cuts him.
+        let inside = Vec3::new(10.0, 1.6, 0.0);
+        assert_eq!(space.cut(inside - Vec3::Y * 0.6, inside), None);
+        assert_eq!(space.closed_in(inside), Some(Thing::Made));
+        assert_eq!(space.closed_in(inside + Vec3::X * 1.5), None, "beside it");
+        assert_eq!(space.closed_in(Vec3::new(0.0, 1.6, 0.0)), None);
+        // Water one can see through, over somebody or up to his chest.
+        assert!(space.is_wet(Vec3::new(30.0, -0.3, 0.0)) && !space.is_wet(Vec3::new(0.0, -0.3, 0.0)));
+        // The place of the figure is on the bench, its hips come down behind it.
+        assert!(space.seat(Vec3::new(-10.0, 0.5, -0.5), Vec3::X * -10.0, 1.8, &[]).is_some_and(|gap| gap < 0.1));
+        assert!(space.seat(Vec3::new(0.0, 0.5, -0.5), Vec3::ZERO, 1.8, &[]).is_some_and(|gap| gap > 0.4));
+        // Nobody sits on himself.
+        assert_eq!(bench.len(), 1);
+        assert!(space.seat(Vec3::new(-10.0, 0.5, -0.5), Vec3::X * -10.0, 1.8, &bench).is_some_and(|gap| gap > 0.4));
+        assert!(Thing::Made.holds_him().is_some() && Thing::Ground.holds_him().is_none());
+    }
+}

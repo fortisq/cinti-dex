@@ -1,0 +1,290 @@
+//! The test door: GET /state tells what happens, GET /sounds what was heard, POST /act does
+//! something, and GET /handled says up to which action the told state shows what came of it. Local only.
+
+use std::io::{Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::Duration;
+
+pub struct Bridge {
+    state: Arc<Mutex<Shared>>,
+    pub port: u16,
+}
+
+/// So many pictures after an action was handed to the game, its state shows what came of it: the code of the game may
+/// listen before the host, pass it on, and report at the picture after that. Pictures and not seconds, because a paused
+/// game has no time and a slow one needs more of it.
+const SETTLE_FRAMES: u64 = 3;
+
+#[derive(Default)]
+struct Shared {
+    actions: Vec<String>,
+    snapshot: String,
+    sounds: String,
+    /// Pictures the game has drawn.
+    frames: u64,
+    /// Actions that were taken in, numbered from 1.
+    accepted: u64,
+    /// The told state shows what came of the actions up to this one.
+    handled: u64,
+    /// Handed to the game at this picture, up to this number.
+    settling: Vec<(u64, u64)>,
+    /// Handed to the game, and its code has not taken them yet.
+    left: Vec<String>,
+}
+
+impl Shared {
+    /// The number of a new action, or nothing when too many are waiting.
+    fn accept(&mut self, action: &str) -> Option<u64> {
+        if self.actions.len() >= 128 {
+            return None;
+        }
+        self.actions.push(action.to_string());
+        self.accepted += 1;
+        Some(self.accepted)
+    }
+
+    fn settled(&self) -> bool {
+        self.settling.first().is_some_and(|(frame, _)| frame + SETTLE_FRAMES <= self.frames)
+    }
+}
+
+impl Bridge {
+    pub fn start(port: u16) -> Option<Bridge> {
+        let listener = TcpListener::bind(("127.0.0.1", port)).ok()?;
+        let state = Arc::new(Mutex::new(Shared {
+            snapshot: String::from("{\"ready\":false}"),
+            sounds: String::from("{}"),
+            ..Default::default()
+        }));
+        let shared = state.clone();
+        thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                handle(stream, &shared);
+            }
+        });
+        Some(Bridge { state, port })
+    }
+
+    /// What the testers want, once in every picture.
+    pub fn drain_actions(&self) -> Vec<String> {
+        let mut shared = self.state.lock().unwrap();
+        shared.frames += 1;
+        if !shared.actions.is_empty() {
+            let handed = (shared.frames, shared.accepted);
+            shared.settling.push(handed);
+        }
+        std::mem::take(&mut shared.actions)
+    }
+
+    /// An action has had its pictures, and the state that is told is still an older one.
+    pub fn settled(&self) -> bool {
+        self.state.lock().is_ok_and(|shared| shared.settled())
+    }
+
+    pub fn set_snapshot(&self, snapshot: String) {
+        if let Ok(mut shared) = self.state.lock() {
+            shared.snapshot = snapshot;
+            while shared.settled() {
+                shared.handled = shared.settling.remove(0).1;
+            }
+        }
+    }
+
+    /// The actions that wait in the inbox of the game.
+    pub fn set_left(&self, left: &[String]) {
+        if let Ok(mut shared) = self.state.lock() {
+            shared.left = left.iter().take(32).cloned().collect();
+        }
+    }
+}
+
+impl Bridge {
+    pub fn set_sounds(&self, sounds: String) {
+        if let Ok(mut shared) = self.state.lock() {
+            shared.sounds = sounds;
+        }
+    }
+}
+
+fn reply(stream: &mut TcpStream, status: &str, body: &str) {
+    let response = format!(
+        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    let _ = stream.write_all(response.as_bytes());
+    let _ = stream.flush();
+}
+
+fn read_request(stream: &mut TcpStream) -> String {
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
+    let mut data: Vec<u8> = Vec::new();
+    let mut buffer = [0u8; 4096];
+    loop {
+        match stream.read(&mut buffer) {
+            Ok(0) => break,
+            Ok(read) => {
+                data.extend_from_slice(&buffer[..read]);
+                let Some(split) = data.windows(4).position(|win| win == b"\r\n\r\n") else {
+                    if data.len() > 64 * 1024 {
+                        break;
+                    }
+                    continue;
+                };
+                let headers = String::from_utf8_lossy(&data[..split]).to_string();
+                let length = headers
+                    .lines()
+                    .find_map(|line| {
+                        let (name, value) = line.split_once(':')?;
+                        if name.eq_ignore_ascii_case("content-length") {
+                            value.trim().parse::<usize>().ok()
+                        } else {
+                            None
+                        }
+                    })
+                    .unwrap_or(0);
+                if data.len() >= split + 4 + length {
+                    break;
+                }
+                if data.len() > 1024 * 1024 {
+                    break;
+                }
+            }
+            Err(_) => break,
+        }
+    }
+    String::from_utf8_lossy(&data).to_string()
+}
+
+fn action_from_body(body: &str) -> Option<String> {
+    let body: serde_json::Value = serde_json::from_str(body).ok()?;
+    let action = body.get("action")?.as_str()?.trim();
+    (!action.is_empty()).then(|| action.to_string())
+}
+
+fn handle(mut stream: TcpStream, shared: &Arc<Mutex<Shared>>) {
+    let request = read_request(&mut stream);
+    let line = request.lines().next().unwrap_or("");
+    let mut parts = line.split_whitespace();
+    let method = parts.next().unwrap_or("");
+    let path = parts.next().unwrap_or("").split('?').next().unwrap_or("");
+    match (method, path) {
+        ("GET", "/state") => {
+            let snapshot = shared
+                .lock()
+                .map(|value| value.snapshot.clone())
+                .unwrap_or_else(|_| String::from("{\"ready\":false}"));
+            reply(&mut stream, "200 OK", &snapshot);
+        }
+        ("GET", "/sounds") => {
+            let sounds = shared.lock().map(|value| value.sounds.clone()).unwrap_or_default();
+            reply(&mut stream, "200 OK", &sounds);
+        }
+        ("GET", "/handled") => {
+            let told = shared.lock().map(|value| serde_json::json!({
+                "frames": value.frames, "accepted": value.accepted, "handled": value.handled,
+                "left": value.left,
+            }).to_string()).unwrap_or_else(|_| String::from("{}"));
+            reply(&mut stream, "200 OK", &told);
+        }
+        ("GET", "/census") => reply(&mut stream, "200 OK", &crate::census::told()),
+        ("GET", "/program") => reply(&mut stream, "200 OK", &crate::program::told()),
+        ("GET", "/maps") => reply(&mut stream, "200 OK", &crate::census::maps()),
+        ("GET", "/health") => {
+            reply(&mut stream, "200 OK", "{\"ok\":true,\"ready\":true}");
+        }
+        ("POST", "/act") => {
+            let body = request.split_once("\r\n\r\n").map(|parts| parts.1).unwrap_or("");
+            let action = action_from_body(body);
+            if let Some(no) = action.as_deref().and_then(|action| crate::census::refuses(action).or_else(|| crate::flow::refuses(action))) {
+                reply(&mut stream, "200 OK", &no);
+            } else if let Some(action) = action {
+                let number = shared.lock().ok().and_then(|mut value| value.accept(&action));
+                reply(
+                    &mut stream,
+                    "200 OK",
+                    &serde_json::json!({"ok": number.is_some(), "action": action, "number": number})
+                        .to_string(),
+                );
+            } else {
+                reply(
+                    &mut stream,
+                    "400 Bad Request",
+                    "{\"ok\":false,\"error\":\"missing action\"}",
+                );
+            }
+        }
+        ("OPTIONS", _) => {
+            let _ = stream.write_all(
+                b"HTTP/1.1 204 No Content\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: GET,POST,OPTIONS\r\nAccess-Control-Allow-Headers: Content-Type\r\nConnection: close\r\n\r\n",
+            );
+        }
+        _ => reply(&mut stream, "404 Not Found", "{\"ok\":false,\"error\":\"not found\"}"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// One picture of a game that handles what it gets, and tells its state in `every` so many of them.
+    fn picture(bridge: &Bridge, tell: bool) -> Vec<String> {
+        let actions = bridge.drain_actions();
+        if tell || bridge.settled() {
+            bridge.set_snapshot("{}".into());
+        }
+        actions
+    }
+
+    #[test]
+    fn an_action_counts_as_handled_when_the_told_state_shows_it() {
+        let bridge = Bridge { state: Arc::new(Mutex::new(Shared::default())), port: 0 };
+        let handled = || bridge.state.lock().unwrap().handled;
+        assert_eq!(bridge.state.lock().unwrap().accept("resume"), Some(1));
+        assert_eq!(picture(&bridge, true), ["resume"]);
+        assert_eq!(handled(), 0, "the game has not even seen it");
+        for _ in 1..SETTLE_FRAMES {
+            picture(&bridge, true);
+        }
+        assert_eq!((handled(), bridge.settled()), (0, false));
+        picture(&bridge, false);
+        assert_eq!(handled(), 1, "it is told at once and not when the next report is due");
+        // Two at once are done together, and one that came later is not done with them.
+        bridge.state.lock().unwrap().accept("one");
+        assert_eq!(bridge.state.lock().unwrap().accept("two"), Some(3));
+        picture(&bridge, false);
+        bridge.state.lock().unwrap().accept("three");
+        for _ in 0..SETTLE_FRAMES {
+            picture(&bridge, false);
+        }
+        assert_eq!(handled(), 3);
+        picture(&bridge, false);
+        assert_eq!(handled(), 4);
+    }
+
+    #[test]
+    fn too_many_actions_are_refused_and_not_lost_in_silence() {
+        let mut shared = Shared::default();
+        assert!((0..128).all(|_| shared.accept("go").is_some()));
+        assert_eq!((shared.accept("go"), shared.accepted), (None, 128));
+    }
+
+    #[test]
+    fn parses_action_from_json_body() {
+        let body = r#"{"action":"approach","request_id":"bridge-7"}"#;
+        assert_eq!(action_from_body(body).as_deref(), Some("approach"));
+    }
+
+    #[test]
+    fn parses_restart_action() {
+        let body = r#"{"action":"restart"}"#;
+        assert_eq!(action_from_body(body).as_deref(), Some("restart"));
+    }
+
+    #[test]
+    fn rejects_body_without_action() {
+        assert_eq!(action_from_body(r#"{"quest":1}"#), None);
+        assert_eq!(action_from_body(""), None);
+    }
+}

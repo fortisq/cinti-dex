@@ -1,0 +1,243 @@
+//! Lightning, poison, holy light and shadow: short effects for spells, storms and curses.
+//! `burst(commands, "lightning", place, 4.0)`. They are made of the pictures fx.rs has.
+
+use super::*;
+
+/// The kinds of this file and the words for them that mean nothing else.
+pub const WORDS: [(&str, &[&str]); 4] = [
+    ("lightning", &["lightning", "thunder", "zap"]),
+    ("poison", &["poison", "toxic", "venom", "acid", "plague"]),
+    ("holy", &["holy", "divine", "angel", "sacred"]),
+    ("shadow", &["shadow", "curse", "void", "necro"]),
+];
+
+const POISON: Vec3 = Vec3::new(0.15, 0.27, 0.050);
+const SHADOW: Vec3 = Vec3::new(0.026, 0.014, 0.045);
+//[plain]
+// The colours of a drawn world are strong: between its meadows the two above are only dark lumps.
+/// The outer clouds of a spell, and how strongly a cloud shines by itself.
+const POISON_RIM: Vec3 = Vec3::new(0.50, 0.86, 0.050);
+const SHADOW_RIM: Vec3 = Vec3::new(0.20, 0.060, 0.42);
+//[end]
+
+/// False when the kind belongs to another file.
+pub fn make(fx: &mut Fx, kind: &str, place: Vec3, floor: f32, size: f32, low: bool) -> bool {
+    let foot = if low { place.with_y(floor) } else { place };
+    match kind {
+        "lightning" => lightning(fx, foot, floor, size, low),
+        "poison" => poison(fx, place, floor, size, low),
+        "holy" => holy(fx, foot, floor, size, low),
+        "shadow" => shadow(fx, place, floor, size, low),
+        _ => return false,
+    }
+    true
+}
+
+/// A little of it, for what goes on (`DexEmitter`). False when the kind belongs to another file.
+pub fn drip(fx: &mut Fx, kind: &str, place: Vec3, floor: f32, size: f32) -> bool {
+    match kind {
+        "lightning" => {
+            // A short spark that jumps to somewhere beside it.
+            let goal = place + fx.somewhere(0.0) * size * 0.5;
+            bolt(fx, place, goal, size * 0.012, 0.09);
+            fx.add_lamp(place, Color::srgb(0.70, 0.82, 1.0), size * size * 40_000.0, 0.10, false);
+        }
+        "poison" => {
+            let way = fx.sideways();
+            fume(fx, place + way * size * 0.2, way * 0.25 + Vec3::Y * 0.2, size * 0.22, 2.4, POISON.extend(0.5), floor);
+            bubbles(fx, place, floor, size, 2);
+        }
+        "holy" => glitter(fx, place, floor, size, 2, Vec3::new(3.8, 3.0, 1.3)),
+        "shadow" => {
+            let way = fx.sideways();
+            fume(fx, place + way * size * 0.3, Vec3::Y * 0.5 - way * 0.3, size * 0.20, 1.8, SHADOW.extend(0.8), floor);
+        }
+        _ => return false,
+    }
+    true
+}
+
+/// A soft cloud of one colour: filmed smoke where a game has it.
+fn fume(fx: &mut Fx, place: Vec3, speed: Vec3, size: f32, life: f32, color: Vec4, floor: f32) {
+    //[real]
+    if real::fume(fx, place, speed, size, life, color, floor) {
+        return;
+    }
+    //[end]
+    puffs(fx, place, speed, size, 2.4, life, color, 0.0, floor);
+}
+
+/// A jagged line of light from one place to another.
+fn bolt(fx: &mut Fx, from: Vec3, to: Vec3, wide: f32, life: f32) {
+    const PIECES: usize = 9;
+    let long = from.distance(to);
+    let mut last = from;
+    for number in 1..=PIECES {
+        let part = number as f32 / PIECES as f32;
+        let off = if number == PIECES { Vec3::ZERO } else { fx.somewhere(0.0) * long * 0.055 };
+        let next = from.lerp(to, part) + off;
+        let (middle, way, half) = ((last + next) * 0.5, (next - last).normalize_or(Vec3::Y), last.distance(next) * 0.88);
+        for (times, color) in [(1.0, Vec4::new(7.0, 9.0, 14.0, 1.0)), (5.0, Vec4::new(0.40, 0.75, 2.3, 0.8))] {
+            let across = (wide * times).min(half);
+            fx.add(Particle { place: middle, speed: way * 0.001, life, from_size: across, to_size: across * 0.7, layer: SOFT,
+                              paint: GLOW, stands: ALONG, long: half / across, color, drag: 0.0, arrive: 0.0, leave: 0.45,
+                              ..default() });
+        }
+        last = next;
+    }
+}
+
+fn lightning(fx: &mut Fx, foot: Vec3, floor: f32, size: f32, low: bool) {
+    let high = (size * 3.2).clamp(2.0, 60.0);
+    let from = foot + Vec3::Y * high + fx.sideways() * high * fx.between(0.08, 0.26);
+    let wide = (size * 0.018).clamp(0.012, 0.16);
+    // It strikes twice on nearly the same way, and one arm of it ends in the air.
+    bolt(fx, from, foot, wide, 0.13);
+    bolt(fx, from, foot, wide * 0.6, 0.30);
+    let fork = from.lerp(foot, 0.45);
+    let arm = fork + (fx.sideways() * 0.8 - Vec3::Y) * high * 0.24;
+    bolt(fx, fork, arm, wide * 0.45, 0.16);
+    let (angle, middle) = (fx.turn(), foot + Vec3::Y * size * 0.06);
+    fx.add(Particle { place: middle, life: 0.12, from_size: size * 0.32, to_size: size * 0.50, angle, layer: FLASH,
+                      paint: GLOW, color: Vec4::new(5.0, 6.6, 10.0, 1.0), arrive: 0.0, floor, ..default() });
+    for _ in 0..fx.many(18, foot, size) {
+        let speed = fx.somewhere(0.7) * fx.between(2.0, 6.5) * size.sqrt();
+        let (life, big) = (fx.between(0.18, 0.55), fx.between(0.010, 0.020) * size.sqrt() * 1.4);
+        fx.add(Particle { place: middle, speed, life, from_size: big, to_size: big * 0.4, layer: STREAK, paint: GLOW,
+                          stands: ALONG, long: 6.0, color: Vec4::new(3.2, 5.4, 11.0, 1.0), drag: 0.9, lift: -GRAVITY,
+                          arrive: 0.0, leave: 0.5, floor, bounce: 0.35, ..default() });
+    }
+    if low {
+        ring(fx, foot + Vec3::Y * 0.08, size * 0.55, Vec3::new(0.7, 1.1, 2.4), 0.30, true);
+        fx.add_mark(foot, size * 0.16, SCORCH, Vec4::new(0.006, 0.006, 0.007, 0.8));
+    }
+    for _ in 0..3 {
+        let speed = Vec3::Y * fx.between(0.5, 1.2) + fx.sideways() * 0.4;
+        fume(fx, middle, speed, size * 0.09, 1.3, grey(0.30, 0.45), floor);
+    }
+    fx.add_lamp(foot + Vec3::Y * size * 0.5, Color::srgb(0.70, 0.82, 1.0), size * size * 300_000.0, 0.26, true);
+    fx.shakes.push((foot, size * 0.5));
+}
+
+/// Small shining bubbles that rise and burst.
+fn bubbles(fx: &mut Fx, place: Vec3, floor: f32, size: f32, wanted: usize) {
+    for _ in 0..fx.many(wanted, place, size) {
+        let start = place + fx.sideways() * size * fx.between(0.0, 0.38) + Vec3::Y * size * fx.between(-0.1, 0.1);
+        let (big, life) = (fx.between(0.018, 0.050) * size, fx.between(0.6, 1.3));
+        let speed = Vec3::Y * fx.between(0.5, 1.3) * size.sqrt();
+        fx.add(Particle { place: start.max(Vec3::new(f32::MIN, floor + big, f32::MIN)), speed, life, from_size: big * 0.5,
+                          to_size: big, layer: RING, paint: GLOW, color: Vec4::new(0.55, 1.45, 0.20, 1.0), drag: 0.8,
+                          arrive: 0.1, leave: 0.85, floor, ..default() });
+    }
+}
+
+fn poison(fx: &mut Fx, place: Vec3, floor: f32, size: f32, low: bool) {
+    let quick = size.sqrt();
+    for number in 0..fx.many(13, place, size) {
+        let way = fx.sideways();
+        let tone = fx.between(0.65, 1.35);
+        let speed = way * fx.between(0.5, 1.7) * quick + Vec3::Y * fx.between(0.0, 0.7) * quick;
+        let (big, life) = (fx.between(0.13, 0.20) * size, fx.between(1.5, 2.9) * (0.7 + 0.2 * quick));
+        let start = place + way * size * 0.10 * (number % 4) as f32 + Vec3::Y * big * 0.4;
+        //[plain]
+        let tone = tone * if number % 3 == 0 { Vec3::ONE } else { POISON_RIM / POISON };
+        //[end]
+        fume(fx, start, speed, big, life, (POISON * tone).extend(0.66), floor);
+    }
+    //[plain]
+    gleam(fx, place, size, Vec3::new(0.16, 0.42, 0.02), 1.4);
+    //[end]
+    bubbles(fx, place, floor, size, 16);
+    if low {
+        fx.add_mark(place.with_y(floor), size * 0.34, POOL, Vec4::new(0.030, 0.070, 0.010, 0.62));
+    }
+    fx.add_lamp(place + Vec3::Y * size * 0.2, Color::srgb(0.55, 1.0, 0.25), size * size * 13_000.0, 1.0, false);
+}
+
+/// Sparkles that sink slowly.
+fn glitter(fx: &mut Fx, place: Vec3, floor: f32, size: f32, wanted: usize, color: Vec3) {
+    for _ in 0..fx.many(wanted, place, size) {
+        let start = place + fx.sideways() * size * fx.between(0.05, 0.42) + Vec3::Y * size * fx.between(0.1, 1.2);
+        let (life, big, angle) = (fx.between(0.7, 1.5), fx.between(0.03, 0.08) * size, fx.turn());
+        let speed = Vec3::NEG_Y * fx.between(0.1, 0.5) * size.sqrt();
+        fx.add(Particle { place: start, speed, life, from_size: big,
+                          to_size: big * 0.3, angle, turn: 1.5, layer: SPARKLE, paint: GLOW, color: color.extend(1.0),
+                          drag: 0.6, arrive: 0.15, floor, ..default() });
+    }
+}
+
+//[plain]
+/// Light of one colour behind a cloud, so that it has an edge.
+fn gleam(fx: &mut Fx, place: Vec3, size: f32, color: Vec3, life: f32) {
+    fx.add(Particle { place: place + Vec3::Y * size * 0.12, life, from_size: size * 0.34, to_size: size * 0.62, layer: SOFT,
+                      paint: GLOW, color: color.extend(1.0), arrive: 0.12, leave: 0.55, ..default() });
+}
+//[end]
+
+fn holy(fx: &mut Fx, foot: Vec3, floor: f32, size: f32, low: bool) {
+    // A column of light, brighter in the middle, that comes from above and goes slowly.
+    for (wide, color, life) in [(0.24, Vec3::new(1.15, 0.86, 0.36), 1.1), (0.10, Vec3::new(3.6, 3.0, 1.7), 0.8)] {
+        let across = size * wide;
+        fx.add(Particle { place: foot + Vec3::Y * size * 1.05, speed: Vec3::Y * 0.001, life, from_size: across * 0.6, to_size: across,
+                          layer: SOFT, paint: GLOW, stands: ALONG, long: size * 1.35 / across, color: color.extend(1.0),
+                          drag: 0.0, arrive: 0.10, leave: 0.35, ..default() });
+    }
+    if low {
+        let ground = foot + Vec3::Y * 0.07;
+        fx.add(Particle { place: ground, life: 1.3, from_size: size * 0.40, to_size: size * 0.52, turn: 0.5, layer: RUNE,
+                          paint: GLOW, stands: LYING, color: Vec4::new(2.6, 2.0, 0.85, 1.0), arrive: 0.12, leave: 0.5, ..default() });
+        ring(fx, ground, size * 0.75, Vec3::new(1.9, 1.5, 0.7), 0.55, true);
+    }
+    glitter(fx, foot, floor, size, 24, Vec3::new(4.4, 3.5, 1.6));
+    fx.add_lamp(foot + Vec3::Y * size * 0.5, Color::srgb(1.0, 0.90, 0.62), size * size * 120_000.0, 0.9, false);
+}
+
+fn shadow(fx: &mut Fx, place: Vec3, floor: f32, size: f32, low: bool) {
+    // Darkness is drawn together from all sides and stays for a breath.
+    for number in 0..fx.many(15, place, size) {
+        let way = fx.somewhere(if low { 0.5 } else { 0.0 });
+        let (big, life, fast) = (fx.between(0.10, 0.16) * size, fx.between(1.0, 1.9), size * fx.between(0.8, 1.3));
+        //[plain]
+        let (color, fast) = if number % 2 == 0 { (SHADOW_RIM, fast * 0.55) } else { (SHADOW, fast) };
+        //[real]
+        let _ = number;
+        let color = SHADOW;
+        //[end]
+        fume(fx, place + way * size * 0.42, way * -fast, big, life, color.extend(0.92), floor);
+    }
+    //[plain]
+    gleam(fx, place, size, Vec3::new(0.42, 0.10, 0.95), 1.0);
+    //[end]
+    for _ in 0..fx.many(16, place, size) {
+        let way = fx.somewhere(0.2);
+        let (life, big, angle) = (fx.between(0.4, 0.9), fx.between(0.03, 0.07) * size, fx.turn());
+        fx.add(Particle { place: place + way * size * 0.6, speed: way * -size * 1.1, life, from_size: big, to_size: big * 0.3, angle,
+                          turn: -2.0, layer: SPARKLE, paint: GLOW, color: Vec4::new(1.5, 0.45, 3.0, 1.0), drag: 0.8,
+                          arrive: 0.1, floor, ..default() });
+    }
+    if low {
+        fx.add(Particle { place: place.with_y(floor + 0.08), life: 0.55, from_size: size * 0.62, to_size: size * 0.12, layer: RING,
+                          paint: GLOW, stands: LYING, color: Vec4::new(0.85, 0.28, 1.8, 1.0), arrive: 0.10, leave: 0.5, ..default() });
+    }
+    fx.add_lamp(place + Vec3::Y * size * 0.2, Color::srgb(0.62, 0.36, 1.0), size * size * 30_000.0, 0.7, false);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_curse_is_no_dust() {
+        for (word, kind) in [("Lightning Strike", "lightning"), ("poison cloud", "poison"), ("holy light", "holy"), ("shadow bolt", "shadow")] {
+            assert_eq!(known_name(word), Some(kind), "{word}");
+        }
+        // Words that meant something before go on meaning it.
+        for (word, kind) in [("acid splash", "splash"), ("electric arc", "sparks"), ("poison smoke", "smoke"), ("dust", "dust"),
+                             ("holy blessing", "heal"), ("cursed fire", "fire")] {
+            assert_eq!(known_name(word), Some(kind), "{word}");
+        }
+        for (kind, _) in WORDS {
+            assert!(BURSTS.contains(&kind), "{kind}");
+        }
+    }
+}

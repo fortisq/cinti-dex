@@ -1,0 +1,313 @@
+//! Rings on the ground: round a chosen unit, a zone, a place to go to. `hud.ring(key, Ring::new(place, 3))`
+//! is all a game says. They are thin at every distance, soft inside, follow the ground and have the
+//! colours of the screen; what stands on the ground stands in front of them.
+//!
+//! All rings are one mesh with one material, so thirty chosen units cost one draw call.
+
+use bevy::asset::RenderAssetUsages;
+use bevy::camera::visibility::{NoFrustumCulling, VisibilitySystems};
+use bevy::light::{NotShadowCaster, NotShadowReceiver};
+use bevy::mesh::{Indices, MeshVertexAttribute, MeshVertexBufferLayoutRef, PrimitiveTopology};
+use bevy::pbr::{MaterialPipeline, MaterialPipelineKey};
+use bevy::prelude::*;
+use bevy::render::render_resource::{AsBindGroup, RenderPipelineDescriptor, SpecializedMeshPipelineError,
+                                    VertexFormat};
+use bevy::shader::ShaderRef;
+
+use crate::hud::{Hud, Ring};
+use crate::hud_skin::Skin;
+use crate::land::ground_height;
+use crate::look::DexAir;
+
+/// More rings than this nobody can tell apart.
+const MOST_RINGS: usize = 120;
+/// On a slope a ring is a net of so many squares each way, on flat ground it is one.
+const CELLS: usize = 10;
+/// A place this much above the ground is a board, a bed, a bridge or a roof: the ring lies there, flat.
+const ON_TOP: f32 = 0.15;
+
+const PLACE: MeshVertexAttribute = MeshVertexAttribute::new("DexRingPlace", 706_190_101, VertexFormat::Float32x3);
+const SHAPE: MeshVertexAttribute = MeshVertexAttribute::new("DexRingShape", 706_190_102, VertexFormat::Float32x4);
+const INK: MeshVertexAttribute = MeshVertexAttribute::new("DexRingInk", 706_190_103, VertexFormat::Float32x4);
+
+#[derive(Asset, TypePath, AsBindGroup, Clone, Default)]
+pub struct RingMaterial {}
+
+const RING_SHADER: Handle<Shader> = bevy::asset::uuid_handle!("5be3a1a2-6f64-4c8e-9d0e-3e0c0f6a7120");
+
+impl Material for RingMaterial {
+    fn vertex_shader() -> ShaderRef {
+        RING_SHADER.into()
+    }
+
+    fn fragment_shader() -> ShaderRef {
+        RING_SHADER.into()
+    }
+
+    fn alpha_mode(&self) -> AlphaMode {
+        AlphaMode::Premultiplied
+    }
+
+    /// Over roads and burnt ground, under smoke.
+    fn depth_bias(&self) -> f32 {
+        -80_000.0
+    }
+
+    fn enable_prepass() -> bool {
+        false
+    }
+
+    fn enable_shadows() -> bool {
+        false
+    }
+
+    fn specialize(_: &MaterialPipeline, descriptor: &mut RenderPipelineDescriptor,
+                  layout: &MeshVertexBufferLayoutRef, _: MaterialPipelineKey<Self>)
+                  -> Result<(), SpecializedMeshPipelineError> {
+        descriptor.vertex.buffers = vec![layout.0.get_layout(&[
+            PLACE.at_shader_location(0), SHAPE.at_shader_location(1), INK.at_shader_location(2),
+        ])?];
+        descriptor.primitive.cull_mode = None;
+        Ok(())
+    }
+}
+
+const RING_WESL: &str = r#"
+import bevy_pbr::render::mesh_view_bindings::view;
+import bevy_pbr::render::view_transformations::position_world_to_clip;
+@if(DISTANCE_FOG)
+import bevy_pbr::render::mesh_view_bindings::fog;
+
+struct Given {
+    @location(0) place: vec3<f32>,
+    @location(1) shape: vec4<f32>, // metres from its middle, how far the line is from there, how much is bright
+    @location(2) ink: vec4<f32>,   // colour; how many dashes, 0 = a whole line
+}
+
+struct Passed {
+    @builtin(position) position: vec4<f32>,
+    @location(0) world: vec3<f32>,
+    @location(1) shape: vec4<f32>,
+    @location(2) @interpolate(flat) ink: vec4<f32>,
+}
+
+@vertex
+fn vertex(in: Given) -> Passed {
+    var out: Passed;
+    out.world = in.place;
+    out.position = position_world_to_clip(in.place);
+    // A little in front of what it lies on, without moving on the screen: a thin road does not hide it.
+    let eye = view.world_position;
+    let nearer = position_world_to_clip(in.place + normalize(eye - in.place) * 0.3);
+    out.position = vec4(out.position.xy / out.position.w * nearer.w, nearer.z, nearer.w);
+    out.shape = in.shape;
+    out.ink = in.ink;
+    return out;
+}
+
+@fragment
+fn fragment(in: Passed) -> @location(0) vec4<f32> {
+    let at = in.shape.xy;
+    let radius = in.shape.z;
+    let far = length(at);
+    let off = abs(far - radius);
+    // One pixel in metres, here and in this direction: the line is as thin near as it is far away.
+    let pixel = max(length(vec2(dpdx(far), dpdy(far))), 1e-4);
+    // As thin on every screen: the same part of its height, and never less than one pixel.
+    let fine = pixel * clamp(view.viewport.w / 1080.0, 0.7, 2.0);
+    let half_line = clamp(radius * 0.012, 0.65 * fine, 1.15 * fine);
+    var line = 1.0 - smoothstep(half_line - 0.5 * pixel, half_line + 0.9 * pixel, off);
+    // A dark breath around it: it can be seen on snow and at night.
+    let shade = (1.0 - smoothstep(half_line, half_line + 4.0 * pixel, off)) * 0.34;
+    // Soft light inwards from the line, and nothing in the middle.
+    let deep = clamp(radius * 0.34, 0.25, 2.2);
+    let inside = clamp((far - (radius - deep)) / deep, 0.0, 1.0) * step(far, radius);
+    var glow = inside * inside * 0.24;
+
+    let turn = 6.2831853;
+    var lit = 1.0;
+    if in.shape.w >= 0.0 {
+        // The upper side of the picture is where it begins.
+        let back = view.world_from_view[2].xyz;
+        let top = view.world_from_view[1].xz * max(back.y, 0.0) - back.xz;
+        let ahead = top / max(length(top), 1e-4);
+        let right = vec2(-ahead.y, ahead.x);
+        let angle = fract(atan2(dot(at, right), dot(at, ahead)) / turn + 1.0);
+        let soft = pixel / max(radius * turn, 1e-3);
+        lit = mix(1.0 - smoothstep(in.shape.w - soft, in.shape.w + soft, angle), 1.0, step(0.999, in.shape.w));
+        line *= mix(0.36, 1.0, lit);
+        glow *= mix(0.45, 1.25, lit);
+    }
+    if in.ink.w > 0.5 {
+        let along = fract(atan2(at.y, at.x) / turn * in.ink.w + 0.5);
+        let soft = clamp(pixel * in.ink.w / max(radius * turn, 1e-3), 0.0, 0.2);
+        let dash = smoothstep(0.20 - soft, 0.20 + soft, along) * (1.0 - smoothstep(0.80 - soft, 0.80 + soft, along));
+        line *= dash;
+        glow *= 0.45;
+    }
+    let bright = clamp(line * 0.88 + glow, 0.0, 1.0);
+    var cover = clamp(bright + shade * max(line, 0.35) * (1.0 - bright), 0.0, 1.0);
+    var color = in.ink.rgb * bright;
+@if(DISTANCE_FOG) {
+    let away = distance(in.world, view.world_position);
+    let hidden = clamp((away - fog.be.x) / max(fog.be.y - fog.be.x, 0.01), 0.0, 1.0) * fog.base_color.a * 0.6;
+    color *= 1.0 - hidden;
+    cover *= 1.0 - hidden;
+}
+    return vec4(color, cover);
+}
+"#;
+
+/// What the mesh is made of, for one frame.
+#[derive(Default, PartialEq)]
+struct Net {
+    places: Vec<[f32; 3]>,
+    shapes: Vec<[f32; 4]>,
+    inks: Vec<[f32; 4]>,
+    corners: Vec<u32>,
+}
+
+impl Net {
+    /// One ring. `ground`: how high the ground is at a place.
+    fn add(&mut self, ring: &Ring, color: LinearRgba, ground: impl Fn(f32, f32) -> f32) {
+        let middle = ring.position;
+        // Some room for the soft edge, also when a pixel is large there.
+        let reach = ring.metres * 1.08 + 0.4;
+        let below = ground(middle.x, middle.z);
+        let on_top = middle.y - below > ON_TOP;
+        let high = |x: f32, z: f32| if on_top { middle.y } else { ground(x, z) };
+        let level = high(middle.x, middle.z);
+        let flat = (0..25).map(|spot| ((spot % 5) as f32 * 0.5 - 1.0, (spot / 5) as f32 * 0.5 - 1.0))
+            .all(|(x, z)| (high(middle.x + x * reach, middle.z + z * reach) - level).abs() < 0.02);
+        let cells = if flat { 1 } else { CELLS };
+        let first = self.places.len() as u32;
+        let dashes = if ring.dashed { (ring.metres * 5.0).round().clamp(12.0, 72.0) } else { 0.0 };
+        for row in 0..=cells {
+            for column in 0..=cells {
+                let part = |number: usize| (number as f32 / cells as f32 * 2.0 - 1.0) * reach;
+                let (x, z) = (part(column), part(row));
+                self.places.push([middle.x + x, high(middle.x + x, middle.z + z) + 0.02, middle.z + z]);
+                self.shapes.push([x, z, ring.metres, ring.part.unwrap_or(-1.0)]);
+                self.inks.push([color.red, color.green, color.blue, dashes]);
+            }
+        }
+        let wide = cells as u32 + 1;
+        for row in 0..cells as u32 {
+            for column in 0..cells as u32 {
+                let corner = first + row * wide + column;
+                self.corners.extend([corner, corner + wide, corner + 1, corner + 1, corner + wide, corner + wide + 1]);
+            }
+        }
+    }
+
+    fn fill(self, mesh: &mut Mesh) {
+        mesh.insert_attribute(PLACE, self.places);
+        mesh.insert_attribute(SHAPE, self.shapes);
+        mesh.insert_attribute(INK, self.inks);
+        mesh.insert_indices(Indices::U32(self.corners));
+    }
+}
+
+#[derive(Resource)]
+struct Rings {
+    mesh: Handle<Mesh>,
+    entity: Entity,
+    /// What was drawn last: rings that rest cost nothing.
+    drawn: Vec<Ring>,
+    land: (f32, f32),
+}
+
+/// Only for a game whose screen the host draws.
+pub fn plugin(app: &mut App) {
+    if !app.world().resource::<Hud>().present() {
+        return;
+    }
+    app.add_plugins(MaterialPlugin::<RingMaterial>::default())
+        .add_systems(PreStartup, prepare)
+        .add_systems(PostUpdate, draw.after(TransformSystems::Propagate)
+            .before(VisibilitySystems::VisibilityPropagate));
+}
+
+fn prepare(mut commands: Commands, mut shaders: ResMut<Assets<Shader>>, mut meshes: ResMut<Assets<Mesh>>,
+           mut materials: ResMut<Assets<RingMaterial>>) {
+    let _ = shaders.insert(RING_SHADER.id(), Shader::from_wesl(RING_WESL, "embedded://dex/ring.wesl"));
+    let mut mesh = Mesh::new(PrimitiveTopology::TriangleList, RenderAssetUsages::default());
+    let mut net = Net::default();
+    net.add(&Ring::new(Vec3::ZERO, 1), LinearRgba::NONE, |_, _| 0.0);
+    net.fill(&mut mesh);
+    let mesh = meshes.add(mesh);
+    let entity = commands.spawn((Name::new("Rings on the ground"), Mesh3d(mesh.clone()),
+        MeshMaterial3d(materials.add(RingMaterial::default())), Visibility::Hidden, NoFrustumCulling,
+        NotShadowCaster, NotShadowReceiver)).id();
+    commands.insert_resource(Rings { mesh, entity, drawn: Vec::new(), land: (0.0, 0.0) });
+}
+
+fn draw(hud: Res<Hud>, skin: Res<Skin>, air: Res<DexAir>, mut rings: ResMut<Rings>,
+        mut meshes: ResMut<Assets<Mesh>>, mut seen: Query<&mut Visibility>) {
+    // Nobody chooses anybody any more when the round is over (hud_moment.rs), and behind the title nobody plays.
+    let most = if hud.moment.is_some() || hud.finale.is_some() || hud.on_title { 0 } else { MOST_RINGS };
+    let wanted = || hud.rings.values().map(|(ring, _)| ring).take(most);
+    let land = (air.land, air.hills);
+    if rings.land == land && rings.drawn.iter().eq(wanted()) {
+        return;
+    }
+    rings.land = land;
+    rings.drawn = wanted().cloned().collect();
+    if let Ok(mut visible) = seen.get_mut(rings.entity) {
+        visible.set_if_neq(if rings.drawn.is_empty() { Visibility::Hidden } else { Visibility::Inherited });
+    }
+    if rings.drawn.is_empty() {
+        return;
+    }
+    let mut net = Net::default();
+    for ring in &rings.drawn {
+        let color = LinearRgba::from(skin.color(&ring.tone));
+        net.add(ring, color, |x, z| ground_height(Vec3::new(x, 0.0, z), &air));
+    }
+    if let Some(mut mesh) = meshes.get_mut(&rings.mesh) {
+        net.fill(&mut mesh);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_ring_is_one_square_on_flat_ground_and_a_net_on_a_slope() {
+        let ring = Ring::new(Vec3::new(4.0, 0.1, -2.0), 3);
+        let mut flat = Net::default();
+        flat.add(&ring, LinearRgba::WHITE, |_, _| 0.0);
+        assert_eq!((flat.places.len(), flat.corners.len()), (4, 6));
+        assert!(flat.places.iter().all(|place| place[1] < 0.05));
+        let mut slope = Net::default();
+        slope.add(&ring, LinearRgba::WHITE, |x, _| x * 0.5);
+        assert_eq!(slope.places.len(), (CELLS + 1) * (CELLS + 1));
+        assert!(slope.places.iter().all(|place| (place[1] - place[0] * 0.5).abs() < 0.05));
+    }
+
+    #[test]
+    fn a_ring_goes_over_a_hill_between_its_corners() {
+        let mut net = Net::default();
+        net.add(&Ring::new(Vec3::ZERO, 10), LinearRgba::WHITE, |x, z| (3.0 - x.abs() - (z - 10.0).abs()).max(0.0));
+        assert!(net.places.iter().any(|place| place[1] > 1.0));
+    }
+
+    #[test]
+    fn a_ring_on_a_board_is_not_hidden_in_it() {
+        for high in [0.25, 0.5, 1.0] {
+            let mut net = Net::default();
+            net.add(&Ring::new(Vec3::new(3.0, high, 3.0), 1), LinearRgba::WHITE, |_, _| 0.0);
+            assert!(net.places.iter().all(|place| place[1] > high), "{high}");
+        }
+    }
+
+    #[test]
+    fn a_ring_on_a_bridge_lies_on_the_bridge() {
+        let mut net = Net::default();
+        net.add(&Ring::new(Vec3::new(0.0, 5.0, 0.0), 2).dashed(), LinearRgba::WHITE, |x, _| x.abs());
+        assert_eq!(net.places.len(), 4);
+        assert!(net.places.iter().all(|place| (place[1] - 5.0).abs() < 0.05));
+        assert!(net.inks.iter().all(|ink| ink[3] >= 12.0));
+    }
+}

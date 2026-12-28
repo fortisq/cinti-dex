@@ -1,0 +1,478 @@
+//! What sways: every surface of a model whose material is called `wind_...`, like the trees of
+//! tools/trees. The colours of its corners say how: red = leaves that flutter, green = how much
+//! the whole tree gives way there, blue = the beat of its limb. The wind is that of `DexWeather`,
+//! the clock that of the game, so a film shows the same leaves twice. Shadows move along.
+//!
+//! A game without such a model pays nothing: `plugin` adds nothing then.
+
+use bevy::gltf::GltfMaterialName;
+use bevy::pbr::{ExtendedMaterial, MaterialExtension};
+//[real]
+use bevy::mesh::MeshVertexBufferLayoutRef;
+use bevy::pbr::{MaterialExtensionKey, MaterialExtensionPipeline, MeshPipelineKey};
+use bevy::render::render_resource::{CompareFunction, RenderPipelineDescriptor, SpecializedMeshPipelineError};
+//[end]
+use bevy::prelude::*;
+use bevy::render::render_resource::{AsBindGroup, ShaderType};
+use bevy::shader::ShaderRef;
+use std::collections::HashMap;
+
+use crate::actors::{DexTextured, DexTint, DexTinting};
+use crate::look::{renew, DexAir};
+use crate::scene::MODELS;
+use crate::weather::DexWeather;
+
+type Swaying = ExtendedMaterial<StandardMaterial, Wind>;
+
+#[derive(Asset, TypePath, AsBindGroup, Clone)]
+struct Wind {
+    #[uniform(100)]
+    blows: Blows,
+    /// The picture of the leaves once more, for the holes in their shadows.
+    #[texture(101)]
+    #[sampler(102)]
+    holes: Option<Handle<Image>>,
+}
+
+#[derive(ShaderType, Clone, Copy, PartialEq, Default, Debug)]
+struct Blows {
+    /// x and z: which way; z: how far a tree gives way, as a part of its height; w: metres a leaf flutters.
+    way: Vec4,
+}
+
+impl Blows {
+    fn of(wind: Vec2, weather: &DexWeather) -> Self {
+        // A thunderstorm shakes trees more than its rain drifts.
+        let speed = wind.length() + 3.0 * weather.storm.clamp(0.0, 1.0) * wind.length().min(1.0);
+        let way = wind.normalize_or(Vec2::X);
+        Blows { way: Vec4::new(way.x, way.y, (speed * 0.0046).min(0.045), (speed * 0.009).min(0.07)) }
+    }
+}
+
+const MAIN_SHADER: Handle<Shader> = bevy::asset::uuid_handle!("0f4c7e52-93d1-4a7b-8f0e-6b1d2c9a5e31");
+const SHADOW_SHADER: Handle<Shader> = bevy::asset::uuid_handle!("a9d3b6f8-27c4-4e19-b5a2-71e0f8c36d42");
+const HOLES_SHADER: Handle<Shader> = bevy::asset::uuid_handle!("d1e85a07-6cb2-4f93-9a4d-08b7e52fc163");
+
+impl MaterialExtension for Wind {
+    fn vertex_shader() -> ShaderRef {
+        MAIN_SHADER.into()
+    }
+
+    fn prepass_vertex_shader() -> ShaderRef {
+        SHADOW_SHADER.into()
+    }
+
+    fn prepass_fragment_shader() -> ShaderRef {
+        HOLES_SHADER.into()
+    }
+//[real]
+
+    fn specialize(_: &MaterialExtensionPipeline, descriptor: &mut RenderPipelineDescriptor,
+                  _: &MeshVertexBufferLayoutRef, key: MaterialExtensionKey<Self>)
+                  -> Result<(), SpecializedMeshPipelineError> {
+        only_the_seen(descriptor, key.mesh_key);
+        Ok(())
+    }
+//[end]
+}
+//[real]
+
+/// Many leaves lie behind each other. Which one is seen at a spot was found out before anything is
+/// painted: only that one is lit then, the others and the holes cost nothing.
+fn only_the_seen(descriptor: &mut RenderPipelineDescriptor, key: MeshPipelineKey) {
+    let finds_out = descriptor.label.as_deref().is_some_and(|name| name.ends_with("prepass_pipeline"));
+    if finds_out || !key.contains(MeshPipelineKey::DEPTH_PREPASS | MeshPipelineKey::MAY_DISCARD) {
+        return;
+    }
+    if let Some(depth) = &mut descriptor.depth_stencil {
+        depth.depth_compare = Some(CompareFunction::Equal);
+        depth.depth_write_enabled = Some(false);
+    }
+}
+//[end]
+
+/// The same movement in the picture and in the shadow.
+const SWAY_WESL: &str = r#"
+struct Blows { way: vec4<f32> }
+@group(constants::MATERIAL_BIND_GROUP) @binding(100) var<uniform> blows: Blows;
+
+/// `world`: a corner; `foot`: where the model stands; `up`: how high the corner is on its model, in metres.
+fn sway(world: vec3<f32>, foot: vec3<f32>, up: f32, weights: vec4<f32>, time: f32) -> vec3<f32> {
+    let along = vec3(blows.way.x, 0.0, blows.way.y);
+    let across = vec3(-blows.way.y, 0.0, blows.way.x);
+    let rough = clamp(blows.way.z * 28.0, 0.0, 1.0);
+    // Neighbours are out of step, and a gust runs through a wood along the wind.
+    let step = dot(foot.xz, vec2(0.21, 0.17)) - dot(foot.xz, blows.way.xy) * 0.09;
+    // The green colour is the square of the height, so its root times the height is straight again:
+    // all trees give way by the same part of their height.
+    let gives = blows.way.z * up * sqrt(weights.g);
+    let gust = 0.55 + 0.30 * sin(time * 0.7 + step) + 0.15 * sin(time * 1.55 + step * 1.31)
+             + rough * 0.22 * sin(time * 2.7 + step * 1.9);
+    let side = 0.15 * sin(time * 1.1 + step * 0.77) + rough * 0.12 * sin(time * 2.3 + step);
+    var moved = (along * gust + across * side) * gives;
+    // A bent trunk keeps its length.
+    moved.y -= dot(moved.xz, moved.xz) * 0.5 / max(up, 0.5);
+    // Each limb goes up and down by itself, the more the farther it reaches out.
+    let beat = weights.b * 6.2831853 + step;
+    let reach = length(world.xz - foot.xz) * sqrt(weights.g);
+    moved.y += sin(time * 1.35 + beat) * reach * blows.way.z * 0.7;
+    let leaf = vec3(sin(time * 2.4 + world.x * 0.35 + beat), 0.6 * sin(time * 2.8 + world.y * 0.40 + beat),
+                    sin(time * 2.1 + world.z * 0.38 + beat))
+             + rough * 0.6 * vec3(sin(time * 6.1 + world.y * 1.3 + beat), sin(time * 5.3 + world.z * 1.1 + beat), 0.0);
+    return moved + leaf * (blows.way.w * weights.r);
+}
+"#;
+
+const MAIN_WESL: &str = r#"
+import bevy_pbr::render::{
+    forward_io::{Vertex, VertexOutput, decompress_vertex},
+    mesh_functions,
+    mesh_view_bindings::globals,
+    view_transformations::position_world_to_clip,
+};
+
+@vertex
+fn vertex(packed: Vertex) -> VertexOutput {
+    var out: VertexOutput;
+    let corner = decompress_vertex(packed, packed.instance_index);
+    let place = mesh_functions::get_world_from_local(packed.instance_index);
+    var world = mesh_functions::mesh_position_local_to_world(place, vec4(corner.position, 1.0)).xyz;
+@if(VERTEX_COLORS) {
+    world += sway(world, place[3].xyz, max(corner.position.y, 0.0) * length(place[1].xyz), corner.color, globals.time);
+//[plain]
+    // It was wind, not paint. Low in a crown, where no sun comes, dark leaves would be black.
+    let low = 1.0 - sqrt(clamp(corner.color.g, 0.0, 1.0));
+    out.color = vec4(vec3(1.0 + (0.35 + 0.75 * low) * smoothstep(0.02, 0.30, corner.color.r)), 1.0);
+//[real]
+    // It was wind, not paint; but it tells where in the crown a leaf is, and so how much light it gets.
+    let open = crown(world, place[3].xyz, max(corner.position.y, 0.0) * length(place[1].xyz), corner.color);
+    out.color = vec4(vec3(open), 1.0);
+//[end]
+}
+    out.world_position = vec4(world, 1.0);
+    out.position = position_world_to_clip(world);
+@if(VERTEX_NORMALS)
+    out.world_normal = mesh_functions::mesh_normal_local_to_world(corner.normal, packed.instance_index);
+@if(VERTEX_UVS_A)
+    out.uv = corner.uv;
+@if(VERTEX_UVS_B)
+    out.uv_b = corner.uv_b;
+@if(VERTEX_TANGENTS)
+    out.world_tangent = mesh_functions::mesh_tangent_local_to_world(place, corner.tangent, packed.instance_index);
+@if(VERTEX_OUTPUT_INSTANCE_INDEX)
+    out.instance_index = packed.instance_index;
+@if(VISIBILITY_RANGE_DITHER)
+    out.visibility_range_dither = mesh_functions::get_visibility_range_dither_level(packed.instance_index, place[3]);
+    return out;
+}
+"#;
+
+//[real]
+/// In the middle of a crown and low down it is dark, at its top and its rim it is bright. This gives
+/// a tree its volume without the grain that a search for dark corners leaves between leaves.
+const CROWN_WESL: &str = r#"
+fn crown(world: vec3<f32>, foot: vec3<f32>, up: f32, weights: vec4<f32>) -> f32 {
+    let height = sqrt(clamp(weights.g, 0.0, 1.0));
+    let whole = max(up / max(height, 0.08), 0.5);
+    let rim = smoothstep(0.02, 0.30, length(world.xz - foot.xz) / whole);
+    let open = clamp(rim * 0.60 + smoothstep(0.25, 1.0, height) * 0.60, 0.0, 1.0);
+    return mix(1.0, mix(0.86, 1.35, open), smoothstep(0.02, 0.30, weights.r));
+}
+"#;
+
+//[end]
+const SHADOW_WESL: &str = r#"
+import bevy_pbr::{
+    prepass::io::{Vertex, VertexOutput, decompress_vertex},
+    render::{mesh_functions, view_transformations::position_world_to_clip},
+};
+import bevy_render::globals::Globals;
+
+// Here the clock is at another place than in the picture.
+@group(0) @binding(1) var<uniform> clock: Globals;
+
+@vertex
+fn vertex(packed: Vertex) -> VertexOutput {
+    var out: VertexOutput;
+    let corner = decompress_vertex(packed, packed.instance_index);
+    let place = mesh_functions::get_world_from_local(packed.instance_index);
+    var world = mesh_functions::mesh_position_local_to_world(place, vec4(corner.position, 1.0)).xyz;
+@if(MOTION_VECTOR_PREPASS)
+    var before = mesh_functions::mesh_position_local_to_world(
+        mesh_functions::get_previous_world_from_local(packed.instance_index), vec4(corner.position, 1.0)).xyz;
+@if(VERTEX_COLORS) {
+    let up = max(corner.position.y, 0.0) * length(place[1].xyz);
+    let bent = sway(world, place[3].xyz, up, corner.color, clock.time);
+    world += bent;
+@if(MOTION_VECTOR_PREPASS)
+    // Wind counts as standing still: a crown whose leaves all say that they move is never averaged.
+    before += bent;
+    out.color = vec4(1.0);
+}
+    out.world_position = vec4(world, 1.0);
+    out.position = position_world_to_clip(world);
+@if(UNCLIPPED_DEPTH_ORTHO_EMULATION) {
+    out.unclipped_depth = out.position.z;
+    out.position.z = min(out.position.z, 1.0);
+}
+@if(VERTEX_UVS_A)
+    out.uv = corner.uv;
+@if(VERTEX_UVS_B)
+    out.uv_b = corner.uv_b;
+@if(NORMAL_PREPASS_OR_DEFERRED_PREPASS && VERTEX_NORMALS)
+    out.world_normal = mesh_functions::mesh_normal_local_to_world(corner.normal, packed.instance_index);
+@if(NORMAL_PREPASS_OR_DEFERRED_PREPASS && VERTEX_TANGENTS)
+    out.world_tangent = mesh_functions::mesh_tangent_local_to_world(place, corner.tangent, packed.instance_index);
+@if(MOTION_VECTOR_PREPASS)
+    out.previous_world_position = vec4(before, 1.0);
+@if(VERTEX_OUTPUT_INSTANCE_INDEX)
+    out.instance_index = packed.instance_index;
+@if(VISIBILITY_RANGE_DITHER)
+    out.visibility_range_dither = mesh_functions::get_visibility_range_dither_level(packed.instance_index, place[3]);
+    return out;
+}
+"#;
+
+/// Light falls through a crown between the leaves. Bevy's own test for soft edges leaves almost
+/// nothing out, and the shadow of an oak would be a plate.
+///
+/// This also finds out which leaf is seen at a spot before anything is painted. So it has to leave out
+/// exactly what the picture leaves out, or the spot stays black: the same holes, and while one shape of
+/// a tree goes over into the other the same points of each. And it says how far everything moved since
+/// the picture before, or a crown is smeared when the camera moves.
+const HOLES_WESL: &str = r#"
+import bevy_pbr::prepass::io::VertexOutput;
+import bevy_pbr::render::mesh_view_bindings::view;
+@if(PREPASS_FRAGMENT)
+import bevy_pbr::prepass::io::FragmentOutput;
+@if(VISIBILITY_RANGE_DITHER)
+import bevy_pbr::render::pbr_functions::visibility_range_dither;
+@if(PREPASS_FRAGMENT && MOTION_VECTOR_PREPASS)
+import bevy_pbr::render::pbr_prepass_functions::calculate_motion_vector;
+
+@group(constants::MATERIAL_BIND_GROUP) @binding(101) var holes: texture_2d<f32>;
+@group(constants::MATERIAL_BIND_GROUP) @binding(102) var holes_sampler: sampler;
+
+fn cut(in: VertexOutput) {
+@if(VISIBILITY_RANGE_DITHER)
+    visibility_range_dither(in.position, in.visibility_range_dither);
+@if(MAY_DISCARD && VERTEX_UVS_A) {
+    if textureSampleBias(holes, holes_sampler, in.uv, view.mip_bias).a < 0.5 {
+        discard;
+    }
+}
+}
+
+@if(PREPASS_FRAGMENT)
+@fragment
+fn fragment(in: VertexOutput) -> FragmentOutput {
+    var out: FragmentOutput;
+    cut(in);
+@if(NORMAL_PREPASS)
+    out.normal = vec4(normalize(in.world_normal) * 0.5 + 0.5, 1.0);
+@if(MOTION_VECTOR_PREPASS)
+    out.motion_vector = calculate_motion_vector(in.world_position, in.previous_world_position);
+@if(UNCLIPPED_DEPTH_ORTHO_EMULATION)
+    out.frag_depth = in.unclipped_depth;
+    return out;
+}
+@if(!PREPASS_FRAGMENT)
+@fragment
+fn fragment(in: VertexOutput) {
+    cut(in);
+}
+"#;
+
+/// The swaying copy of each material that came with a model, and coloured copies of those.
+#[derive(Resource, Default)]
+struct Winds {
+    blows: Blows,
+    copies: HashMap<AssetId<StandardMaterial>, Handle<Swaying>>,
+    tints: HashMap<(AssetId<Swaying>, [u8; 4]), Handle<Swaying>>,
+}
+
+/// The surface has the colour of its actor now; this is how it was.
+#[derive(Component)]
+struct Coloured(Handle<Swaying>);
+
+pub fn plugin(app: &mut App) {
+    // Only models that come dressed can have such a surface.
+    if MODELS.iter().all(|model| !model.texture.is_empty()) {
+        return;
+    }
+    app.add_plugins(MaterialPlugin::<Swaying>::default())
+        .init_resource::<Winds>()
+        .add_systems(PreUpdate, renew::<Swaying>)
+//[real]
+        .add_systems(Last, crate::look::share_pictures::<Swaying>)
+//[end]
+        .add_systems(PostUpdate, (sway_them, tint_them, blow).chain().before(DexTinting));
+    let mut shaders = app.world_mut().resource_mut::<Assets<Shader>>();
+    for (shader, text, name) in [
+//[plain]
+        (&MAIN_SHADER, [MAIN_WESL, SWAY_WESL].concat(), "wind"),
+//[real]
+        (&MAIN_SHADER, [MAIN_WESL, SWAY_WESL, CROWN_WESL].concat(), "wind"),
+//[end]
+        (&SHADOW_SHADER, [SHADOW_WESL, SWAY_WESL].concat(), "wind_shadow"),
+        (&HOLES_SHADER, HOLES_WESL.to_string(), "wind_holes"),
+    ] {
+        let _ = shaders.insert(shader.id(), Shader::from_wesl(text, format!("embedded://dex/{name}.wesl")));
+    }
+}
+
+/// A model has appeared: what is called `wind_...` gets its swaying surface before anybody sees it.
+fn sway_them(
+    mut commands: Commands,
+    mut winds: ResMut<Winds>,
+    plain: Res<Assets<StandardMaterial>>,
+    mut swaying: ResMut<Assets<Swaying>>,
+    fresh: Query<(Entity, &GltfMaterialName, &MeshMaterial3d<StandardMaterial>), Added<DexTextured>>,
+) {
+    let winds = &mut *winds;
+    for (surface, name, material) in &fresh {
+        if !name.0.starts_with("wind_") {
+            continue;
+        }
+        let Some(base) = plain.get(&material.0) else { continue; };
+        let blows = winds.blows;
+        let copy = winds.copies.entry(material.0.id()).or_insert_with(|| swaying.add(copy_of(base, blows)));
+        commands.entity(surface).remove::<MeshMaterial3d<StandardMaterial>>().insert(MeshMaterial3d(copy.clone()));
+    }
+}
+
+//[real]
+impl crate::look::OfModel for Swaying {
+    fn own(&self) -> &StandardMaterial {
+        &self.base
+    }
+
+    fn own_mut(&mut self) -> &mut StandardMaterial {
+        &mut self.base
+    }
+
+    fn more(&mut self) -> Option<&mut Option<Handle<Image>>> {
+        Some(&mut self.extension.holes)
+    }
+}
+
+//[end]
+fn copy_of(base: &StandardMaterial, blows: Blows) -> Swaying {
+    let mut base = base.clone();
+    let leaves = !matches!(base.alpha_mode, AlphaMode::Opaque);
+    if leaves {
+        // Soft edges, and both sides lit as the crown is: a turned normal would make every
+        // other leaf black.
+        base.alpha_mode = AlphaMode::AlphaToCoverage;
+        (base.double_sided, base.cull_mode) = (false, None);
+        base.diffuse_transmission = 0.18;
+        base.reflectance = 0.25;
+//[real]
+        // The sun shines through leaves; the side of a tree that looks away from it is not black.
+        base.diffuse_transmission = 0.34;
+//[end]
+    }
+    let holes = leaves.then(|| base.base_color_texture.clone()).flatten();
+    ExtendedMaterial { base, extension: Wind { blows, holes } }
+}
+
+/// The wind has changed: all surfaces learn it.
+fn blow(air: Res<DexAir>, mut winds: ResMut<Winds>, mut swaying: ResMut<Assets<Swaying>>) {
+    let blows = Blows::of(air.wind, &air.weather);
+    // Every little step would send all materials to the graphics card again.
+    if (blows.way - winds.blows.way).abs().max_element() < 0.0004 && (blows == winds.blows || !still(blows)) {
+        return;
+    }
+    winds.blows = blows;
+    for (_, material) in swaying.iter_mut() {
+        material.extension.blows = blows;
+    }
+}
+
+fn still(blows: Blows) -> bool {
+    blows.way.z == 0.0
+}
+
+/// `DexTint` for what sways.
+fn tint_them(
+    mut commands: Commands,
+    mut winds: ResMut<Winds>,
+    mut swaying: ResMut<Assets<Swaying>>,
+    actors: Query<(Entity, Ref<DexTint>)>,
+    children: Query<&Children>,
+    surfaces: Query<(Ref<MeshMaterial3d<Swaying>>, Option<&Coloured>)>,
+) {
+    for (actor, tint) in &actors {
+        for child in children.iter_descendants(actor) {
+            let Ok((material, coloured)) = surfaces.get(child) else { continue; };
+            if !tint.is_changed() && (coloured.is_some() || !material.is_added()) {
+                continue;
+            }
+            let plain = coloured.map(|before| before.0.clone()).unwrap_or(material.0.clone());
+            let key = (plain.id(), tint.0.to_srgba().to_u8_array());
+            let handle = match winds.tints.get(&key) {
+                Some(handle) => handle.clone(),
+                None => {
+                    let Some(mut copy) = swaying.get(&plain).cloned() else { continue; };
+                    let (over, own) = (tint.0.to_linear(), copy.base.base_color.to_linear());
+                    copy.base.base_color = Color::linear_rgba(
+                        over.red * own.red, over.green * own.green, over.blue * own.blue, own.alpha);
+                    let handle = swaying.add(copy);
+                    winds.tints.insert(key, handle.clone());
+                    handle
+                }
+            };
+            commands.entity(child).insert((MeshMaterial3d(handle), Coloured(plain)));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_storm_bends_trees_more_than_a_breeze_and_a_cellar_not_at_all() {
+        let of = |weather: DexWeather| Blows::of(weather.wind, &weather).way;
+        let (still, clear, rain) = (of(DexWeather::still()), of(DexWeather::clear()), of(DexWeather::rain(1.0)));
+        let storm = of(DexWeather { storm: 1.0, ..DexWeather::rain(1.0) });
+        assert_eq!((still.z, still.w), (0.0, 0.0));
+        assert!(clear.z > 0.0 && rain.z > clear.z * 1.5 && storm.z > rain.z * 1.5, "{clear} {rain} {storm}");
+        assert!(of(DexWeather::dust(1.0)).z > rain.z * 1.5);
+        // Nobody breaks a trunk: the top of a tree of 20 metres moves less than a metre.
+        assert!(of(DexWeather { wind: Vec2::splat(90.0), ..DexWeather::clear() }).z * 20.0 < 1.0);
+        assert!((clear.truncate().truncate().length() - 1.0).abs() < 1e-5);
+    }
+
+//[real]
+    #[test]
+    fn only_the_leaf_that_is_seen_is_painted() {
+        use bevy::render::render_resource::{DepthBiasState, DepthStencilState, StencilState, TextureFormat};
+        let of = |label: &'static str, key| {
+            let mut descriptor = RenderPipelineDescriptor {
+                label: Some(label.into()),
+                depth_stencil: Some(DepthStencilState {
+                    format: TextureFormat::Depth32Float, depth_write_enabled: Some(true), depth_compare: Some(CompareFunction::GreaterEqual),
+                    stencil: StencilState::default(), bias: DepthBiasState::default(),
+                }),
+                ..default()
+            };
+            only_the_seen(&mut descriptor, key);
+            descriptor.depth_stencil.unwrap().depth_compare == Some(CompareFunction::Equal)
+        };
+        let (known, leaves) = (MeshPipelineKey::DEPTH_PREPASS, MeshPipelineKey::MAY_DISCARD);
+        assert!(of("pbr", known | leaves));
+        assert!(!of("pbr_prepass_pipeline", known | leaves) && !of("pbr", known) && !of("pbr", leaves));
+    }
+
+//[end]
+    #[test]
+    fn leaves_keep_their_light_on_both_sides_and_bark_stays_as_it_is() {
+        let leaf = StandardMaterial { alpha_mode: AlphaMode::Mask(0.5), double_sided: true, ..default() };
+        let copy = copy_of(&leaf, Blows::default());
+        assert!(!copy.base.double_sided && copy.base.cull_mode.is_none());
+        assert!(matches!(copy.base.alpha_mode, AlphaMode::AlphaToCoverage));
+        let bark = copy_of(&StandardMaterial::default(), Blows::default());
+        assert!(matches!(bark.base.alpha_mode, AlphaMode::Opaque) && bark.extension.holes.is_none());
+    }
+}

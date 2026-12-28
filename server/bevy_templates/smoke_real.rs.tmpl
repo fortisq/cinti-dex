@@ -1,0 +1,396 @@
+//! The sun and the smoke of a realistic game. All smoke lies in a net of fields that hangs across
+//! the light. From the sun downwards every puff takes a part of the light out of its fields, so
+//! the side of a cloud that looks at the sun is bright and the other one dark. What is left at
+//! the end falls on the ground, the houses and the tanks: a picture that is laid over
+//! everything the camera sees and darkens it as far as the sun shone there.
+
+use super::*;
+use bevy::render::render_resource::{CompareFunction, Extent3d, TextureDimension, TextureFormat};
+
+/// Fields along each side of the net.
+const FIELDS: usize = 160;
+/// How much light a solid puff takes.
+const THICK: f32 = 1.25;
+/// How dark a cloud makes its own far side.
+const OWN: f32 = 0.85;
+/// Metres above and below the middle of the picture that the net can tell apart.
+const HIGH: f32 = 128.0;
+
+pub struct Net {
+    /// Metres of a field.
+    cell: f32,
+    middle: Vec3,
+    side: Vec3,
+    up: Vec3,
+    sun: Vec3,
+    /// How much smoke the light went through in each field, and how near to the sun it was.
+    deep: Vec<f32>,
+    near: Vec<f32>,
+    order: Vec<(f32, u32)>,
+    used: bool,
+    shown: bool,
+    picture: Handle<Image>,
+    shadow: Handle<SmokeShadow>,
+}
+
+impl Net {
+    pub fn empty() -> Self {
+        Net {
+            cell: 1.0, middle: Vec3::ZERO, side: Vec3::X, up: Vec3::Z, sun: Vec3::Y,
+            deep: vec![0.0; FIELDS * FIELDS], near: vec![0.0; FIELDS * FIELDS], order: Vec::new(),
+            used: false, shown: false, picture: Handle::default(), shadow: Handle::default(),
+        }
+    }
+
+    /// Hangs the net over what the camera sees. It moves in whole fields, so nothing swims.
+    fn hang(&mut self, sun: Vec3, eye: Vec3, look: Vec3, view: f32) {
+        let far = (eye.y.max(1.0) / (-look.y).max(0.12)).clamp(6.0, 220.0);
+        let wide = (far * view * 2.6).clamp(48.0, 420.0);
+        self.cell = 1.16f32.powf((wide / FIELDS as f32).log(1.16).ceil());
+        self.sun = sun;
+        self.side = sun.cross(if sun.y.abs() > 0.98 { Vec3::X } else { Vec3::Y }).normalize_or(Vec3::X);
+        self.up = self.side.cross(sun);
+        let aim = eye + look * far;
+        let whole = |value: f32| (value / self.cell).round() * self.cell;
+        self.middle = self.side * whole(aim.dot(self.side)) + self.up * whole(aim.dot(self.up)) + sun * aim.dot(sun);
+        self.deep.fill(0.0);
+        self.near.fill(0.0);
+    }
+
+    fn at(&self, place: Vec3) -> Vec2 {
+        let from = place - self.middle;
+        Vec2::new(from.dot(self.side), from.dot(self.up)) / self.cell + FIELDS as f32 * 0.5
+    }
+
+    /// How much smoke lies between the sun and a place, as far as it is in the net yet.
+    fn before(&self, place: Vec3) -> f32 {
+        let at = self.at(place) - 0.5;
+        let (low, part) = (at.floor(), at - at.floor());
+        let most = (FIELDS - 2) as f32;
+        if low.x < 0.0 || low.y < 0.0 || low.x > most || low.y > most {
+            return 0.0;
+        }
+        let first = low.y as usize * FIELDS + low.x as usize;
+        let row = |from: usize| self.deep[from] + (self.deep[from + 1] - self.deep[from]) * part.x;
+        let (one, two) = (row(first), row(first + FIELDS));
+        one + (two - one) * part.y
+    }
+
+    /// A ball of smoke: thick in the middle, nothing at its edge.
+    fn add(&mut self, place: Vec3, radius: f32, much: f32) {
+        let (at, wide) = (self.at(place), (radius / self.cell).max(0.75));
+        let end = |value: f32| value.clamp(0.0, FIELDS as f32) as usize;
+        let high = (place - self.middle).dot(self.sun);
+        for y in end(at.y - wide)..end(at.y + wide + 1.0) {
+            for x in end(at.x - wide)..end(at.x + wide + 1.0) {
+                let away = Vec2::new(x as f32 + 0.5, y as f32 + 0.5).distance_squared(at) / (wide * wide);
+                if away < 1.0 {
+                    let more = much * (1.0 - away);
+                    self.deep[y * FIELDS + x] += more;
+                    self.near[y * FIELDS + x] += more * high;
+                }
+            }
+        }
+    }
+}
+
+/// How big a particle is in the light: its middle, its radius, how much light it takes.
+fn body(part: &Particle, eye: Vec3) -> (Vec3, f32, f32) {
+    let (size, solid, gone) = stage(part);
+    let much = part.color.w * solid * (1.0 - gone * 0.9);
+    if part.stands == real::STANDING {
+        let lean = (part.place - eye).normalize_or(Vec3::NEG_Z).with_y(0.0) * 0.25;
+        return (part.place + (Vec3::Y + lean) * size * 0.55, size * 0.62, much * 1.6);
+    }
+    let own = if part.paint == real::FILM { 1.2 } else { 1.0 };
+    (part.place, size * 0.66, much * own)
+}
+
+/// Thin dust one sees through has a fainter shadow than smoke: a dark patch under nothing would look like a hole.
+fn weight(much: f32) -> f32 {
+    (much / 0.6).clamp(0.0, 1.0)
+}
+
+/// Gives every puff its light, those next to the sun first.
+pub fn light(fx: &mut Fx, air: &DexAir) {
+    let sun = air.sky.sun_direction.normalize_or(Vec3::Y);
+    let sun = Vec3::new(sun.x, sun.y.max(0.12), sun.z).normalize();
+    let Fx { net, particles, eye, look, view, .. } = fx;
+    net.order.clear();
+    for (number, part) in particles.iter().enumerate() {
+        if part.age >= 0.0 && (part.paint == LIT || part.paint == real::FILM) {
+            net.order.push((-part.place.dot(sun), number as u32));
+        }
+    }
+    net.used = !net.order.is_empty();
+    if !net.used {
+        return;
+    }
+    net.hang(sun, *eye, *look, *view);
+    let mut order = std::mem::take(&mut net.order);
+    order.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+    let right = look.cross(Vec3::Y).normalize_or(Vec3::X);
+    let top = right.cross(*look);
+    for (_, number) in &order {
+        let part = &mut particles[*number as usize];
+        let (place, radius, much) = body(part, *eye);
+        let (across, along) = match part.stands {
+            ALONG => {
+                let up = part.speed.normalize_or(Vec3::Y);
+                (up.cross(place - *eye).normalize_or(Vec3::X), up * part.long)
+            }
+            stands if stands == real::STANDING => (right, top),
+            _ => {
+                let (sin, cos) = part.angle.sin_cos();
+                (right * cos + top * sin, top * cos - right * sin)
+            }
+        };
+        let thick = much * THICK;
+        let new = [(-1.0, -1.0), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)].map(|(x, y)| {
+            let way = across * x + along * y;
+            // The far side of a ball lies in the shade of the ball itself.
+            let behind = 0.5 - 0.5 * way.dot(sun) / way.length().max(0.01);
+            (-(net.before(place + way * radius * 0.6) + thick * OWN * behind)).exp()
+        });
+        // Two puffs that change their order would flicker.
+        let calm = if part.light[0] < 0.0 { 1.0 } else { 0.30 };
+        for (old, new) in part.light.iter_mut().zip(new) {
+            *old = if calm == 1.0 { new } else { *old + (new - *old) * calm };
+        }
+        if part.heat > -0.5 && much > 0.004 {
+            net.add(place, radius, thick * weight(much));
+        }
+    }
+    net.order = order;
+}
+
+// ---------------------------------------------------------------------------
+// The shadow on everything else
+// ---------------------------------------------------------------------------
+
+#[derive(ShaderType, Clone, Copy, Default)]
+struct Hangs {
+    /// Two directions of the net and the one to the sun; w = where its middle lies along them.
+    side: Vec4,
+    up: Vec4,
+    sun: Vec4,
+    /// Light from all sides; w = 1 / metres of the whole net.
+    around: Vec4,
+}
+
+#[derive(Asset, TypePath, AsBindGroup, Clone)]
+pub struct SmokeShadow {
+    #[uniform(0)]
+    hangs: Hangs,
+    #[texture(1)]
+    #[sampler(2)]
+    smoke: Handle<Image>,
+    /// Where an explosion shines, smoke before the sun takes less away.
+    #[uniform(3)]
+    lamps: real::Lamps,
+}
+
+const SHADOW_SHADER: Handle<Shader> = bevy::asset::uuid_handle!("5be3a1a2-6f64-4c8e-9d0e-3e0c0f6a7301");
+
+impl Material for SmokeShadow {
+    fn vertex_shader() -> ShaderRef {
+        SHADOW_SHADER.into()
+    }
+
+    fn fragment_shader() -> ShaderRef {
+        SHADOW_SHADER.into()
+    }
+
+    fn alpha_mode(&self) -> AlphaMode {
+        AlphaMode::Multiply
+    }
+
+    fn depth_bias(&self) -> f32 {
+        // After the roads and the marks on the ground, before all smoke.
+        -80_000.0
+    }
+
+    fn enable_prepass() -> bool {
+        false
+    }
+
+    fn enable_shadows() -> bool {
+        false
+    }
+
+    fn specialize(_: &MaterialPipeline, descriptor: &mut RenderPipelineDescriptor,
+                  layout: &MeshVertexBufferLayoutRef, _: MaterialPipelineKey<Self>)
+                  -> Result<(), SpecializedMeshPipelineError> {
+        descriptor.vertex.buffers = vec![layout.0.get_layout(&[Mesh::ATTRIBUTE_POSITION.at_shader_location(0)])?];
+        descriptor.primitive.cull_mode = None;
+        if let Some(depth) = &mut descriptor.depth_stencil {
+            depth.depth_compare = Some(CompareFunction::Always);
+        }
+        Ok(())
+    }
+}
+
+/// Hidden while there is no smoke.
+#[derive(Component)]
+pub struct Falls;
+
+pub fn plugin(app: &mut App) {
+    app.add_plugins(MaterialPlugin::<SmokeShadow>::default())
+        .add_systems(PreStartup, spawn.after(prepare))
+        .add_systems(PostUpdate, fall.after(draw).before(VisibilitySystems::UpdateFrusta));
+}
+
+fn spawn(mut commands: Commands, mut fx: ResMut<Fx>, mut shaders: ResMut<Assets<Shader>>,
+         mut images: ResMut<Assets<Image>>, mut meshes: ResMut<Assets<Mesh>>, mut materials: ResMut<Assets<SmokeShadow>>) {
+    let _ = shaders.insert(SHADOW_SHADER.id(), Shader::from_wesl(SHADOW_WESL, "embedded://dex/smoke.wesl"));
+    let triangle = Mesh::new(PrimitiveTopology::TriangleList, RenderAssetUsages::default())
+        .with_inserted_attribute(Mesh::ATTRIBUTE_POSITION, vec![[-1.0, -1.0, 0.0], [3.0, -1.0, 0.0], [-1.0, 3.0, 0.0]])
+        .with_inserted_indices(Indices::U32(vec![0, 1, 2]));
+    fx.net.picture = images.add(picture(vec![0; FIELDS * FIELDS * 4]));
+    fx.net.shadow = materials.add(SmokeShadow { hangs: Hangs::default(), smoke: fx.net.picture.clone(), lamps: real::Lamps::default() });
+    commands.spawn((Falls, Mesh3d(meshes.add(triangle)), MeshMaterial3d(fx.net.shadow.clone()), NoFrustumCulling,
+                    NotShadowCaster, NotShadowReceiver, Visibility::Hidden));
+}
+
+fn picture(data: Vec<u8>) -> Image {
+    let size = Extent3d { width: FIELDS as u32, height: FIELDS as u32, depth_or_array_layers: 1 };
+    let mut image = Image::new(size, TextureDimension::D2, data, TextureFormat::Rgba8Unorm, RenderAssetUsages::default());
+    image.sampler = ImageSampler::linear();
+    image
+}
+
+/// What went through all smoke falls on the rest.
+fn fall(mut fx: ResMut<Fx>, air: Res<DexAir>, mut images: ResMut<Assets<Image>>,
+        mut materials: ResMut<Assets<SmokeShadow>>, mut shown: Query<&mut Visibility, With<Falls>>) {
+    let lamps = real::lamps(&fx);
+    let net = &mut fx.net;
+    if net.used || net.shown {
+        for mut visible in &mut shown {
+            *visible = if net.used { Visibility::Inherited } else { Visibility::Hidden };
+        }
+        net.shown = net.used;
+    }
+    if !net.used {
+        return;
+    }
+    if let Some(mut image) = images.get_mut(&net.picture) {
+        let data = net.deep.iter().zip(&net.near).flat_map(|(deep, near)| {
+            let high = if *deep > 0.01 { near / deep / HIGH * 0.5 + 0.5 } else { 1.0 };
+            [((1.0 - (-deep).exp()) * 255.0) as u8, (high.clamp(0.0, 1.0) * 255.0) as u8, 0, 255]
+        }).collect();
+        image.data = Some(data);
+    }
+    let whole = 1.0 / (net.cell * FIELDS as f32);
+    if let Some(mut material) = materials.get_mut(&net.shadow) {
+        material.lamps = lamps;
+        let along = |way: Vec3| way.extend(net.middle.dot(way));
+        material.hangs = Hangs {
+            side: along(net.side), up: along(net.up), sun: along(net.sun),
+            around: air.light().above.truncate().extend(whole),
+        };
+    }
+}
+
+pub const SHADOW_WESL: &str = r#"
+import bevy_pbr::render::mesh_view_bindings::{view, lights};
+import bevy_pbr::render::shadows::fetch_directional_shadow;
+@if(DEPTH_PREPASS)
+import bevy_pbr::prepass::utils::prepass_depth;
+@if(NORMAL_PREPASS)
+import bevy_pbr::prepass::utils::prepass_normal;
+
+struct Hangs { side: vec4<f32>, up: vec4<f32>, sun: vec4<f32>, around: vec4<f32> }
+struct Lamps { parts: array<vec4<f32>, 8> }
+
+@group(constants::MATERIAL_BIND_GROUP) @binding(0) var<uniform> hangs: Hangs;
+@group(constants::MATERIAL_BIND_GROUP) @binding(1) var smoke: texture_2d<f32>;
+@group(constants::MATERIAL_BIND_GROUP) @binding(2) var smoke_sampler: sampler;
+@group(constants::MATERIAL_BIND_GROUP) @binding(3) var<uniform> lamps: Lamps;
+
+@vertex
+fn vertex(@location(0) corner: vec3<f32>) -> @builtin(position) vec4<f32> {
+    return vec4(corner.xy, 0.5, 1.0);
+}
+
+@fragment
+fn fragment(@builtin(position) at: vec4<f32>) -> @location(0) vec4<f32> {
+    var left = vec3(1.0);
+@if(DEPTH_PREPASS) {
+    let depth = prepass_depth(at, 0u);
+    let part = (at.xy - view.viewport.xy) / view.viewport.zw;
+    let there = view.world_from_clip * vec4(part.x * 2.0 - 1.0, 1.0 - part.y * 2.0, max(depth, 1e-7), 1.0);
+    let world = there.xyz / there.w;
+    let along = vec3(dot(world, hangs.side.xyz) - hangs.side.w, dot(world, hangs.up.xyz) - hangs.up.w,
+                     dot(world, hangs.sun.xyz) - hangs.sun.w);
+    let place = along.xy * hangs.around.w + 0.5;
+    let seen = textureSampleLevel(smoke, smoke_sampler, place, 0.0).xy;
+    let edge = min(min(place.x, place.y), min(1.0 - place.x, 1.0 - place.y));
+    // What stands between the sun and the smoke keeps its light.
+    let under = smoothstep(-2.0, 1.5, (seen.y * 2.0 - 1.0) * 128.0 - along.z);
+    let taken = seen.x * under * smoothstep(0.0, 0.04, edge) * step(1e-6, depth);
+    if taken < 0.012 {
+        discard;
+    }
+    var normal = vec3(0.0, 1.0, 0.0);
+@if(NORMAL_PREPASS) {
+    normal = prepass_normal(at, 0u);
+}
+    let away = (view.view_from_world * vec4(world, 1.0)).z;
+    let faces = max(dot(normal, hangs.sun.xyz), 0.0);
+    let shines = fetch_directional_shadow(0u, vec4(world, 1.0), normal, away, at.xy) * faces;
+    let sunny = lights.directional_lights[0].color.rgb * view.exposure / 3.14159 * shines;
+    // Light that comes through dust is warm. Thick smoke lets nothing through, and it stands in the
+    // way of the bright sky around the sun too: that gives it its weight on the ground.
+    let through = pow(vec3(1.0 - taken), vec3(0.96, 1.0, 1.04) * 2.1);
+    var other = hangs.around.rgb;
+    let sky = other * (1.0 - 0.58 * smoothstep(0.10, 0.95, taken));
+    var lit = vec3(0.0);
+    for (var number = 0; number < 4; number += 1) {
+        let lamp = lamps.parts[number * 2];
+        let shine = lamps.parts[number * 2 + 1];
+        let to_lamp = lamp.xyz - world;
+        let far = max(dot(to_lamp, to_lamp), 0.5);
+        lit += shine.rgb * shine.a * view.exposure / 3.14159 * max(dot(normal, to_lamp) / sqrt(far), 0.0) / far;
+    }
+    left = (sky + lit + sunny * through) / (other + lit + sunny);
+}
+    return vec4(left, 1.0);
+}
+"#;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn hung() -> Net {
+        let mut net = Net::empty();
+        net.hang(Vec3::new(-0.55, 0.52, 0.42).normalize(), Vec3::new(0.0, 50.0, 50.0), Vec3::new(0.0, -0.7, -0.7).normalize(), 0.6);
+        net
+    }
+
+    #[test]
+    fn what_lies_behind_smoke_is_dark() {
+        let mut net = hung();
+        assert!(net.cell > 0.2 && net.cell < 3.0);
+        let cloud = Vec3::new(2.0, 12.0, 0.0);
+        net.add(cloud, 5.0, 1.5);
+        let shade = cloud - net.sun * 20.0;
+        assert!(net.before(shade) > 1.0);
+        assert_eq!(net.before(shade + net.side * 9.0), 0.0);
+        assert_eq!(net.before(shade + net.side * 900.0), 0.0);
+    }
+
+    #[test]
+    fn thin_dust_has_a_thin_shadow() {
+        assert_eq!((weight(0.0), weight(0.75), weight(1.4)), (0.0, 1.0, 1.0));
+        assert!(weight(0.26) < 0.5 && weight(0.34) < 0.6);
+    }
+
+    #[test]
+    fn the_net_moves_in_whole_fields() {
+        let (one, mut two) = (hung(), hung());
+        two.hang(one.sun, Vec3::new(0.31, 50.0, 50.2), Vec3::new(0.0, -0.7, -0.7).normalize(), 0.6);
+        let steps = (two.middle - one.middle).dot(one.side) / one.cell;
+        assert!((steps - steps.round()).abs() < 0.001);
+    }
+}

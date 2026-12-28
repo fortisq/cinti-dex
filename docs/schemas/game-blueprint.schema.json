@@ -1,0 +1,1645 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://cinti.dex/schemas/game-blueprint/1",
+  "title": "Cinti DEX Game Blueprint",
+  "description": "Versioned, diffable source of truth for a generated game project. Section-level ownership and revision history are required. Cross-record and semantic rules are listed in docs/schemas/README.md.",
+  "$comment": "Structural schema only. Referential integrity (every id resolves), no-unowned-TBD, gate ordering, and release-gate rules are enforced by the semantic validator described in docs/schemas/README.md.",
+  "type": "object",
+  "additionalProperties": false,
+  "patternProperties": {
+    "^x-": true
+  },
+  "required": [
+    "schema",
+    "revision",
+    "status",
+    "created_at",
+    "updated_at",
+    "identity",
+    "engine",
+    "game",
+    "art",
+    "assets",
+    "production",
+    "custom"
+  ],
+  "properties": {
+    "schema": {
+      "const": "cinti-dex.game-blueprint/1"
+    },
+    "revision": {
+      "type": "integer",
+      "minimum": 1
+    },
+    "parent_revision": {
+      "type": ["integer", "null"],
+      "minimum": 1
+    },
+    "status": {
+      "enum": ["draft", "in_review", "approved", "superseded"]
+    },
+    "created_at": {
+      "type": "string",
+      "format": "date-time"
+    },
+    "updated_at": {
+      "type": "string",
+      "format": "date-time"
+    },
+    "approved_at": {
+      "type": ["string", "null"],
+      "format": "date-time"
+    },
+    "approved_by": {
+      "type": ["string", "null"]
+    },
+    "ownership": {
+      "$ref": "#/$defs/ownership"
+    },
+    "identity": {
+      "$ref": "#/$defs/identity"
+    },
+    "engine": {
+      "$ref": "#/$defs/engine"
+    },
+    "game": {
+      "$ref": "#/$defs/game"
+    },
+    "art": {
+      "$ref": "#/$defs/art"
+    },
+    "assets": {
+      "$ref": "#/$defs/assets"
+    },
+    "production": {
+      "$ref": "#/$defs/production"
+    },
+    "custom": {
+      "$ref": "#/$defs/custom"
+    },
+    "assembly": {
+      "$ref": "#/$defs/assembly"
+    },
+    "template": {
+      "oneOf": [
+        {
+          "type": "null"
+        },
+        {
+          "$ref": "#/$defs/templateRef"
+        }
+      ]
+    },
+    "generated_assets": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/generatedAsset"
+      }
+    },
+    "releases": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/release"
+      }
+    },
+    "reports": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/report"
+      }
+    }
+  },
+  "$defs": {
+    "assembly": {
+      "type": "object",
+      "additionalProperties": false,
+      "patternProperties": {
+        "^x-": true
+      },
+      "required": [
+        "schema",
+        "engine",
+        "status",
+        "selection_mode",
+        "capabilities",
+        "selected_modules",
+        "licences",
+        "dependencies",
+        "conflicts",
+        "required_tests",
+        "blockers",
+        "warnings",
+        "skipped",
+        "generated_at"
+      ],
+      "properties": {
+        "schema": {
+          "const": "cinti-dex.gameplay-assembly/1"
+        },
+        "plan_id": {
+          "type": ["string", "null"]
+        },
+        "engine": {
+          "enum": ["unity", "unreal", "godot", "bevy"]
+        },
+        "status": {
+          "enum": ["ready", "blocked"]
+        },
+        "selection_mode": {
+          "enum": ["auto", "manual"]
+        },
+        "capabilities": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/assemblyCapability"
+          }
+        },
+        "selected_modules": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/assemblyModule"
+          }
+        },
+        "licences": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/assemblyLicence"
+          }
+        },
+        "dependencies": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/assemblyDependency"
+          }
+        },
+        "conflicts": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/assemblyConflict"
+          }
+        },
+        "required_tests": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/assemblyTest"
+          }
+        },
+        "blockers": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/assemblyBlocker"
+          }
+        },
+        "warnings": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "skipped": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/assemblySkip"
+          }
+        },
+        "generated_at": {
+          "type": "string",
+          "format": "date-time"
+        }
+      }
+    },
+    "assemblyCapability": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "name",
+        "required",
+        "reason",
+        "source",
+        "status",
+        "module_id",
+        "module_name",
+        "module_engine",
+        "licence",
+        "dependencies",
+        "alternatives"
+      ],
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1
+        },
+        "required": {
+          "type": "boolean"
+        },
+        "reason": {
+          "type": "string"
+        },
+        "source": {
+          "enum": ["auto", "selected", "dependency"]
+        },
+        "status": {
+          "enum": ["ready", "gap"]
+        },
+        "module_id": {
+          "type": ["string", "null"]
+        },
+        "module_name": {
+          "type": ["string", "null"]
+        },
+        "module_engine": {
+          "type": ["string", "null"]
+        },
+        "licence": {
+          "type": ["string", "null"]
+        },
+        "dependencies": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "alternatives": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/assemblyModule"
+          }
+        }
+      }
+    },
+    "assemblyModule": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "name",
+        "capability",
+        "engine",
+        "licence",
+        "stars",
+        "source_url",
+        "root",
+        "licence_path",
+        "integration_status"
+      ],
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1
+        },
+        "capability": {
+          "type": "string",
+          "minLength": 1
+        },
+        "engine": {
+          "type": "string"
+        },
+        "licence": {
+          "type": "string"
+        },
+        "stars": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "source_url": {
+          "type": "string"
+        },
+        "root": {
+          "type": "string"
+        },
+        "licence_path": {
+          "type": "string"
+        },
+        "integration_status": {
+          "enum": ["registry_only", "smoke_passed"]
+        }
+      }
+    },
+    "assemblyLicence": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["module_id", "capability", "licence", "source_url", "licence_path"],
+      "properties": {
+        "module_id": {"type": "string", "minLength": 1},
+        "capability": {"type": "string", "minLength": 1},
+        "licence": {"type": "string"},
+        "source_url": {"type": "string"},
+        "licence_path": {"type": "string"}
+      }
+    },
+    "assemblyDependency": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["from", "to", "type", "reason"],
+      "properties": {
+        "from": {"type": "string", "minLength": 1},
+        "to": {"type": "string", "minLength": 1},
+        "type": {"const": "requires"},
+        "reason": {"type": "string"}
+      }
+    },
+    "assemblyConflict": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["capabilities", "severity", "reason"],
+      "properties": {
+        "capabilities": {
+          "type": "array",
+          "minItems": 2,
+          "items": {"type": "string", "minLength": 1}
+        },
+        "severity": {"enum": ["warning", "blocking"]},
+        "reason": {"type": "string"}
+      }
+    },
+    "assemblyTest": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "name", "type", "expected", "capability_ids"],
+      "properties": {
+        "id": {"type": "string", "pattern": "^T-CAP-[a-z0-9-]+$"},
+        "name": {"type": "string", "minLength": 1},
+        "type": {"enum": ["integration", "play", "build"]},
+        "expected": {"type": "string", "minLength": 1},
+        "capability_ids": {
+          "type": "array",
+          "minItems": 1,
+          "items": {"type": "string", "minLength": 1}
+        }
+      }
+    },
+    "assemblyBlocker": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["capability_id", "reason", "remediation"],
+      "properties": {
+        "capability_id": {"type": "string", "minLength": 1},
+        "reason": {"type": "string", "minLength": 1},
+        "remediation": {"type": "string", "minLength": 1}
+      }
+    },
+    "assemblySkip": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["capability_id", "reason"],
+      "properties": {
+        "capability_id": {"type": "string", "minLength": 1},
+        "reason": {"type": "string", "minLength": 1}
+      }
+    },
+    "semver": {
+      "type": "string",
+      "pattern": "^(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)(?:-[0-9A-Za-z.-]+)?(?:\\+[0-9A-Za-z.-]+)?$"
+    },
+    "pinnedVersion": {
+      "type": "string",
+      "minLength": 1,
+      "pattern": "^\\S+$",
+      "description": "'Latest' is not a version. Must be an exact, reproducible version string."
+    },
+    "ownership": {
+      "type": "object",
+      "additionalProperties": false,
+      "patternProperties": {
+        "^x-": true
+      },
+      "properties": {
+        "identity": { "type": "string" },
+        "engine": { "type": "string" },
+        "game": { "type": "string" },
+        "art": { "type": "string" },
+        "assets": { "type": "string" },
+        "production": { "type": "string" },
+        "custom": { "type": "string" },
+        "generated_assets": { "type": "string" },
+        "releases": { "type": "string" },
+        "reports": { "type": "string" }
+      }
+    },
+    "identity": {
+      "type": "object",
+      "additionalProperties": false,
+      "patternProperties": {
+        "^x-": true
+      },
+      "required": ["name", "logline", "pillars"],
+      "properties": {
+        "name": {
+          "type": "string",
+          "minLength": 1
+        },
+        "working_title": {
+          "type": "string"
+        },
+        "studio": {
+          "type": "string"
+        },
+        "brand": {
+          "type": "object",
+          "additionalProperties": false,
+          "patternProperties": {
+            "^x-": true
+          },
+          "properties": {
+            "name": { "type": "string" },
+            "logo_ref": { "type": "string" },
+            "guidelines_ref": { "type": "string" }
+          }
+        },
+        "logline": {
+          "type": "string",
+          "minLength": 1
+        },
+        "pitch": {
+          "type": "string"
+        },
+        "audience": {
+          "type": "string"
+        },
+        "pillars": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "$ref": "#/$defs/pillar"
+          }
+        }
+      }
+    },
+    "pillar": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "title", "description"],
+      "properties": {
+        "id": {
+          "type": "string",
+          "pattern": "^P-[0-9]{2}$"
+        },
+        "title": {
+          "type": "string",
+          "minLength": 1
+        },
+        "description": {
+          "type": "string",
+          "minLength": 1
+        }
+      }
+    },
+    "engine": {
+      "type": "object",
+      "additionalProperties": false,
+      "patternProperties": {
+        "^x-": true
+      },
+      "required": [
+        "name",
+        "version",
+        "render_pipeline",
+        "language",
+        "server_stack",
+        "adapter_version",
+        "toolchain"
+      ],
+      "properties": {
+        "name": {
+          "enum": ["unity", "unreal", "godot", "bevy"]
+        },
+        "version": {
+          "$ref": "#/$defs/pinnedVersion"
+        },
+        "render_pipeline": {
+          "type": "string",
+          "minLength": 1
+        },
+        "language": {
+          "type": "string",
+          "minLength": 1
+        },
+        "server_stack": {
+          "enum": ["none", "spacetimedb", "nakama", "steam", "custom"]
+        },
+        "server_version": {
+          "$ref": "#/$defs/pinnedVersion"
+        },
+        "adapter_version": {
+          "$ref": "#/$defs/pinnedVersion"
+        },
+        "mcp_profile": {
+          "type": "string"
+        },
+        "toolchain": {
+          "type": "object",
+          "minProperties": 1,
+          "propertyNames": {
+            "pattern": "^[a-z][a-z0-9_.-]*$"
+          },
+          "additionalProperties": {
+            "$ref": "#/$defs/pinnedVersion"
+          }
+        }
+      }
+    },
+    "game": {
+      "type": "object",
+      "additionalProperties": false,
+      "patternProperties": {
+        "^x-": true
+      },
+      "required": [
+        "genres",
+        "perspective",
+        "players",
+        "loops",
+        "features",
+        "content_matrix",
+        "world",
+        "economy",
+        "ui",
+        "audio"
+      ],
+      "properties": {
+        "genres": {
+          "type": "array",
+          "minItems": 1,
+          "items": { "type": "string", "minLength": 1 }
+        },
+        "perspective": {
+          "enum": [
+            "first_person",
+            "third_person",
+            "top_down",
+            "isometric",
+            "side_scroller",
+            "rts",
+            "mixed",
+            "other"
+          ]
+        },
+        "players": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["mode"],
+          "properties": {
+            "mode": {
+              "enum": ["single", "local_coop", "online_coop", "competitive", "mmo"]
+            },
+            "scale": { "type": "string" },
+            "min_players": { "type": "integer", "minimum": 1 },
+            "max_players": { "type": "integer", "minimum": 1 }
+          }
+        },
+        "loops": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/gameLoop"
+          }
+        },
+        "features": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "$ref": "#/$defs/feature"
+          }
+        },
+        "content_matrix": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/contentRow"
+          }
+        },
+        "world": {
+          "$ref": "#/$defs/world"
+        },
+        "economy": {
+          "$ref": "#/$defs/economy"
+        },
+        "ui": {
+          "$ref": "#/$defs/uiPlan"
+        },
+        "audio": {
+          "$ref": "#/$defs/audioPlan"
+        }
+      }
+    },
+    "gameLoop": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "name", "description", "core"],
+      "properties": {
+        "id": {
+          "type": "string",
+          "pattern": "^L-[0-9]{2}$"
+        },
+        "name": { "type": "string", "minLength": 1 },
+        "description": { "type": "string", "minLength": 1 },
+        "core": { "type": "boolean" }
+      }
+    },
+    "feature": {
+      "type": "object",
+      "additionalProperties": false,
+      "patternProperties": {
+        "^x-": true
+      },
+      "required": [
+        "id",
+        "name",
+        "description",
+        "design_note",
+        "owner",
+        "priority",
+        "status",
+        "milestone_id",
+        "acceptance_test_ids"
+      ],
+      "properties": {
+        "id": {
+          "type": "string",
+          "pattern": "^F-[0-9]{3}$"
+        },
+        "name": { "type": "string", "minLength": 1 },
+        "description": { "type": "string", "minLength": 1 },
+        "design_note": { "type": "string", "minLength": 1 },
+        "design_brief_id": { "type": "string", "minLength": 1 },
+        "design_brief_revision": { "type": "integer", "minimum": 1 },
+        "design_skills": {
+          "type": "array",
+          "items": { "type": "string", "minLength": 1 }
+        },
+        "design_brief_source": { "type": "string" },
+        "owner": { "type": "string", "minLength": 1 },
+        "priority": {
+          "enum": ["must", "should", "could"]
+        },
+        "status": {
+          "enum": ["designed", "planned", "in_progress", "implemented", "verified", "deferred"]
+        },
+        "milestone_id": {
+          "type": "string",
+          "pattern": "^M-[0-9]{2,3}$"
+        },
+        "acceptance_test_ids": {
+          "type": "array",
+          "minItems": 1,
+          "items": { "type": "string", "pattern": "^T-[0-9]{3}$" }
+        },
+        "asset_ids": {
+          "type": "array",
+          "items": { "type": "string", "pattern": "^AST-[A-Za-z0-9._-]+$" }
+        },
+        "reference_ids": {
+          "type": "array",
+          "items": { "type": "string", "pattern": "^REF-[0-9]{3}$" }
+        },
+        "level_ids": {
+          "type": "array",
+          "items": { "type": "string", "pattern": "^LVL-[A-Za-z0-9._-]+$" }
+        },
+        "notes": { "type": "string" }
+      }
+    },
+    "contentRow": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["area", "content_type", "target_count"],
+      "properties": {
+        "area": { "type": "string", "minLength": 1 },
+        "content_type": { "type": "string", "minLength": 1 },
+        "target_count": { "type": "integer", "minimum": 0 },
+        "notes": { "type": "string" }
+      }
+    },
+    "world": {
+      "type": "object",
+      "additionalProperties": false,
+      "patternProperties": {
+        "^x-": true
+      },
+      "required": ["setting", "tone", "levels"],
+      "properties": {
+        "setting": { "type": "string", "minLength": 1 },
+        "tone": { "type": "string" },
+        "biomes": {
+          "type": "array",
+          "items": { "type": "string" }
+        },
+        "levels": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "$ref": "#/$defs/level"
+          }
+        }
+      }
+    },
+    "level": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "name",
+        "kind",
+        "brief",
+        "feature_ids",
+        "milestone_id",
+        "target_render"
+      ],
+      "properties": {
+        "id": { "type": "string", "pattern": "^LVL-[A-Za-z0-9._-]+$" },
+        "name": { "type": "string", "minLength": 1 },
+        "kind": {
+          "enum": ["outdoor", "indoor", "dungeon", "hub", "menu", "test"]
+        },
+        "brief": { "type": "string", "minLength": 1 },
+        "feature_ids": {
+          "type": "array",
+          "minItems": 1,
+          "items": { "type": "string", "pattern": "^F-[0-9]{3}$" }
+        },
+        "asset_ids": {
+          "type": "array",
+          "items": { "type": "string", "pattern": "^AST-[A-Za-z0-9._-]+$" }
+        },
+        "milestone_id": { "type": "string", "pattern": "^M-[0-9]{2,3}$" },
+        "target_render": { "type": "string", "minLength": 1 },
+        "notes": { "type": "string" }
+      }
+    },
+    "economy": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["currencies", "sinks", "sources", "progression"],
+      "properties": {
+        "currencies": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["id", "name"],
+            "properties": {
+              "id": { "type": "string", "minLength": 1 },
+              "name": { "type": "string", "minLength": 1 },
+              "description": { "type": "string" }
+            }
+          }
+        },
+        "sinks": {
+          "type": "array",
+          "items": { "type": "string", "minLength": 1 }
+        },
+        "sources": {
+          "type": "array",
+          "items": { "type": "string", "minLength": 1 }
+        },
+        "progression": { "type": "string" }
+      }
+    },
+    "uiPlan": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["screens", "hud"],
+      "properties": {
+        "screens": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/uiScreen"
+          }
+        },
+        "hud": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/uiScreen"
+          }
+        },
+        "style_target_ref": { "type": "string" }
+      }
+    },
+    "uiScreen": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "name", "purpose", "milestone_id"],
+      "properties": {
+        "id": { "type": "string", "pattern": "^UI-[0-9]{2}$" },
+        "name": { "type": "string", "minLength": 1 },
+        "purpose": { "type": "string", "minLength": 1 },
+        "milestone_id": { "type": "string", "pattern": "^M-[0-9]{2,3}$" }
+      }
+    },
+    "audioPlan": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["music", "sfx"],
+      "properties": {
+        "music": {
+          "type": "array",
+          "items": { "type": "string" }
+        },
+        "sfx": {
+          "type": "array",
+          "items": { "type": "string" }
+        },
+        "vo": {
+          "type": "array",
+          "items": { "type": "string" }
+        },
+        "mix_notes": { "type": "string" }
+      }
+    },
+    "art": {
+      "type": "object",
+      "additionalProperties": false,
+      "patternProperties": {
+        "^x-": true
+      },
+      "required": ["style", "targets", "palette", "references", "approved_concepts"],
+      "properties": {
+        "style": { "type": "string", "minLength": 1 },
+        "targets": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/artTarget"
+          }
+        },
+        "palette": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/paletteEntry"
+          }
+        },
+        "references": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/reference"
+          }
+        },
+        "approved_concepts": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/conceptApproval"
+          }
+        }
+      }
+    },
+    "artTarget": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "name", "path", "milestone_id", "approved"],
+      "properties": {
+        "id": { "type": "string", "pattern": "^ART-[0-9]{3}$" },
+        "name": { "type": "string", "minLength": 1 },
+        "path": { "type": "string", "minLength": 1 },
+        "milestone_id": { "type": "string", "pattern": "^M-[0-9]{2,3}$" },
+        "feature_ids": {
+          "type": "array",
+          "items": { "type": "string", "pattern": "^F-[0-9]{3}$" }
+        },
+        "level_ids": {
+          "type": "array",
+          "items": { "type": "string", "pattern": "^LVL-[A-Za-z0-9._-]+$" }
+        },
+        "approved": { "type": "boolean" },
+        "approved_by": { "type": ["string", "null"] },
+        "approved_at": { "type": ["string", "null"], "format": "date-time" },
+        "rights_note": { "type": "string" },
+        "comparison_mode": {
+          "enum": ["side_by_side", "slider", "video", "none"]
+        }
+      },
+      "allOf": [
+        {
+          "if": {
+            "properties": { "approved": { "const": true } },
+            "required": ["approved"]
+          },
+          "then": {
+            "required": ["approved_by", "approved_at"]
+          }
+        }
+      ]
+    },
+    "paletteEntry": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["name", "hex"],
+      "properties": {
+        "name": { "type": "string", "minLength": 1 },
+        "hex": { "type": "string", "pattern": "^#[0-9A-Fa-f]{6}$" },
+        "usage": { "type": "string" }
+      }
+    },
+    "reference": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "title", "path", "kind", "rights_note", "usage"],
+      "properties": {
+        "id": { "type": "string", "pattern": "^REF-[0-9]{3}$" },
+        "title": { "type": "string", "minLength": 1 },
+        "path": { "type": "string", "minLength": 1 },
+        "kind": {
+          "enum": ["concept", "style", "photo", "material", "audio", "other"]
+        },
+        "source": { "type": "string" },
+        "rights_note": { "type": "string", "minLength": 1 },
+        "usage": {
+          "enum": ["style_only", "approved_source"]
+        },
+        "used_for": { "type": "string" }
+      }
+    },
+    "conceptApproval": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["reference_id", "approved_by", "approved_at"],
+      "properties": {
+        "reference_id": { "type": "string", "pattern": "^REF-[0-9]{3}$" },
+        "approved_by": { "type": "string", "minLength": 1 },
+        "approved_at": { "type": "string", "format": "date-time" },
+        "notes": { "type": "string" }
+      }
+    },
+    "assets": {
+      "type": "object",
+      "additionalProperties": false,
+      "patternProperties": {
+        "^x-": true
+      },
+      "required": ["selected", "generated", "gaps", "licences"],
+      "properties": {
+        "selected": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/asset"
+          }
+        },
+        "generated": {
+          "type": "array",
+          "description": "IDs of records in the top-level generated_assets array.",
+          "items": { "type": "string", "pattern": "^AST-[A-Za-z0-9._-]+$" }
+        },
+        "gaps": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/assetGap"
+          }
+        },
+        "licences": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/licence"
+          }
+        }
+      }
+    },
+    "asset": {
+      "type": "object",
+      "additionalProperties": false,
+      "patternProperties": {
+        "^x-": true
+      },
+      "required": [
+        "id",
+        "name",
+        "type",
+        "source",
+        "licence_id",
+        "status",
+        "placeholder",
+        "milestone_id"
+      ],
+      "properties": {
+        "id": { "type": "string", "pattern": "^AST-[A-Za-z0-9._-]+$" },
+        "name": { "type": "string", "minLength": 1 },
+        "type": {
+          "enum": [
+            "model",
+            "texture",
+            "material",
+            "audio",
+            "music",
+            "ui",
+            "vfx",
+            "animation",
+            "font",
+            "data",
+            "other"
+          ]
+        },
+        "source": { "enum": ["dex", "authored", "external"] },
+        "dex": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["pack_id", "member_path"],
+          "properties": {
+            "pack_id": { "type": "string", "minLength": 1 },
+            "member_path": { "type": "string", "minLength": 1 },
+            "asset_id": { "type": "string" }
+          }
+        },
+        "path": { "type": "string" },
+        "licence_id": { "type": "string", "pattern": "^LIC-[A-Za-z0-9._-]+$" },
+        "engine_import": {
+          "$ref": "#/$defs/engineImport"
+        },
+        "status": {
+          "enum": ["candidate", "selected", "approved", "rejected", "archived"]
+        },
+        "placeholder": { "type": "boolean" },
+        "milestone_id": { "type": "string", "pattern": "^M-[0-9]{2,3}$" },
+        "feature_ids": {
+          "type": "array",
+          "items": { "type": "string", "pattern": "^F-[0-9]{3}$" }
+        },
+        "hash": { "type": "string" },
+        "preview_path": { "type": "string" },
+        "provenance": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "provider": { "type": "string" },
+            "model": { "type": "string" },
+            "prompt_ref": { "type": "string" },
+            "generated_asset_id": { "type": "string" },
+            "tool": { "type": "string" },
+            "notes": { "type": "string" }
+          }
+        }
+      },
+      "allOf": [
+        {
+          "if": {
+            "properties": { "source": { "const": "dex" } },
+            "required": ["source"]
+          },
+          "then": {
+            "required": ["dex"]
+          }
+        }
+      ]
+    },
+    "engineImport": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["scale", "units", "forward", "up", "pivot"],
+      "properties": {
+        "scale": { "type": "number", "exclusiveMinimum": 0 },
+        "units": { "enum": ["m", "cm", "mm", "ft", "in"] },
+        "forward": { "enum": ["+z", "-z", "+x", "-x"] },
+        "up": { "enum": ["+y", "-y"] },
+        "pivot": { "enum": ["origin", "base", "center", "custom"] },
+        "collision": { "enum": ["none", "box", "convex", "mesh", "complex"] },
+        "lods": { "type": "integer", "minimum": 0 },
+        "materials": { "type": "integer", "minimum": 0 },
+        "texture_max": { "type": "integer", "minimum": 0 },
+        "compression": { "type": "string" },
+        "import_preset": { "type": "string" }
+      }
+    },
+    "assetGap": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "description", "resolution"],
+      "properties": {
+        "id": { "type": "string", "pattern": "^GAP-[0-9]{3}$" },
+        "description": { "type": "string", "minLength": 1 },
+        "feature_id": { "type": "string", "pattern": "^F-[0-9]{3}$" },
+        "level_id": { "type": "string", "pattern": "^LVL-[A-Za-z0-9._-]+$" },
+        "resolution": {
+          "enum": ["search", "generate", "model", "defer"]
+        },
+        "accepted_by": { "type": "string" },
+        "accepted_at": { "type": "string", "format": "date-time" },
+        "notes": { "type": "string" }
+      },
+      "allOf": [
+        {
+          "if": {
+            "properties": { "resolution": { "const": "defer" } },
+            "required": ["resolution"]
+          },
+          "then": {
+            "required": ["accepted_by", "accepted_at"]
+          }
+        }
+      ]
+    },
+    "licence": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "name",
+        "redistribution",
+        "commercial_use",
+        "attribution_required"
+      ],
+      "properties": {
+        "id": { "type": "string", "pattern": "^LIC-[A-Za-z0-9._-]+$" },
+        "name": { "type": "string", "minLength": 1 },
+        "spdx": { "type": "string" },
+        "source_url": { "type": "string" },
+        "redistribution": { "type": "boolean" },
+        "commercial_use": { "type": "boolean" },
+        "attribution_required": { "type": "boolean" },
+        "text_path": { "type": "string" },
+        "notes": { "type": "string" }
+      }
+    },
+    "production": {
+      "type": "object",
+      "additionalProperties": false,
+      "patternProperties": {
+        "^x-": true
+      },
+      "required": [
+        "milestones",
+        "budget",
+        "providers",
+        "risks",
+        "decisions",
+        "tests",
+        "completeness"
+      ],
+      "properties": {
+        "milestones": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "$ref": "#/$defs/milestone"
+          }
+        },
+        "budget": {
+          "$ref": "#/$defs/budget"
+        },
+        "providers": {
+          "$ref": "#/$defs/providerRouting"
+        },
+        "risks": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/risk"
+          }
+        },
+        "decisions": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/decision"
+          }
+        },
+        "tests": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "$ref": "#/$defs/test"
+          }
+        },
+        "completeness": {
+          "$ref": "#/$defs/completenessRef"
+        }
+      }
+    },
+    "milestone": {
+      "type": "object",
+      "additionalProperties": false,
+      "patternProperties": {
+        "^x-": true
+      },
+      "required": [
+        "id",
+        "name",
+        "order",
+        "objective",
+        "status",
+        "target_render",
+        "definition_of_done",
+        "feature_ids",
+        "acceptance_test_ids"
+      ],
+      "properties": {
+        "id": { "type": "string", "pattern": "^M-[0-9]{2,3}$" },
+        "name": { "type": "string", "minLength": 1 },
+        "order": { "type": "integer", "minimum": 1 },
+        "objective": { "type": "string", "minLength": 1 },
+        "status": {
+          "enum": ["planned", "active", "blocked", "complete", "verified", "deferred"]
+        },
+        "target_render": { "type": "string", "minLength": 1 },
+        "definition_of_done": {
+          "type": "array",
+          "minItems": 1,
+          "items": { "type": "string", "minLength": 1 }
+        },
+        "feature_ids": {
+          "type": "array",
+          "minItems": 1,
+          "items": { "type": "string", "pattern": "^F-[0-9]{3}$" }
+        },
+        "acceptance_test_ids": {
+          "type": "array",
+          "minItems": 1,
+          "items": { "type": "string", "pattern": "^T-[0-9]{3}$" }
+        },
+        "report_path": { "type": "string" },
+        "planned_start": { "type": "string", "format": "date" },
+        "planned_end": { "type": "string", "format": "date" }
+      }
+    },
+    "budget": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "currency",
+        "paid_jobs_enabled",
+        "project",
+        "categories",
+        "alert_threshold_pct"
+      ],
+      "properties": {
+        "currency": { "type": "string", "pattern": "^[A-Z]{3}$" },
+        "paid_jobs_enabled": { "type": "boolean" },
+        "project": {
+          "$ref": "#/$defs/budgetCaps"
+        },
+        "providers": {
+          "type": "object",
+          "additionalProperties": {
+            "$ref": "#/$defs/budgetCaps"
+          }
+        },
+        "categories": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["text", "image", "model3d", "audio", "code"],
+          "properties": {
+            "text": { "$ref": "#/$defs/budgetCaps" },
+            "image": { "$ref": "#/$defs/budgetCaps" },
+            "model3d": { "$ref": "#/$defs/budgetCaps" },
+            "audio": { "$ref": "#/$defs/budgetCaps" },
+            "code": { "$ref": "#/$defs/budgetCaps" }
+          }
+        },
+        "alert_threshold_pct": { "type": "integer", "minimum": 1, "maximum": 100 },
+        "ledger_path": { "type": "string" },
+        "notes": { "type": "string" }
+      }
+    },
+    "budgetCaps": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["soft_cap", "hard_cap"],
+      "properties": {
+        "soft_cap": { "type": "number", "minimum": 0 },
+        "hard_cap": { "type": "number", "minimum": 0 }
+      }
+    },
+    "providerRouting": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["roles"],
+      "properties": {
+        "roles": {
+          "type": "object",
+          "minProperties": 1,
+          "additionalProperties": false,
+          "properties": {
+            "planner": { "$ref": "#/$defs/providerRoute" },
+            "designer": { "$ref": "#/$defs/providerRoute" },
+            "vision_critic": { "$ref": "#/$defs/providerRoute" },
+            "coder": { "$ref": "#/$defs/providerRoute" },
+            "image_generator": { "$ref": "#/$defs/providerRoute" },
+            "model_3d": { "$ref": "#/$defs/providerRoute" },
+            "audio": { "$ref": "#/$defs/providerRoute" }
+          }
+        }
+      }
+    },
+    "providerRoute": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["provider", "model", "mode", "approved"],
+      "properties": {
+        "provider": { "type": "string", "minLength": 1 },
+        "model": { "type": "string", "minLength": 1 },
+        "mode": { "enum": ["free_preview", "paid", "local", "subscription"] },
+        "approved": { "type": "boolean" },
+        "capabilities": {
+          "type": "array",
+          "items": {
+            "enum": [
+              "text",
+              "reasoning",
+              "vision",
+              "image",
+              "model3d",
+              "code",
+              "audio",
+              "embeddings"
+            ]
+          }
+        },
+        "fallback": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["provider", "model"],
+            "properties": {
+              "provider": { "type": "string", "minLength": 1 },
+              "model": { "type": "string", "minLength": 1 },
+              "mode": { "enum": ["free_preview", "paid", "local", "subscription"] }
+            }
+          }
+        }
+      }
+    },
+    "risk": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "title", "likelihood", "impact", "mitigation", "owner", "status"],
+      "properties": {
+        "id": { "type": "string", "pattern": "^R-[0-9]{3}$" },
+        "title": { "type": "string", "minLength": 1 },
+        "likelihood": { "enum": ["low", "medium", "high"] },
+        "impact": { "enum": ["low", "medium", "high"] },
+        "mitigation": { "type": "string", "minLength": 1 },
+        "owner": { "type": "string", "minLength": 1 },
+        "status": { "enum": ["open", "mitigated", "accepted", "closed"] }
+      }
+    },
+    "decision": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "title", "decision", "status", "date"],
+      "properties": {
+        "id": { "type": "string", "pattern": "^DEC-[0-9]{3}$" },
+        "title": { "type": "string", "minLength": 1 },
+        "decision": { "type": "string", "minLength": 1 },
+        "rationale": { "type": "string" },
+        "alternatives": {
+          "type": "array",
+          "items": { "type": "string" }
+        },
+        "status": { "enum": ["decided", "open", "superseded"] },
+        "date": { "type": "string", "format": "date" },
+        "owner": { "type": "string" },
+        "supersedes": { "type": "string" }
+      }
+    },
+    "test": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "name", "type", "expected", "status"],
+      "properties": {
+        "id": { "type": "string", "pattern": "^T-[0-9]{3}$" },
+        "name": { "type": "string", "minLength": 1 },
+        "type": {
+          "enum": ["unit", "integration", "play", "visual", "build", "release_gate", "manual"]
+        },
+        "command": { "type": "string" },
+        "expected": { "type": "string", "minLength": 1 },
+        "status": { "enum": ["planned", "passing", "failing", "blocked", "deferred"] },
+        "evidence": { "type": "string" }
+      }
+    },
+    "completenessRef": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["audit_id", "status", "accepted_gap_ids"],
+      "properties": {
+        "audit_id": { "type": ["string", "null"] },
+        "status": { "enum": ["not_run", "green", "amber", "red"] },
+        "accepted_gap_ids": {
+          "type": "array",
+          "items": { "type": "string", "pattern": "^AGAP-[0-9]{3}$" }
+        }
+      }
+    },
+    "custom": {
+      "type": "object",
+      "additionalProperties": false,
+      "patternProperties": {
+        "^x-": true
+      },
+      "required": ["tools", "user_requirements", "pipeline_notes"],
+      "properties": {
+        "tools": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/tool"
+          }
+        },
+        "user_requirements": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/userRequirement"
+          }
+        },
+        "pipeline_notes": {
+          "type": "array",
+          "items": { "type": "string" }
+        }
+      }
+    },
+    "tool": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["name", "purpose", "required", "available"],
+      "properties": {
+        "name": { "type": "string", "minLength": 1 },
+        "purpose": { "type": "string", "minLength": 1 },
+        "required": { "type": "boolean" },
+        "available": { "type": "boolean" },
+        "version": { "type": "string" },
+        "licence": { "type": "string" },
+        "install_notes": { "type": "string" }
+      },
+      "allOf": [
+        {
+          "if": {
+            "properties": { "required": { "const": true } },
+            "required": ["required"]
+          },
+          "then": {
+            "properties": { "available": { "const": true } }
+          }
+        }
+      ]
+    },
+    "userRequirement": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["requirement", "status"],
+      "properties": {
+        "requirement": { "type": "string", "minLength": 1 },
+        "captured_from": { "type": "string" },
+        "decision_id": { "type": "string", "pattern": "^DEC-[0-9]{3}$" },
+        "status": { "enum": ["captured", "planned", "implemented", "deferred", "rejected"] }
+      }
+    },
+    "templateRef": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["template_id", "version", "status"],
+      "properties": {
+        "template_id": { "type": "string", "pattern": "^TPL-[A-Za-z0-9._-]+$" },
+        "version": { "$ref": "#/$defs/semver" },
+        "status": { "enum": ["draft", "candidate", "approved", "published", "deprecated"] },
+        "source_project_id": { "type": "string" }
+      }
+    },
+    "generatedAsset": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "name",
+        "category",
+        "source_path",
+        "status",
+        "hash",
+        "created_at",
+        "placeholder",
+        "licence_id"
+      ],
+      "properties": {
+        "id": { "type": "string", "pattern": "^AST-[A-Za-z0-9._-]+$" },
+        "project_id": { "type": "string" },
+        "milestone_id": { "type": "string", "pattern": "^M-[0-9]{2,3}$" },
+        "feature_id": { "type": "string", "pattern": "^F-[0-9]{3}$" },
+        "name": { "type": "string", "minLength": 1 },
+        "description": { "type": "string" },
+        "category": {
+          "enum": [
+            "model",
+            "texture",
+            "material",
+            "audio",
+            "music",
+            "sfx",
+            "ui",
+            "vfx",
+            "animation",
+            "image",
+            "other"
+          ]
+        },
+        "kind": { "type": "string" },
+        "ext": { "type": "string" },
+        "source_path": { "type": "string", "minLength": 1 },
+        "final_path": { "type": "string" },
+        "preview_path": { "type": "string" },
+        "provider": { "type": "string" },
+        "model": { "type": "string" },
+        "prompt": { "type": "string" },
+        "seed": { "type": ["string", "integer"] },
+        "pipeline": { "type": "string" },
+        "tool": { "type": "string" },
+        "licence_id": { "type": "string", "pattern": "^LIC-[A-Za-z0-9._-]+$" },
+        "rights_note": { "type": "string" },
+        "hash": { "type": "string" },
+        "perceptual_hash": { "type": "string" },
+        "version": { "type": "string" },
+        "width": { "type": "integer", "minimum": 0 },
+        "height": { "type": "integer", "minimum": 0 },
+        "poly_count": { "type": "integer", "minimum": 0 },
+        "duration": { "type": "number", "minimum": 0 },
+        "status": {
+          "enum": ["pending", "approved", "rejected", "source_only", "archived"]
+        },
+        "tags": {
+          "type": "array",
+          "items": { "type": "string" }
+        },
+        "engine_import": { "$ref": "#/$defs/engineImport" },
+        "created_at": { "type": "string", "format": "date-time" },
+        "approved_by": { "type": ["string", "null"] },
+        "approved_at": { "type": ["string", "null"], "format": "date-time" },
+        "placeholder": { "type": "boolean" }
+      },
+      "allOf": [
+        {
+          "if": {
+            "properties": { "status": { "const": "approved" } },
+            "required": ["status"]
+          },
+          "then": {
+            "required": ["approved_by", "approved_at"]
+          }
+        },
+        {
+          "if": {
+            "properties": { "status": { "enum": ["source_only", "rejected"] } },
+            "required": ["status"]
+          },
+          "then": {
+            "properties": { "placeholder": { "const": true } }
+          }
+        }
+      ]
+    },
+    "release": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "version", "status", "platforms", "artifacts", "report_id"],
+      "properties": {
+        "id": { "type": "string", "pattern": "^REL-[A-Za-z0-9._-]+$" },
+        "version": { "$ref": "#/$defs/semver" },
+        "status": { "enum": ["draft", "qa", "approved", "published", "archived"] },
+        "platforms": {
+          "type": "array",
+          "minItems": 1,
+          "items": { "enum": ["windows", "linux", "macos", "webgl", "android", "ios"] }
+        },
+        "artifacts": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "$ref": "#/$defs/releaseArtifact"
+          }
+        },
+        "release_notes_path": { "type": "string" },
+        "report_id": { "type": "string", "pattern": "^RPT-[A-Za-z0-9._-]+$" },
+        "published_at": { "type": ["string", "null"], "format": "date-time" },
+        "known_issues": {
+          "type": "array",
+          "items": { "type": "string" }
+        },
+        "system_requirements": { "type": "string" },
+        "checksums_path": { "type": "string" }
+      }
+    },
+    "releaseArtifact": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["platform", "path", "bytes", "sha256"],
+      "properties": {
+        "platform": { "enum": ["windows", "linux", "macos", "webgl", "android", "ios"] },
+        "path": { "type": "string", "minLength": 1 },
+        "bytes": { "type": "integer", "minimum": 0 },
+        "sha256": { "type": "string", "pattern": "^[a-f0-9]{64}$" }
+      }
+    },
+    "report": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "release_id", "version", "html_path", "generated_at"],
+      "properties": {
+        "id": { "type": "string", "pattern": "^RPT-[A-Za-z0-9._-]+$" },
+        "release_id": { "type": "string", "pattern": "^REL-[A-Za-z0-9._-]+$" },
+        "version": { "$ref": "#/$defs/semver" },
+        "html_path": { "type": "string", "minLength": 1 },
+        "pdf_path": { "type": "string" },
+        "media_path": { "type": "string" },
+        "stats_path": { "type": "string" },
+        "generated_at": { "type": "string", "format": "date-time" }
+      }
+    }
+  }
+}

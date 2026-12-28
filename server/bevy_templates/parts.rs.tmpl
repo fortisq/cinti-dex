@@ -1,0 +1,594 @@
+//! What turns on a vehicle by itself: wheels, tracks, rotors, the turret, and the body that
+//! leans when it starts, stops, turns or is hit. The game only moves the actor.
+
+use bevy::math::{Affine2, Affine3A};
+use bevy::mesh::{Indices, VertexAttributeValues};
+use bevy::prelude::*;
+use std::collections::HashMap;
+use std::f32::consts::{PI, TAU};
+
+use crate::actors::{DexAim, DexBody, DexSwing};
+use crate::moves::{Dice, DexHit, Fallen};
+use crate::scene::DexModel;
+
+const AIM_SPEED: f32 = 2.2; // radians per second
+const ROTOR_SPEED: f32 = 22.0;
+const MOST_STEER: f32 = 0.55;
+/// A track shows this many steps before its picture repeats.
+const TRACK_STEPS: usize = 16;
+pub const WRECK_COLOUR: Color = Color::srgb(0.45, 0.42, 0.395);
+
+/// How an actor really moves, measured from where the game puts it.
+#[derive(Component, Default)]
+pub struct Travel {
+    /// Metres per second in the world, smoothed.
+    pub velocity: Vec3,
+    /// Metres it went forward in this frame, and how far it turned to the left (radians).
+    pub step: f32,
+    pub turned: f32,
+    /// Smoothed: metres per second forward, radians per second, metres per second squared.
+    pub speed: f32,
+    pub turn: f32,
+    push: f32,
+    last: Option<(Vec3, f32)>,
+}
+
+/// How the body of a vehicle behaves.
+#[derive(Component)]
+pub struct Lean {
+    kind: Ride,
+    actor: Entity,
+    rest: Transform,
+    /// Pitch (nose down) and roll (left side up), and how fast they change.
+    now: Vec2,
+    speed: Vec2,
+    dice: Dice,
+    seed: f32,
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Ride {
+    Ground,
+    Hover,
+    Plane,
+    Boat,
+}
+
+/// A part that turns around its own middle.
+#[derive(Component)]
+pub struct DexPart {
+    actor: Entity,
+    kind: Part,
+    rest: Transform,
+    pivot: Vec3,
+    axis: Vec3,
+    /// The upright axis of the vehicle, seen from the part.
+    up: Vec3,
+    angle: f32,
+    steer: f32,
+    spin: f32,
+    /// From the vehicle's body to what the part hangs on.
+    above: Affine3A,
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Part {
+    Turret,
+    Rotor,
+    /// `side` and `ahead` are metres to the left and to the front of the vehicle's middle.
+    Wheel { radius: f32, side: f32, ahead: f32, steers: bool, base: f32 },
+    /// The hull of a track; its picture runs around it.
+    Track,
+}
+
+/// The surface of a track: its picture is moved along by the way travelled.
+#[derive(Component)]
+struct TrackSurface {
+    actor: Entity,
+    side: f32,
+    /// Picture lengths per metre, and in which direction the picture runs.
+    along: Vec2,
+    shift: f32,
+    step: usize,
+    base: Option<AssetId<StandardMaterial>>,
+}
+
+/// The same track material at `TRACK_STEPS` places of its picture, shared by all vehicles.
+#[derive(Resource, Default)]
+struct TrackMaterials {
+    sets: HashMap<(AssetId<StandardMaterial>, [i32; 2]), Vec<Handle<StandardMaterial>>>,
+    /// Which set and step a finished material is.
+    known: HashMap<AssetId<StandardMaterial>, AssetId<StandardMaterial>>,
+}
+
+pub fn plugin(app: &mut App) {
+    app.init_resource::<TrackMaterials>().add_systems(PostUpdate, (
+        measure_travel,
+        lean_bodies,
+        turn_parts,
+        run_tracks,
+    ).chain().before(TransformSystems::Propagate).before(bevy::app::AnimationSystems));
+}
+
+fn heading(turn: Quat) -> f32 {
+    let ahead = turn * Vec3::Z;
+    ahead.x.atan2(ahead.z)
+}
+
+/// The shortest way from one direction to another.
+fn turn_between(from: f32, to: f32) -> f32 {
+    (to - from + PI).rem_euclid(TAU) - PI
+}
+
+pub fn measure_travel(time: Res<Time>, mut actors: Query<(&Transform, &mut Travel)>) {
+    let delta = time.delta_secs();
+    if delta <= 0.0 {
+        return;
+    }
+    let soft = 1.0 - (-12.0 * delta).exp();
+    for (place, mut travel) in &mut actors {
+        let yaw = heading(place.rotation);
+        let (last, last_yaw) = travel.last.unwrap_or((place.translation, yaw));
+        let mut way = place.translation - last;
+        let mut turned = turn_between(last_yaw, yaw);
+        // A jump this large is a respawn, not a drive.
+        if way.length() / delta > 150.0 && way.length() > 3.0 {
+            (way, turned) = (Vec3::ZERO, 0.0);
+        }
+        travel.last = Some((place.translation, yaw));
+        travel.step = way.dot(place.rotation * Vec3::Z);
+        travel.turned = turned;
+        let velocity = travel.velocity + (way / delta - travel.velocity) * soft;
+        let speed = travel.speed + (travel.step / delta - travel.speed) * soft;
+        let push = ((speed - travel.speed) / delta).clamp(-40.0, 40.0);
+        travel.push += (push - travel.push) * soft;
+        travel.turn += (turned / delta - travel.turn) * soft;
+        travel.velocity = velocity;
+        travel.speed = speed;
+    }
+}
+
+/// Where a part is on its vehicle, and what is in it.
+pub struct Found<'a> {
+    pub entity: Entity,
+    pub name: &'a str,
+    pub parent_name: Option<&'a str>,
+    pub rest: Transform,
+    /// From the vehicle to what the part hangs on.
+    pub above: Affine3A,
+    /// The box around the part in its own directions.
+    pub low: Vec3,
+    pub high: Vec3,
+    pub surfaces: Vec<(Entity, Handle<Mesh>)>,
+}
+
+/// Finds the parts of a vehicle that turn and marks them.
+pub fn fit_out(
+    commands: &mut Commands, (actor, luck): (Entity, u32), bodies: &[(Entity, Transform)], model: &DexModel,
+    parts: &[Found], meshes: &Assets<Mesh>,
+) {
+    let mut found: Vec<(&Found, Part, Vec3)> = Vec::new();
+    let tracked = parts.iter().any(|part| is_track(part.name));
+    for part in parts {
+        let (turret, rotor) = part_kind(part.name);
+        let (low, high) = box_on_vehicle(part);
+        let (size, middle) = (high - low, (low + high) / 2.0);
+        if rotor {
+            // A rotor is flat: it turns around its thinnest side.
+            let own = part.high - part.low;
+            let axis = if own.y <= own.x && own.y <= own.z {
+                Vec3::Y
+            } else if own.x <= own.z {
+                Vec3::X
+            } else {
+                Vec3::Z
+            };
+            found.push((part, Part::Rotor, part.rest.rotation * axis));
+        } else if turret {
+            if !part.parent_name.is_some_and(|name| part_kind(name).0) {
+                found.push((part, Part::Turret, part.rest.rotation * Vec3::Y));
+            }
+        } else if is_track(part.name) {
+            found.push((part, Part::Track, Vec3::X));
+        } else if is_wheel(part.name, size, middle, model.height) {
+            let axis = part.above.inverse().transform_vector3(Vec3::X).normalize_or(Vec3::X);
+            found.push((part, Part::Wheel {
+                radius: (size.y.max(size.z) / 2.0).max(0.03),
+                side: middle.x,
+                ahead: middle.z,
+                steers: false,
+                base: 0.0,
+            }, axis));
+        }
+    }
+    // The front wheels steer: by their names, else those far enough in front.
+    let ahead: Vec<f32> = found.iter().filter_map(|(_, part, _)| match part {
+        Part::Wheel { ahead, .. } => Some(*ahead),
+        _ => None,
+    }).collect();
+    let front = ahead.iter().copied().fold(f32::MIN, f32::max);
+    let rear = ahead.iter().copied().fold(f32::MAX, f32::min);
+    let rotors_up = found.iter().any(|(_, part, axis)| *part == Part::Rotor && axis.y.abs() > 0.7);
+    for (part, kind, axis) in found {
+        let mut kind = kind;
+        if let Part::Wheel { ahead, steers, base, .. } = &mut kind {
+            *base = (front - rear).max(0.5);
+            *steers = !tracked && front - rear > 0.5 && *ahead > front - 0.2 * (front - rear);
+        }
+        if kind == Part::Track {
+            for (surface, mesh) in &part.surfaces {
+                let Some(mesh) = meshes.get(mesh) else { continue; };
+                let side = box_on_vehicle(part);
+                let along = picture_along(mesh, &(part.above * part.rest.compute_affine()));
+                if along.length() > 0.001 {
+                    commands.entity(*surface).insert(TrackSurface {
+                        actor,
+                        side: (side.0.x + side.1.x) / 2.0,
+                        along,
+                        shift: 0.0,
+                        step: usize::MAX,
+                        base: None,
+                    });
+                }
+            }
+        }
+        let up = part.above.inverse().transform_vector3(Vec3::Y).normalize_or(Vec3::Y);
+        commands.entity(part.entity).insert(DexPart {
+            actor,
+            kind,
+            rest: part.rest,
+            pivot: part.rest.transform_point((part.low + part.high) / 2.0),
+            axis,
+            up,
+            angle: 0.0,
+            steer: 0.0,
+            spin: ROTOR_SPEED,
+            above: part.above,
+        });
+    }
+    let kind = ride_of(model, rotors_up, !ahead.is_empty() || tracked);
+    for (body, rest) in bodies {
+        commands.entity(*body).insert(Lean {
+            kind,
+            actor,
+            rest: *rest,
+            now: Vec2::ZERO,
+            speed: Vec2::ZERO,
+            dice: Dice::new(luck),
+            seed: (luck % 97) as f32,
+        });
+    }
+}
+
+fn box_on_vehicle(part: &Found) -> (Vec3, Vec3) {
+    let place = part.above * part.rest.compute_affine();
+    let (mut low, mut high) = (Vec3::MAX, Vec3::MIN);
+    for corner in 0..8 {
+        let pick = |bit: usize, low: f32, high: f32| if corner >> bit & 1 == 0 { low } else { high };
+        let point = place.transform_point3(Vec3::new(
+            pick(0, part.low.x, part.high.x), pick(1, part.low.y, part.high.y),
+            pick(2, part.low.z, part.high.z)));
+        (low, high) = (low.min(point), high.max(point));
+    }
+    (low, high)
+}
+
+/// Is this part a turret or a rotor, by the name the artist gave it?
+fn part_kind(name: &str) -> (bool, bool) {
+    let name = name.to_lowercase();
+    let rotor = ["blade", "rotor", "propell"].iter().any(|word| name.contains(word))
+        && !name.contains("wiper")
+        || (name.contains("_prop_") && !name.starts_with("sm_prop") && !name.starts_with("sk_prop"))
+        || (name.contains("drone") && name.contains("_wing_"));
+    (name.contains("turret") && !rotor, rotor)
+}
+
+fn is_track(name: &str) -> bool {
+    let name = name.to_lowercase();
+    !name.contains("wheel")
+        && name.split('_').any(|word| matches!(word, "track" | "tracks" | "tread" | "treads" | "caterpillar"))
+}
+
+/// A wheel is round, upright, thin and low; the one in the driver's hands is not meant.
+fn is_wheel(name: &str, size: Vec3, middle: Vec3, height: f32) -> bool {
+    let name = name.to_lowercase();
+    let called = ["wheel", "tyre", "tire", "hubcap"].iter().any(|word| name.contains(word))
+        && !["steer", "spare", "helm", "wheelarch", "cover"].iter().any(|word| name.contains(word));
+    let round = size.y.min(size.z) > 0.7 * size.y.max(size.z);
+    let thin = size.x < 0.95 * size.y.max(size.z) || name.contains("wheels");
+    called && round && thin && middle.y < 0.6 * height.max(0.3)
+}
+
+fn ride_of(model: &DexModel, rotors_up: bool, wheels: bool) -> Ride {
+    let name = format!("{} {}", model.role, model.name).to_lowercase();
+    let has = |words: &[&str]| words.iter().any(|word| name.contains(word));
+    if rotors_up || has(&["drone", "helicopter", "hover", "ufo", "saucer"]) {
+        Ride::Hover
+    } else if has(&["plane", "aircraft", "airliner", "fighter-jet", "jet", "bomber", "glider", "spaceship"]) {
+        Ride::Plane
+    } else if !wheels && has(&["boat", "ship", "raft", "canoe", "kayak", "yacht", "ferry", "submarine"]) {
+        Ride::Boat
+    } else {
+        Ride::Ground
+    }
+}
+
+/// How the picture of a track runs along the vehicle on the side that lies on the ground:
+/// picture lengths per metre forward.
+fn picture_along(mesh: &Mesh, place: &Affine3A) -> Vec2 {
+    let Some(VertexAttributeValues::Float32x3(points)) = mesh.attribute(Mesh::ATTRIBUTE_POSITION) else {
+        return Vec2::ZERO;
+    };
+    let Some(VertexAttributeValues::Float32x2(uvs)) = mesh.attribute(Mesh::ATTRIBUTE_UV_0) else {
+        return Vec2::ZERO;
+    };
+    let corners: Vec<usize> = match mesh.indices() {
+        Some(Indices::U16(list)) => list.iter().map(|index| *index as usize).collect(),
+        Some(Indices::U32(list)) => list.iter().map(|index| *index as usize).collect(),
+        None => (0..points.len()).collect(),
+    };
+    let points: Vec<Vec3> = points.iter().map(|point| place.transform_point3(Vec3::from(*point))).collect();
+    let low = points.iter().map(|point| point.y).fold(f32::MAX, f32::min);
+    let high = points.iter().map(|point| point.y).fold(f32::MIN, f32::max);
+    let (mut sum, mut weight) = (Vec2::ZERO, 0.0);
+    for corner in corners.chunks_exact(3) {
+        let [a, b, c] = [points[corner[0]], points[corner[1]], points[corner[2]]];
+        let normal = (b - a).cross(c - a);
+        // Only faces that look down or up, in the lowest fifth of the track.
+        if normal.y.abs() < 0.8 * normal.length() || (a.y + b.y + c.y) / 3.0 > low + 0.2 * (high - low) {
+            continue;
+        }
+        let [ta, tb, tc] = [0, 1, 2].map(|which| Vec2::from(uvs[corner[which]]));
+        // Solve uv = uv0 + z * along + x * across over the triangle.
+        let (e1, e2) = (b - a, c - a);
+        let area = e1.x * e2.z - e2.x * e1.z;
+        if area.abs() < 1e-7 {
+            continue;
+        }
+        let along = ((tc - ta) * e1.x - (tb - ta) * e2.x) / area;
+        sum += along * area.abs();
+        weight += area.abs();
+    }
+    if weight <= 0.0 { Vec2::ZERO } else { sum / weight }
+}
+
+fn turn_parts(
+    time: Res<Time>,
+    actors: Query<(&GlobalTransform, &Travel, Option<&DexAim>, Has<Fallen>)>,
+    bodies: Query<&Lean>,
+    mut parts: Query<(&mut DexPart, &mut Transform)>,
+) {
+    let delta = time.delta_secs();
+    let leans: HashMap<Entity, Vec2> = bodies.iter()
+        .filter(|lean| lean.kind == Ride::Ground).map(|lean| (lean.actor, lean.now)).collect();
+    for (mut part, mut transform) in &mut parts {
+        let part = &mut *part;
+        let Ok((body, travel, aim, fallen)) = actors.get(part.actor) else { continue; };
+        let mut steer = Quat::IDENTITY;
+        match part.kind {
+            Part::Rotor => {
+                part.spin = if fallen {
+                    (part.spin - 9.0 * delta).max(0.0)
+                } else {
+                    part.spin + (ROTOR_SPEED - part.spin) * (0.8 * delta).min(1.0)
+                };
+                part.angle = (part.angle + part.spin * delta) % TAU;
+            }
+            Part::Turret => {
+                let wanted = if fallen { part.angle } else {
+                    aim.map(|aim| {
+                        let local = body.affine().inverse().transform_point3(aim.0);
+                        local.x.atan2(local.z)
+                    }).unwrap_or(0.0)
+                };
+                part.angle += turn_between(part.angle, wanted).clamp(-AIM_SPEED * delta, AIM_SPEED * delta);
+            }
+            Part::Wheel { radius, side, steers, base, .. } => {
+                // Rolling forward turns the top of a wheel forward: around +X, the vehicle's left.
+                part.angle = (part.angle + (travel.step - travel.turned * side) / radius) % TAU;
+                if steers {
+                    let wanted = steering(travel.speed, travel.turn, base);
+                    part.steer += (wanted - part.steer) * (1.0 - (-9.0 * delta).exp());
+                    steer = Quat::from_axis_angle(part.up, part.steer);
+                }
+            }
+            Part::Track => {}
+        }
+        let mut place = Transform::from_translation(part.pivot)
+            * Transform::from_rotation(steer * Quat::from_axis_angle(part.axis, part.angle))
+            * Transform::from_translation(-part.pivot)
+            * part.rest;
+        if matches!(part.kind, Part::Wheel { .. } | Part::Track) {
+            // The body leans, what touches the ground does not.
+            let lean = leans.get(&part.actor).copied().unwrap_or(Vec2::ZERO);
+            if lean != Vec2::ZERO {
+                let back = Affine3A::from_quat(lean_turn(lean).inverse());
+                let level = part.above.inverse() * back * part.above * place.compute_affine();
+                place = Transform::from_matrix(level.into());
+            }
+        }
+        if *transform != place {
+            *transform = place;
+        }
+    }
+}
+
+/// The angle of the front wheels for a bend: a tight bend at low speed needs much of it.
+fn steering(speed: f32, turn: f32, base: f32) -> f32 {
+    if speed.abs() < 0.4 {
+        return 0.0;
+    }
+    (base * turn / speed).atan().clamp(-MOST_STEER, MOST_STEER)
+}
+
+fn lean_turn(lean: Vec2) -> Quat {
+    Quat::from_rotation_z(lean.y) * Quat::from_rotation_x(lean.x)
+}
+
+/// Where the body of a vehicle wants to be: (pitch with the nose down, roll with the left side
+/// up, metres it floats up).
+fn wanted_lean(kind: Ride, travel: &Travel, across: f32, high: f32, now: f32) -> (Vec2, f32) {
+    let bend = travel.speed * travel.turn;
+    match kind {
+        Ride::Ground => (Vec2::new(
+            (-travel.push * 0.011).clamp(-0.06, 0.06), (bend * 0.007).clamp(-0.05, 0.05)), 0.0),
+        Ride::Hover => (Vec2::new(
+            (travel.speed * 0.022).clamp(-0.32, 0.32),
+            (-across * 0.022 - bend * 0.03).clamp(-0.35, 0.35)) * high,
+            (now * 1.7).sin() * 0.06 * high),
+        Ride::Plane => (Vec2::new(0.0, (-travel.turn * 1.1).clamp(-0.75, 0.75)) * high, 0.0),
+        Ride::Boat => (Vec2::new(
+            (now * 0.9).sin() * 0.022 - (travel.speed * 0.006).clamp(-0.05, 0.05),
+            (now * 0.7).cos() * 0.035 + (bend * 0.012).clamp(-0.12, 0.12)),
+            (now * 1.1).sin() * 0.05),
+    }
+}
+
+fn lean_bodies(
+    time: Res<Time>,
+    actors: Query<(&Transform, &Travel, Has<DexSwing>, Has<DexHit>, Option<&Fallen>), Without<Lean>>,
+    mut bodies: Query<(&mut Lean, &mut Transform), With<DexBody>>,
+) {
+    let now = time.elapsed_secs();
+    let delta = time.delta_secs().min(1.0 / 30.0);
+    for (mut lean, mut place) in &mut bodies {
+        let lean = &mut *lean;
+        let Ok((actor, travel, swings, hit, fallen)) = actors.get(lean.actor) else { continue; };
+        let across = travel.velocity.dot(actor.rotation * Vec3::X);
+        let high = actor.translation.y.clamp(0.0, 1.0);
+        let (mut wanted, mut up) = wanted_lean(lean.kind, travel, across, high, now + lean.seed);
+        if let Some(fallen) = fallen {
+            // A wreck hangs on one side.
+            let side = if lean.seed as u32 % 2 == 0 { 1.0 } else { -1.0 };
+            wanted = Vec2::new(0.03, 0.055 * side);
+            up = -0.05 * (fallen.age * 2.0).min(1.0);
+            if fallen.age < delta * 1.5 {
+                lean.speed += Vec2::new(-0.8, 1.6 * side);
+            }
+        }
+        if swings && lean.kind == Ride::Ground {
+            lean.speed.x -= 0.55;
+        }
+        if hit {
+            let jolt = Vec2::new(lean.dice.between(-0.6, 0.6), lean.dice.between(-0.9, 0.9));
+            lean.speed = (lean.speed + jolt).clamp_length_max(1.4);
+        }
+        lean.speed += ((wanted - lean.now) * 110.0 - lean.speed * 13.0) * delta;
+        lean.now += lean.speed * delta;
+        if lean.now.length() < 0.0004 && lean.speed.length() < 0.002 {
+            (lean.now, lean.speed) = (Vec2::ZERO, Vec2::ZERO);
+        }
+        let leaning = Transform::from_translation(Vec3::Y * up)
+            * Transform::from_rotation(lean_turn(lean.now)) * lean.rest;
+        if *place != leaning {
+            *place = leaning;
+        }
+    }
+}
+
+fn run_tracks(
+    mut commands: Commands,
+    actors: Query<&Travel>,
+    mut sets: ResMut<TrackMaterials>,
+    mut materials: ResMut<Assets<StandardMaterial>>,
+    mut tracks: Query<(Entity, &mut TrackSurface, &MeshMaterial3d<StandardMaterial>)>,
+) {
+    for (entity, mut track, worn) in &mut tracks {
+        let Ok(travel) = actors.get(track.actor) else { continue; };
+        // The part on the ground stays where it is, so on the hull it runs to the back.
+        let step = travel.step - travel.turned * track.side;
+        if step == 0.0 && track.base.is_some() {
+            continue;
+        }
+        let direction = if track.along.y.abs() > track.along.x.abs() {
+            Vec2::new(0.0, track.along.y.signum())
+        } else {
+            Vec2::new(track.along.x.signum(), 0.0)
+        };
+        let per_metre = track.along.abs().max_element();
+        track.shift = (track.shift + step * per_metre).rem_euclid(1.0);
+        let number = (track.shift * TRACK_STEPS as f32) as usize % TRACK_STEPS;
+        // A new material (its first one, or a new tint) becomes the base of a new set.
+        let base = sets.known.get(&worn.0.id()).copied().unwrap_or(worn.0.id());
+        if track.base == Some(base) && track.step == number {
+            continue;
+        }
+        let key = (base, [direction.x as i32, direction.y as i32]);
+        if !sets.sets.contains_key(&key) {
+            let Some(plain) = materials.get(base).cloned() else { continue; };
+            let set: Vec<_> = (0..TRACK_STEPS).map(|number| {
+                let mut moved = plain.clone();
+                moved.uv_transform = Affine2::from_translation(
+                    direction * number as f32 / TRACK_STEPS as f32) * plain.uv_transform;
+                materials.add(moved)
+            }).collect();
+            for handle in &set {
+                sets.known.insert(handle.id(), base);
+            }
+            sets.sets.insert(key, set);
+        }
+        track.base = Some(base);
+        track.step = number;
+        commands.entity(entity).insert(MeshMaterial3d(sets.sets[&key][number].clone()));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn finds_turrets_and_rotors_by_name() {
+        assert_eq!(part_kind("SM_Veh_Tank_USA_Turret_01"), (true, false));
+        assert_eq!(part_kind("SM_Veh_Helicopter_Attack_01_Blades_Main"), (false, true));
+        assert_eq!(part_kind("SM_Veh_Drone_Prop_01"), (false, true));
+        assert_eq!(part_kind("SK_Prop_Drone_Propeller_01"), (false, true));
+        assert_eq!(part_kind("SM_Prop_Drone_01_Wing_03"), (false, true));
+        assert_eq!(part_kind("SM_Veh_Attach_Wiper_01_Blade"), (false, false));
+        assert_eq!(part_kind("SM_Prop_Crate_01"), (false, false));
+    }
+
+    #[test]
+    fn finds_wheels_and_tracks() {
+        let round = Vec3::new(0.25, 0.7, 0.7);
+        let low = Vec3::new(0.8, 0.35, 1.4);
+        assert!(is_wheel("SM_Veh_Car_Sedan_Wheel_fl", round, low, 1.5));
+        assert!(is_wheel("SM_Veh_Tank_USA_Track_Wheel_L_01", round, low, 2.8));
+        assert!(!is_wheel("SM_Veh_Buggy_01_SteeringW", Vec3::new(0.4, 0.4, 0.05), low, 1.5));
+        assert!(!is_wheel("SM_Veh_Van_Spare_Wheel", round, low, 1.5));
+        assert!(!is_wheel("SM_Veh_Car_Wheel_back", Vec3::new(0.7, 0.7, 0.2), low, 1.5));
+        assert!(is_track("SM_Veh_Tank_USA_Track_L") && !is_track("SM_Veh_Tank_USA_Track_Wheel_L_01"));
+        assert!(!is_track("SM_Veh_Tractor_01"));
+    }
+
+    #[test]
+    fn steers_into_the_bend_forwards_and_backwards() {
+        assert!(steering(5.0, 0.5, 2.8) > 0.2);
+        assert!(steering(-5.0, 0.5, 2.8) < -0.2);
+        assert_eq!(steering(0.0, 3.0, 2.8), 0.0);
+        assert!(steering(1.0, 9.0, 2.8) <= MOST_STEER);
+    }
+
+    #[test]
+    fn a_braking_car_dips_and_a_drone_leans_forward() {
+        let travel = Travel { push: -5.0, speed: 8.0, ..default() };
+        assert!(wanted_lean(Ride::Ground, &travel, 0.0, 0.0, 0.0).0.x > 0.02);
+        assert!(wanted_lean(Ride::Hover, &travel, 0.0, 1.0, 0.0).0.x > 0.1);
+        assert_eq!(wanted_lean(Ride::Hover, &travel, 0.0, 0.0, 0.0).0.x, 0.0);
+    }
+
+    #[test]
+    fn reads_how_a_track_picture_runs() {
+        use bevy::asset::RenderAssetUsages;
+        use bevy::mesh::PrimitiveTopology;
+        // A strip of 4 metres on the ground, the picture repeats every 2 metres backwards.
+        let mesh = Mesh::new(PrimitiveTopology::TriangleList, RenderAssetUsages::default())
+            .with_inserted_attribute(Mesh::ATTRIBUTE_POSITION, vec![
+                [0.0, 0.0, 0.0], [0.5, 0.0, 0.0], [0.0, 0.0, 4.0], [0.5, 0.0, 4.0]])
+            .with_inserted_attribute(Mesh::ATTRIBUTE_UV_0, vec![
+                [0.0, 0.0], [1.0, 0.0], [0.0, -2.0], [1.0, -2.0]])
+            .with_inserted_indices(Indices::U16(vec![0, 2, 1, 1, 2, 3]));
+        let along = picture_along(&mesh, &Affine3A::IDENTITY);
+        assert!((along - Vec2::new(0.0, -0.5)).length() < 0.001, "{along}");
+    }
+}

@@ -1,0 +1,2023 @@
+//! The HUD and the menus. `assets/hud/hud.json` says what is on the screen, the host draws it,
+//! game code only sends values:
+//!
+//! ```ignore
+//! fn show(mut hud: ResMut<Hud>, drone: Res<Drone>) {
+//!     hud.value("drone", drone.health / 100.0);
+//!     hud.text("drone", format!("{:.0}", drone.health));
+//! }
+//! ```
+//! An id that is not in hud.json is worth one line in the log, never a crash. Without hud.json
+//! nothing here does anything.
+
+use bevy::prelude::*;
+use serde_json::{json, Map, Value};
+use std::borrow::Cow;
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::fmt::Display;
+
+use crate::hud_paint::{Hot, Seen, Shorts};
+use crate::hud_spec::{Entry, Kind, Spec};
+
+/// Marks, unit bars and prompts go away this long after the last call.
+const HOLD_SECONDS: f32 = 0.25;
+/// More keys that work now nobody takes in.
+const KEYS_NOW: usize = 5;
+const MESSAGE_SECONDS: f32 = 4.0;
+const MESSAGE_FADE: f32 = 0.45;
+const LOG_LINES: usize = 40;
+const MOST_KEYS: usize = 20;
+/// How long a bar that just got low keeps pulsing.
+const PULSE_SECONDS: f32 = 6.0;
+pub const FLASH_SECONDS: f32 = 0.55;
+/// After this long on the play screen, or on a menu, whatever is empty stays empty.
+const PLAYED_SECONDS: f32 = 5.0;
+const READ_SECONDS: f32 = 1.0;
+/// A page that comes in the middle of a fight does not hear hands that are still fighting for this long.
+const SURPRISE_SECONDS: f32 = 0.5;
+/// So long a key that was hammered until the end of the round presses nothing on it.
+const HAMMERED_SECONDS: f32 = 1.6;
+
+/// The player clicked something, or chose it with keyboard or gamepad.
+#[derive(Message, Clone, Debug, PartialEq)]
+pub struct HudClick {
+    /// The id from hud.json.
+    pub id: String,
+    /// The chosen option, "on" / "off" of a toggle, "0.65" of a slider, an answer; else empty.
+    pub value: String,
+}
+
+impl HudClick {
+    /// The place of a slider, 0..1.
+    pub fn number(&self) -> f32 {
+        self.value.parse().unwrap_or(0.0)
+    }
+
+    pub fn is_on(&self) -> bool {
+        matches!(self.value.as_str(), "on" | "true" | "1")
+    }
+}
+
+/// Any number that game code has at hand: 0.5, a whole number, an f32 or an f64.
+pub trait Number: Copy {
+    fn number(self) -> f32;
+    /// With all its digits: a million and one points are more than a million.
+    fn exact(self) -> f64 {
+        f64::from(self.number())
+    }
+}
+
+macro_rules! numbers {
+    ($($kind:ty)*) => {
+        $(impl Number for $kind {
+            fn number(self) -> f32 {
+                self as f32
+            }
+            fn exact(self) -> f64 {
+                self as f64
+            }
+        })*
+    };
+}
+numbers!(f32 f64 i8 i16 i32 i64 isize u8 u16 u32 u64 usize);
+
+/// Never less than nothing.
+fn count(number: impl Number) -> u32 {
+    number.number().max(0.0) as u32
+}
+
+/// One line of an objectives widget.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Row {
+    pub name: String,
+    pub state: String,
+    pub icon: String,
+    pub tone: String,
+    pub value: Option<f32>,
+}
+
+impl Row {
+    pub fn new(name: impl Display) -> Self {
+        Row { name: name.to_string(), ..default() }
+    }
+    pub fn icon(mut self, icon: impl Display) -> Self {
+        self.icon = icon.to_string();
+        self
+    }
+    pub fn tone(mut self, tone: impl Display) -> Self {
+        self.tone = tone.to_string();
+        self
+    }
+    /// One word: "Capturing", "Enemy", "Done".
+    pub fn state(mut self, state: impl Display) -> Self {
+        self.state = state.to_string();
+        self
+    }
+    /// How far it is, 0..1. Without it the line has no bar.
+    pub fn value(mut self, part: impl Number) -> Self {
+        self.value = Some(sound(part.number()));
+        self
+    }
+}
+
+/// One slot of a hotbar or of a bag.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Item {
+    pub icon: String,
+    pub count: u32,
+    pub tone: String,
+    pub name: String,
+    pub line: String,
+}
+
+impl Item {
+    pub fn new(icon: impl Display) -> Self {
+        Item { icon: icon.to_string(), ..default() }
+    }
+    pub fn empty() -> Self {
+        Item::default()
+    }
+    /// Stands over the slot in hand, and beside a bag.
+    pub fn name(mut self, name: impl Display) -> Self {
+        self.name = name.to_string();
+        self
+    }
+    /// One short sentence about it, for a bag.
+    pub fn line(mut self, line: impl Display) -> Self {
+        self.line = line.to_string();
+        self
+    }
+    /// The number in the corner; 0 and 1 show none.
+    pub fn count(mut self, count: u32) -> Self {
+        self.count = count;
+        self
+    }
+    pub fn tone(mut self, tone: impl Display) -> Self {
+        self.tone = tone.to_string();
+        self
+    }
+}
+
+/// A sign over a place in the world.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Mark {
+    pub position: Vec3,
+    pub name: String,
+    pub note: String,
+    pub icon: String,
+    pub tone: String,
+    pub edge: bool,
+    pub first: bool,
+}
+
+impl Mark {
+    pub fn new(position: Vec3) -> Self {
+        Mark {
+            position,
+            name: String::new(),
+            note: String::new(),
+            icon: String::new(),
+            tone: "text".into(),
+            edge: true,
+            first: false,
+        }
+    }
+    pub fn name(mut self, name: impl Display) -> Self {
+        self.name = name.to_string();
+        self
+    }
+    /// The small line under the name, usually the distance: "48 m".
+    pub fn note(mut self, note: impl Display) -> Self {
+        self.note = note.to_string();
+        self
+    }
+    pub fn icon(mut self, icon: impl Display) -> Self {
+        self.icon = icon.to_string();
+        self
+    }
+    pub fn tone(mut self, tone: impl Display) -> Self {
+        self.tone = tone.to_string();
+        self
+    }
+    /// The goal of the moment: it keeps its name when there are too many of them.
+    pub fn important(mut self) -> Self {
+        self.first = true;
+        self
+    }
+    /// No arrow at the edge of the screen when the place is out of sight.
+    pub fn inside_only(mut self) -> Self {
+        self.edge = false;
+        self
+    }
+}
+
+/// A ring on the ground: round a chosen unit, a zone, a place to go to. Thin and soft, it follows the
+/// ground and has the colours of the screen.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Ring {
+    pub position: Vec3,
+    pub metres: f32,
+    pub tone: String,
+    pub part: Option<f32>,
+    pub dashed: bool,
+}
+
+impl Ring {
+    /// Its middle, down where the figure stands or the thing lies, and how far it is from there to the line.
+    pub fn new(position: Vec3, metres: impl Number) -> Self {
+        Ring { position, metres: metres.number(), tone: "accent".into(), part: None, dashed: false }
+    }
+    pub fn tone(mut self, tone: impl Display) -> Self {
+        self.tone = tone.to_string();
+        self
+    }
+    /// How much of it is bright, 0..1, from the top clockwise: how far a zone is taken, how long still.
+    pub fn part(mut self, part: impl Number) -> Self {
+        self.part = Some(sound(part.number()));
+        self
+    }
+    /// Only planned: where a unit is sent, how far something would reach.
+    pub fn dashed(mut self) -> Self {
+        self.dashed = true;
+        self
+    }
+}
+
+/// What a map shows. Made new every frame and handed over with `hud.map(id, map)`.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct HudMap {
+    low: Vec2,
+    size: Vec2,
+    /// All around is water; `lands` lie in it.
+    pub at_sea: bool,
+    /// Everything below is in parts of the map: 0..1, y down.
+    pub lands: Vec<(Vec2, f32)>,
+    pub waters: Vec<(Vec2, Vec2, f32)>,
+    pub roads: Vec<(Vec2, Vec2, f32)>,
+    pub blocks: Vec<Rect>,
+    pub rings: Vec<(Vec2, f32, String)>,
+    pub dots: Vec<(Vec2, String)>,
+    pub icons: Vec<(Vec2, String, String)>,
+    /// Place and direction (0 = up, clockwise, in radians).
+    pub me: Option<(Vec2, f32)>,
+    /// The same place in the world.
+    stands: Option<Vec3>,
+    pub view: Option<Rect>,
+}
+
+impl HudMap {
+    /// The corner with the smallest world x and z, and the one with the largest.
+    pub fn new(smallest: Vec2, largest: Vec2) -> Self {
+        let (low, high) = (smallest.min(largest), smallest.max(largest));
+        let size = (high - low).max(Vec2::splat(0.001));
+        if !(low.is_finite() && size.is_finite()) {
+            // Nothing can be placed on such a map: it stays empty.
+            return HudMap { size: Vec2::ONE, low: Vec2::ZERO, ..default() };
+        }
+        HudMap { low, size, ..default() }
+    }
+    /// Where a place in the world is on the map.
+    pub fn place(&self, position: Vec3) -> Vec2 {
+        (position.xz() - self.low) / self.size
+    }
+    /// The place on the map, or `None` when a number in it is none (NaN) or endless: what cannot
+    /// be drawn is left out, and never stops the game.
+    fn spot(&self, position: Vec3) -> Option<Vec2> {
+        Some(self.place(position)).filter(|place| place.is_finite() && place.abs().max_element() < 1e4)
+    }
+    fn length(&self, metres: f32) -> f32 {
+        length(metres / self.size.x)
+    }
+    /// The whole map is water, and `land` lies in it.
+    pub fn sea(&mut self) -> &mut Self {
+        self.at_sea = true;
+        self
+    }
+    /// A round piece of land in the sea. Several that touch make an island of any shape.
+    pub fn land(&mut self, position: Vec3, metres: impl Number) -> &mut Self {
+        let far = self.length(metres.number());
+        self.lands.extend(self.spot(position).map(|at| (at, far)));
+        self
+    }
+    /// A river from one place to another. From a place to itself it is a round lake.
+    pub fn water(&mut self, from: Vec3, to: Vec3, metres_wide: impl Number) -> &mut Self {
+        let wide = self.length(metres_wide.number());
+        self.waters.extend(self.spot(from).zip(self.spot(to)).map(|(from, to)| (from, to, wide)));
+        self
+    }
+    pub fn road(&mut self, from: Vec3, to: Vec3, metres_wide: impl Number) -> &mut Self {
+        let wide = self.length(metres_wide.number());
+        self.roads.extend(self.spot(from).zip(self.spot(to)).map(|(from, to)| (from, to, wide)));
+        self
+    }
+    /// A house, a field, a forest: a plain area between two corners.
+    pub fn block(&mut self, corner: Vec3, other: Vec3) -> &mut Self {
+        let corners = self.spot(corner).zip(self.spot(other));
+        self.blocks.extend(corners.map(|(one, other)| Rect::from_corners(one, other)));
+        self
+    }
+    pub fn ring(&mut self, position: Vec3, metres: impl Number, tone: impl Display) -> &mut Self {
+        let far = self.length(metres.number());
+        self.rings.extend(self.spot(position).map(|at| (at, far, tone.to_string())));
+        self
+    }
+    pub fn dot(&mut self, position: Vec3, tone: impl Display) -> &mut Self {
+        self.dots.extend(self.spot(position).map(|at| (at, tone.to_string())));
+        self
+    }
+    pub fn icon(&mut self, position: Vec3, icon: impl Display, tone: impl Display) -> &mut Self {
+        let at = self.spot(position);
+        self.icons.extend(at.map(|at| (at, icon.to_string(), tone.to_string())));
+        self
+    }
+    /// The player, looking along `heading`.
+    pub fn me(&mut self, position: Vec3, heading: Vec3) -> &mut Self {
+        let turn = if heading.is_finite() && heading.xz().length_squared() > 1e-9 {
+            heading.x.atan2(-heading.z)
+        } else {
+            0.0
+        };
+        self.me = self.spot(position).map(|at| (at, turn));
+        self.stands = self.me.map(|_| position);
+        self
+    }
+    /// The part of the world the camera shows.
+    pub fn view(&mut self, position: Vec3, metres_wide: impl Number, metres_high: impl Number)
+        -> &mut Self {
+        let half = Vec2::new(self.length(metres_wide.number()),
+                             length(metres_high.number() / self.size.y)) / 2.0;
+        self.view = self.spot(position).map(|at| Rect { min: at - half, max: at + half });
+        self
+    }
+
+    /// All that is drawn, when nothing of it runs on beyond the edge of the map.
+    pub(crate) fn within(&self) -> Option<Rect> {
+        if self.at_sea || !self.waters.is_empty() {
+            return None; // water does not end at the edge
+        }
+        let near = |place: Vec2, wide: f32| {
+            Rect { min: place - length(wide) / 2.0, max: place + length(wide) / 2.0 }
+        };
+        let all = self.roads.iter()
+            .flat_map(|(from, to, wide)| [near(*from, *wide), near(*to, *wide)])
+            .chain(self.blocks.iter().copied())
+            .reduce(|all, one| all.union(one))?;
+        let inside = all.min.min_element() > 0.0 && all.max.max_element() < 1.0;
+        (inside && all.size().min_element() > 0.05).then_some(all)
+    }
+
+    /// The map that hud.json describes.
+    pub(crate) fn sample(value: &Value) -> Self {
+        let number = |value: &Value| {
+            Some(value.as_f64().unwrap_or(0.0) as f32).filter(|part| part.abs() < 1e4).unwrap_or(0.0)
+        };
+        let lines = |key: &str| value[key].as_array().cloned().unwrap_or_default();
+        let at = |line: &Value, first: usize| {
+            Vec2::new(number(&line[first]), number(&line[first + 1]))
+        };
+        let word = |value: &Value| value.as_str().unwrap_or("text").to_string();
+        HudMap {
+            low: Vec2::ZERO,
+            size: Vec2::ONE,
+            stands: None,
+            at_sea: value["sea"].as_bool().unwrap_or(false),
+            lands: lines("land").iter().map(|l| (at(l, 0), number(&l[2]))).collect(),
+            waters: lines("water").iter().map(|l| (at(l, 0), at(l, 2), number(&l[4]))).collect(),
+            roads: lines("roads").iter().map(|l| (at(l, 0), at(l, 2), number(&l[4]))).collect(),
+            blocks: lines("blocks").iter()
+                .map(|l| Rect::from_corners(at(l, 0), at(l, 2))).collect(),
+            rings: lines("rings").iter()
+                .map(|l| (at(l, 0), number(&l[2]), word(&l[3]))).collect(),
+            dots: lines("dots").iter().map(|l| (at(l, 0), word(&l[2]))).collect(),
+            icons: lines("icons").iter()
+                .map(|l| (at(l, 0), word(&l[2]), word(&l[3]))).collect(),
+            me: value["me"].is_array()
+                .then(|| (at(&value["me"], 0), number(&value["me"][2]).to_radians())),
+            view: value["view"].is_array().then(|| {
+                let corner = at(&value["view"], 0);
+                Rect::from_corners(corner, corner + at(&value["view"], 2))
+            }),
+        }
+    }
+}
+
+/// So that `hud.map(id, HudMap::new(..).road(..))` works too.
+impl From<&mut HudMap> for HudMap {
+    fn from(map: &mut HudMap) -> HudMap {
+        std::mem::take(map)
+    }
+}
+
+/// Keys that were for the HUD: the game does not hear of them as just pressed.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Used {
+    pub steer: bool,
+    pub accept: bool,
+    pub back: bool,
+    pub controls: bool,
+    pub number: bool,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum Slot {
+    #[default]
+    Ready,
+    /// In use. With a time it says how long still; 0 = until it is said otherwise.
+    Active { left: f32, total: f32 },
+    Waiting { left: f32, total: f32 },
+    Locked,
+}
+
+/// One line of a message widget or a log.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Line {
+    pub who: String,
+    pub text: String,
+    pub tone: String,
+    pub icon: String,
+    pub age: f32,
+}
+
+impl Line {
+    fn sample(value: &Value) -> Self {
+        let word = |key: &str| value[key].as_str().unwrap_or_default().to_string();
+        Line { who: word("who"), text: word("text"), tone: word("tone"), icon: word("icon"),
+               age: 1.0 }
+    }
+
+    /// How solid a message is: it fades in and out.
+    pub fn strength(&self) -> f32 {
+        let out = (MESSAGE_SECONDS - self.age) / MESSAGE_FADE;
+        (self.age / 0.15).min(out).clamp(0.0, 1.0)
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Talk {
+    pub who: String,
+    pub text: String,
+    pub answers: Vec<String>,
+}
+
+/// What game code said about one id, and where its moving parts are.
+#[derive(Clone, Debug, Default)]
+pub struct State {
+    pub shown: Option<bool>,
+    pub value: Option<f32>,
+    pub text: Option<String>,
+    pub title: Option<String>,
+    pub note: Option<String>,
+    pub icon: Option<String>,
+    pub tone: Option<String>,
+    pub pips: Option<(u32, u32)>,
+    pub rows: Vec<Row>,
+    pub orders: Vec<String>,
+    pub slot: Slot,
+    pub items: Vec<Item>,
+    pub selected: Option<usize>,
+    pub map: Option<HudMap>,
+    pub lines: VecDeque<Line>,
+    pub talk: Option<Talk>,
+    pub locked: Option<bool>,
+    pub chosen: Option<String>,
+    /// Bars move softly: what is drawn now, the trail behind it, and how long the trail waits.
+    pub drawn: Option<f32>,
+    pub trail: f32,
+    trail_wait: f32,
+    /// Seconds left of a short flash, and of the pulse of a low bar.
+    pub flash: f32,
+    pub pulse: f32,
+    row_bars: Vec<f32>,
+    /// How the map lies on the screen.
+    pub map_view: MapView,
+}
+
+/// How a small map is turned, so that forward in the picture is up on it too.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct MapView {
+    /// How far it lies turned now, in radians.
+    now: f32,
+    begun: bool,
+    /// 1 = the map is as small as it must be on its corner, 0 = it fills its box. While the camera goes round
+    /// it stays small: a map that breathes with every look around would be worse than a small one.
+    small: f32,
+    /// So many seconds the camera has looked straight along the map, and how old the map is.
+    still: f32,
+    age: f32,
+    /// More than nothing: the places the game sends look as if the game had turned them already.
+    by_game: i32,
+    /// Where the player and what the camera looks at were on the map in the last frame.
+    was: Option<(Vec2, Vec2)>,
+}
+
+/// So many frames in a row say who turns the map.
+const SURE: i32 = 4;
+/// At the beginning the camera stands over the player: so many seconds that alone says who turns the map.
+const FIRST_SECONDS: f32 = 2.0;
+
+impl MapView {
+    pub fn turn(&self) -> f32 {
+        if self.by_game >= SURE { 0.0 } else { self.now }
+    }
+
+    pub fn small(&self) -> f32 {
+        if self.by_game >= SURE { 0.0 } else { self.small }
+    }
+
+    /// `turn`: where the camera looks (0 = north, clockwise). `eye` and `aim`: the places in the world that it
+    /// stands over and looks at. `seconds`: since the last frame.
+    fn follow(&mut self, map: &HudMap, turn: f32, eye: Vec3, aim: Vec3, seconds: f32) {
+        self.age += seconds;
+        // The part the camera shows, or the player, lies near what the camera looks at. When that is only
+        // true for a place that was turned around the middle, the game has turned the map itself, as games
+        // did before the host did it: they are not turned twice.
+        let said = map.view.map(|view| view.center()).or(map.me.map(|(at, _)| at));
+        if let (Some(said), Some(aim)) = (said, map.spot(aim)) {
+            let spin = Vec2::from_angle(-turn);
+            let far = |turned: bool| map.spot(eye).into_iter().chain([aim]).map(|at| {
+                let at = at - 0.5;
+                said.distance(0.5 + if turned { spin.rotate(at) } else { at })
+            }).fold(f32::MAX, f32::min);
+            let (plain, turned) = (far(false), far(true));
+            // A camera that flies freely also comes over the place that lies opposite to the player, as the
+            // base of the enemy often does. So the two have to go the same way too, once the game runs.
+            let together = self.was.replace((said, aim)).is_some_and(|(said_was, aim_was)| {
+                let (own, seen) = (said - said_was, spin.rotate(aim - aim_was));
+                own.length() > 1e-5 && own.dot(seen) > 0.8 * own.length() * seen.length()
+            });
+            let at_first = self.age < FIRST_SECONDS && self.by_game > -SURE;
+            if plain.min(turned) < 0.15 && (plain - turned).abs() > 0.06 && (plain < turned || together || at_first) {
+                self.by_game = (self.by_game + if turned < plain { 1 } else { -1 }).clamp(-40, 40);
+            }
+        }
+        // Nearly north is north, and a camera that shakes does not make the map tremble: it follows a little
+        // behind, and comes quite close while the camera rests.
+        use std::f32::consts::{FRAC_PI_2, PI, TAU};
+        const LOOSE: f32 = 0.05;
+        let quarter = (turn / FRAC_PI_2).round() * FRAC_PI_2;
+        let even = (turn - quarter).abs() < LOOSE;
+        let turn = if even { quarter } else { turn };
+        self.still = if even { self.still + seconds } else { 0.0 };
+        let small = if even && (self.still > 1.5 || self.small == 0.0) { 0.0 } else { 1.0 };
+        let most = 2.4 * seconds;
+        self.small += if self.begun { (small - self.small).clamp(-most, most) } else { small - self.small };
+        let off = (turn - self.now + PI).rem_euclid(TAU) - PI;
+        if !self.begun || off.abs() > 0.5 || (even && off.abs() < 0.004) {
+            (self.now, self.begun) = (turn, true);
+        } else if off.abs() > LOOSE {
+            self.now += off - LOOSE.copysign(off);
+        } else if off.abs() > 0.004 {
+            self.now += off * (1.0 - (-1.8 * seconds).exp());
+        }
+    }
+}
+
+impl State {
+    pub fn row_bar(&self, row: usize) -> f32 {
+        self.row_bars.get(row).copied().unwrap_or(0.0)
+    }
+}
+
+/// A small bar over something in the world.
+#[derive(Clone, Debug)]
+pub struct UnitBar {
+    pub position: Vec3,
+    pub part: f32,
+    pub tone: String,
+    age: f32,
+}
+
+/// The screen of the game: `ResMut<Hud>` in any system.
+#[derive(Resource, Default)]
+pub struct Hud {
+    pub(crate) spec: Option<Spec>,
+    pub(crate) states: HashMap<String, State>,
+    pub(crate) marks: BTreeMap<String, (Mark, f32)>,
+    pub(crate) rings: BTreeMap<String, (Ring, f32)>,
+    /// The player's own figure: its middle, how large it is, and how old that is.
+    pub(crate) figure: Option<(Vec3, f32, f32)>,
+    /// Where on the screen it is: names keep off it.
+    pub(crate) figure_at: Option<Rect>,
+    pub(crate) shorts: Shorts,
+    /// How far things that move softly come in this frame, 0..1, and how long it took.
+    pub(crate) near: f32,
+    pub(crate) passed: f32,
+    pub(crate) bars: BTreeMap<Entity, UnitBar>,
+    pub(crate) prompt: Option<(String, String, f32)>,
+    /// The other keys that work at the same moment (`keys`).
+    pub(crate) more_keys: Vec<(String, String)>,
+    /// One of the first steps of a new player (first_steps.rs).
+    pub(crate) step: Option<crate::hud_steps::Shown>,
+    /// At a table: the others are to move, or it is still dealt. A first step waits for its player so long.
+    pub(crate) others_turn: bool,
+    /// This game has first steps, and the settings a button that brings them back.
+    pub(crate) teaches: bool,
+    /// A round has just ended (hud_moment.rs), and the ending of the whole game (hud_ending.rs).
+    pub(crate) moment: Option<crate::hud_moment::Shown>,
+    pub(crate) finale: Option<crate::hud_ending::Finale>,
+    /// A long game was saved just now (hud_saved.rs); whether it has a state, and what the games before it say about themselves:
+    /// where each one is, and how long it was played.
+    pub(crate) saved: Option<crate::hud_saved::Shown>,
+    pub(crate) has_state: bool,
+    pub(crate) games_before: Vec<(String, String)>,
+    pub(crate) cover: Option<(String, f32, String, f32)>,
+    pub(crate) messages: VecDeque<Line>,
+    pub(crate) open: Option<String>,
+    /// How long the open screen has been there.
+    pub(crate) open_for: f32,
+    /// How long it has been dark behind the pages: from page to page it stays dark when the host turns them (flow.rs).
+    pub(crate) dark_for: f32,
+    /// This page came by itself, and nobody was waiting for it.
+    pub(crate) sudden: bool,
+    /// What the hands of the player did lately (moment.rs).
+    pub(crate) lately: crate::hud_draw::Lately,
+    /// The mouse turns the view now, and there is no pointer to click with (pointer.rs).
+    pub(crate) caught: bool,
+    pub(crate) controls_open: bool,
+    /// The place in the menu that keyboard and gamepad are on.
+    pub(crate) focus: usize,
+    /// How many rows of a long list have gone up out of sight.
+    pub(crate) roll: usize,
+    /// The player wants no flashes over the whole picture.
+    pub(crate) calm: bool,
+    /// What was drawn last: plates, words, and what can be clicked.
+    pub(crate) seen: Seen,
+    pub(crate) hots: Vec<Hot>,
+    pub(crate) busy: bool,
+    /// Who the mouse button belongs to that is down now: the HUD, or the world.
+    pub(crate) press_on_ui: Option<bool>,
+    /// Which keys the HUD needed for itself in this frame.
+    pub(crate) used: Used,
+    /// What the mouse button went down on.
+    pub(crate) grabbed: Option<(String, String)>,
+    pub(crate) pressed: Vec<String>,
+    /// The player holds a gamepad: the hints name its buttons.
+    pub(crate) pad: bool,
+    /// Shows the sample values of hud.json: only in a preview.
+    pub(crate) preview: bool,
+    pub(crate) clock: f32,
+    pub(crate) complained: HashSet<String>,
+    /// The host turns the pages of this game (flow.rs): it asks before the program ends, and what stands on the play
+    /// screen waits while a page is open.
+    pub(crate) guided: bool,
+    /// How long the play screen was there, and which menus were.
+    pub(crate) played: f32,
+    pub(crate) read: HashSet<String>,
+    /// title.rs: the page of the loading, how long the title has been arriving, and whether the title is there or a page that
+    /// was opened from it.
+    pub(crate) loading: Option<crate::hud_title::Loading>,
+    pub(crate) opening: Option<f32>,
+    pub(crate) on_title: bool,
+}
+
+impl Hud {
+    // -- values ------------------------------------------------------------
+
+    /// A bar, 0..1. It moves there softly; a loss leaves a trail for a moment.
+    pub fn value(&mut self, id: &str, part: impl Number) {
+        let low = self.entry(id).map_or(0.25, |entry| entry.number("low", 0.25));
+        let kind = self.entry(id).map(|entry| entry.kind);
+        let Some(state) = self.state(id) else { return; };
+        let part = sound(part.number());
+        let before = state.value;
+        if before == Some(part) {
+            return;
+        }
+        state.value = Some(part);
+        // A line of a menu shows what is chosen: the same call says it there too.
+        match kind {
+            Some(Kind::Slider) => state.chosen = Some(format!("{part:.2}")),
+            Some(Kind::Toggle) => state.chosen = Some(if part > 0.5 { "on" } else { "off" }.into()),
+            _ => {}
+        }
+        match before {
+            None => (state.drawn, state.trail) = (Some(part), part),
+            Some(before) if part < before - 0.002 => {
+                state.trail = state.trail.max(state.drawn.unwrap_or(before));
+                state.trail_wait = 0.35;
+            }
+            _ => {}
+        }
+        if part <= low && before.is_none_or(|before| before > low || part < before - 0.01) {
+            state.pulse = PULSE_SECONDS;
+        }
+    }
+
+    /// The number or word beside the bar, of a counter, of a line on a menu.
+    pub fn text(&mut self, id: &str, text: impl Display) {
+        if let Some(state) = self.state(id) {
+            state.text = Some(text.to_string());
+        }
+    }
+
+    pub fn title(&mut self, id: &str, text: impl Display) {
+        if let Some(state) = self.state(id) {
+            state.title = Some(text.to_string());
+        }
+    }
+
+    /// The small second line; for a screen the line under its title.
+    pub fn note(&mut self, id: &str, text: impl Display) {
+        if let Some(state) = self.state(id) {
+            state.note = Some(text.to_string());
+        }
+    }
+
+    pub fn icon(&mut self, id: &str, icon: impl Display) {
+        if let Some(state) = self.state(id) {
+            state.icon = Some(icon.to_string());
+        }
+    }
+
+    /// "good", "warn", "bad", "accent", "text" or "muted".
+    pub fn tone(&mut self, id: &str, tone: impl Display) {
+        if let Some(state) = self.state(id) {
+            state.tone = Some(tone.to_string());
+        }
+    }
+
+    /// Small icons in a row: lives, backups, stars.
+    pub fn pips(&mut self, id: &str, have: impl Number, of: impl Number) {
+        if let Some(state) = self.state(id) {
+            state.pips = Some((count(have), count(of).max(count(have))));
+        }
+    }
+
+    /// Seconds, shown as 4:12.
+    pub fn clock(&mut self, id: &str, seconds: impl Number) {
+        self.text(id, clock_text(seconds.number()));
+    }
+
+    pub fn rows(&mut self, id: &str, rows: impl IntoIterator<Item = Row>) {
+        if let Some(state) = self.state(id) {
+            state.rows = rows.into_iter().collect();
+        }
+    }
+
+    /// What a unit does now, then what it does next.
+    pub fn orders<T: AsRef<str>>(&mut self, id: &str, orders: &[T]) {
+        if let Some(state) = self.state(id) {
+            state.orders = orders.iter().map(|order| order.as_ref().to_string())
+                .filter(|order| !order.is_empty()).collect();
+        }
+    }
+
+    pub fn show(&mut self, id: &str, shown: bool) {
+        if let Some(state) = self.state(id) {
+            state.shown = Some(shown);
+        }
+    }
+
+    // -- slots -------------------------------------------------------------
+
+    pub fn ready(&mut self, id: &str) {
+        self.slot(id, Slot::Ready);
+    }
+
+    pub fn active(&mut self, id: &str) {
+        self.slot(id, Slot::Active { left: 0.0, total: 0.0 });
+    }
+
+    /// In use for so many seconds more, out of so many. At 0 it is ready again.
+    pub fn active_for(&mut self, id: &str, left: impl Number, total: impl Number) {
+        let (left, total) = (left.number(), total.number());
+        if !left.is_finite() || left <= 0.0 {
+            return self.ready(id);
+        }
+        let total = if total.is_finite() { total.max(left) } else { left };
+        self.slot(id, Slot::Active { left, total });
+    }
+
+    pub fn locked(&mut self, id: &str) {
+        self.slot(id, Slot::Locked);
+    }
+
+    /// Seconds left of so many. At 0 it is ready again.
+    pub fn waiting(&mut self, id: &str, left: impl Number, total: impl Number) {
+        let (left, total) = (left.number(), total.number());
+        if !left.is_finite() || left <= 0.0 {
+            return self.ready(id);
+        }
+        let total = if total.is_finite() { total.max(left) } else { left };
+        self.slot(id, Slot::Waiting { left, total });
+    }
+
+    fn slot(&mut self, id: &str, slot: Slot) {
+        // On a menu there are no slots. "Locked" and "active" mean the same there all the same.
+        let card = self.entry(id).is_some_and(|entry| entry.kind == Kind::Card);
+        let line = self.entry(id).is_some_and(|entry| {
+            matches!(entry.kind, Kind::Button | Kind::Choice | Kind::Toggle | Kind::Slider)
+        });
+        if card || line {
+            self.lock(id, matches!(slot, Slot::Locked | Slot::Waiting { .. }));
+        }
+        let Some(state) = self.state(id) else { return; };
+        if card {
+            match (slot, state.slot) {
+                (Slot::Active { .. }, _) => state.chosen = Some("on".into()),
+                (_, Slot::Active { .. }) => state.chosen = Some("off".into()),
+                _ => {}
+            }
+        }
+        if slot == Slot::Ready && matches!(state.slot, Slot::Waiting { .. } | Slot::Locked) {
+            state.flash = FLASH_SECONDS;
+        }
+        state.slot = slot;
+    }
+
+    pub fn items(&mut self, id: &str, items: impl IntoIterator<Item = Item>) {
+        if let Some(state) = self.state(id) {
+            state.items = items.into_iter().collect();
+        }
+    }
+
+    /// The slot in hand, counted from 0.
+    pub fn select(&mut self, id: &str, slot: impl Number) {
+        if let Some(state) = self.state(id) {
+            state.selected = Some(count(slot) as usize);
+        }
+    }
+
+    pub fn map(&mut self, id: &str, map: impl Into<HudMap>) {
+        if let Some(state) = self.state(id) {
+            state.map = Some(map.into());
+        }
+    }
+
+    // -- words -------------------------------------------------------------
+
+    /// A line in the middle of the screen that goes away by itself.
+    pub fn say(&mut self, text: impl Display) {
+        self.say_as(text, "text");
+    }
+
+    pub fn say_as(&mut self, text: impl Display, tone: impl Display) {
+        let line = Line { text: text.to_string(), tone: tone.to_string(), ..default() };
+        // The same words again keep the line there instead of filling the screen.
+        if let Some(same) = self.messages.iter_mut().find(|old| old.text == line.text) {
+            same.age = same.age.min(0.15);
+            same.tone = line.tone;
+            return;
+        }
+        self.messages.push_back(line);
+        while self.messages.len() > 6 {
+            self.messages.pop_front();
+        }
+    }
+
+    pub fn log(&mut self, id: &str, who: impl Display, text: impl Display) {
+        let Some(state) = self.state(id) else { return; };
+        state.lines.push_back(Line { who: who.to_string(), text: text.to_string(), ..default() });
+        while state.lines.len() > LOG_LINES {
+            state.lines.pop_front();
+        }
+    }
+
+    /// Somebody speaks. The answer comes as `HudClick { id, value: "Yes" }`.
+    pub fn dialog<T: AsRef<str>>(&mut self, id: &str, who: impl Display,
+                                 text: impl Display, answers: &[T]) {
+        let talk = Talk {
+            who: who.to_string(),
+            text: text.to_string(),
+            answers: answers.iter().map(|answer| answer.as_ref().to_string())
+                .filter(|answer| !answer.is_empty()).collect(),
+        };
+        let Some(state) = self.state(id) else { return; };
+        if state.talk.as_ref() != Some(&talk) {
+            state.talk = Some(talk);
+            self.focus = 0;
+        }
+    }
+
+    pub fn end_dialog(&mut self, id: &str) {
+        if let Some(state) = self.state(id) {
+            state.talk = None;
+        }
+    }
+
+    /// One short flash: something was hit.
+    pub fn hit(&mut self, id: &str) {
+        if let Some(state) = self.state(id) {
+            state.flash = FLASH_SECONDS;
+        }
+    }
+
+    // -- things that come and go: said again every frame ---------------------
+
+    /// A sign over a place in the world. `key` stays the same for the same thing.
+    pub fn mark(&mut self, key: impl Display, mark: Mark) {
+        if self.spec.is_some() && mark.position.is_finite() {
+            self.marks.insert(key.to_string(), (mark, 0.0));
+        }
+    }
+
+    /// A ring on the ground. `key` stays the same for the same thing.
+    pub fn ring(&mut self, key: impl Display, ring: Ring) {
+        if self.spec.is_some() && ring.position.is_finite() && ring.metres.is_finite() && ring.metres > 0.0 {
+            self.rings.insert(key.to_string(), (ring, 0.0));
+        }
+    }
+
+    /// The player's own figure: its middle and how large it is. Names in the world keep off it.
+    pub fn figure(&mut self, position: Vec3, metres: impl Number) {
+        if position.is_finite() {
+            self.figure = Some((position, metres.number().clamp(0.2, 200.0), 0.0));
+        }
+    }
+
+    /// What may stand for a long name where there is no room for it: `hud.short("Control Tower", "Tower")`.
+    /// Said once; it works in every text of the screen.
+    pub fn short(&mut self, long: impl Display, short: impl Display) {
+        let (long, short) = (long.to_string(), short.to_string());
+        if long.trim().is_empty() || self.shorts.iter().any(|known| (&known.0, &known.1) == (&long, &short)) {
+            return;
+        }
+        let shorts = std::sync::Arc::make_mut(&mut self.shorts);
+        shorts.retain(|(known, _)| *known != long);
+        shorts.push((long, short));
+        shorts.sort_by_key(|(long, _)| std::cmp::Reverse(long.len()));
+    }
+
+    /// A small bar over a unit in the world.
+    pub fn unit_bar(&mut self, unit: Entity, position: Vec3, part: impl Number, tone: impl Display) {
+        if self.spec.is_some() && position.is_finite() {
+            let part = sound(part.number());
+            let bar = UnitBar { position, part, tone: tone.to_string(), age: 0.0 };
+            self.bars.insert(unit, bar);
+        }
+    }
+
+    /// Something about the whole picture: dark while a signal is lost, a flash after a hit. It lies over the
+    /// world and under the plates; `strength` 0..1, `words` may be "".
+    pub fn cover(&mut self, tone: impl Display, strength: impl Number, words: impl Display) {
+        self.cover = Some((tone.to_string(), sound(strength.number()), words.to_string(), 0.0));
+    }
+
+    /// "[E] Open the door".
+    pub fn prompt(&mut self, key: impl Display, text: impl Display) {
+        self.prompt = Some((key.to_string(), text.to_string(), 0.0));
+        self.more_keys.clear();
+    }
+
+    /// The keys that work at this moment, side by side: `hud.keys(&[("H", "One more card"), ("S", "Stay")])`.
+    /// Said every frame; what is not said any more goes away. An empty list shows nothing.
+    pub fn keys<K: Display, T: Display>(&mut self, keys: &[(K, T)]) {
+        let Some(((key, text), others)) = keys.split_first() else {
+            self.prompt = None;
+            self.more_keys.clear();
+            return;
+        };
+        self.prompt(key, text);
+        self.more_keys = others.iter().take(KEYS_NOW - 1).map(|(key, text)| (key.to_string(), text.to_string())).collect();
+    }
+
+    /// A key that the list of keys in hud.json does not know yet. Said once or every frame, it stands there once.
+    pub fn key(&mut self, key: impl Display, what: impl Display) {
+        let (key, what) = (key.to_string(), what.to_string());
+        let Some(spec) = self.spec.as_mut() else { return; };
+        if key.is_empty() || spec.controls.len() >= MOST_KEYS
+            || spec.controls.iter().any(|(known, _)| known.eq_ignore_ascii_case(&key)) {
+            return;
+        }
+        spec.controls.push((key, what));
+    }
+
+    // -- screens -----------------------------------------------------------
+
+    /// Opens a menu of hud.json: "main_menu", "pause", "victory"...
+    pub fn screen(&mut self, name: &str) {
+        if self.open.as_deref() == Some(name) {
+            return;
+        }
+        if !self.spec.as_ref().is_some_and(|spec| spec.screens.contains_key(name)) {
+            self.complain(name, "screen");
+            return;
+        }
+        if self.open.is_none() || !self.guided {
+            self.dark_for = 0.0;
+        }
+        self.open = Some(name.to_string());
+        (self.open_for, self.sudden) = (0.0, false);
+        self.controls_open = false;
+        self.roll = 0;
+        self.busy = true;
+        self.focus = self.first_focus();
+    }
+
+    pub fn close(&mut self) {
+        (self.open, self.sudden) = (None, false);
+    }
+
+    /// The round has just ended, and its result is open (flow.rs).
+    pub(crate) fn surprise(&mut self) {
+        self.sudden = true;
+    }
+
+    /// Whoever still shoots and jumps has not seen this page yet: Enter, Space, Escape and a click are not meant for it.
+    pub(crate) fn comes_as_a_surprise(&self) -> bool {
+        self.opening.is_some() || self.sudden && self.open.is_some() && self.open_for < SURPRISE_SECONDS
+    }
+
+    /// The same a moment longer for a key that was hammered until just now: whoever jumps or shoots with it means the game.
+    pub(crate) fn is_meant(&self, hand: crate::hud_draw::Hand) -> bool {
+        !self.comes_as_a_surprise() && (!self.sudden || self.open_for >= HAMMERED_SECONDS || self.lately.has_rested(hand))
+    }
+
+    /// The name of the game is a picture on the title of a game whose pages the host turns.
+    pub(crate) fn has_lettering(&self) -> bool {
+        self.guided || self.preview
+    }
+
+    /// The name of the open screen.
+    pub fn open(&self) -> Option<&str> {
+        self.open.as_deref()
+    }
+
+    /// It cannot be chosen now.
+    pub fn lock(&mut self, id: &str, locked: bool) {
+        if let Some(state) = self.state(id) {
+            state.locked = Some(locked);
+        }
+        // A menu that opened a moment ago does not wait on a button that cannot be pressed.
+        if locked && self.focused().is_some_and(|item| item.id == id) {
+            self.focus = self.first_focus();
+        }
+    }
+
+    pub fn choose(&mut self, id: &str, value: impl Display) {
+        if let Some(state) = self.state(id) {
+            state.chosen = Some(value.to_string());
+        }
+    }
+
+    /// What is chosen now: an option, "on" / "off", "0.65".
+    pub fn chosen(&self, id: &str) -> String {
+        if let Some(chosen) = self.states.get(id).and_then(|state| state.chosen.clone()) {
+            return chosen;
+        }
+        self.entry(id).map(Entry::first_choice).unwrap_or_default()
+    }
+
+    /// The same as a click on it, `"gun=Bow"` for one option: for shortcuts of the game.
+    pub fn press(&mut self, id: &str) {
+        if self.has(id.split('=').next().unwrap_or(id)) {
+            self.pressed.push(id.to_string());
+        } else {
+            self.complain(id, "widget or item");
+        }
+    }
+
+    // -- questions ---------------------------------------------------------
+
+    /// The pointer is on a plate or a menu is open: this click is no order in the world.
+    /// A press belongs to where it began until the button is up again: what went down on a plate
+    /// is no order when it is let go over the world.
+    pub fn over_ui(&self) -> bool {
+        self.busy
+    }
+
+    /// Somebody speaks and waits for an answer: the keys 1 to 6, Enter and the arrows belong to
+    /// the conversation.
+    pub fn talking(&self) -> bool {
+        self.open.is_none() && self.states.values().any(|state| {
+            state.shown != Some(false)
+                && state.talk.as_ref().is_some_and(|talk| !talk.answers.is_empty())
+        })
+    }
+
+    pub fn has(&self, id: &str) -> bool {
+        self.spec.as_ref().is_some_and(|spec| spec.knows(id))
+    }
+
+    /// There is a hud.json.
+    pub fn present(&self) -> bool {
+        self.spec.is_some()
+    }
+
+    /// The words that could not be shown whole, however small they were made.
+    pub(crate) fn cut_words(&self) -> Vec<&str> {
+        let mut words: Vec<&str> = self.seen.texts.iter().filter(|text| text.cut)
+            .map(|text| text.full.as_str()).collect();
+        words.sort_unstable();
+        words.dedup();
+        words
+    }
+
+    /// What the player reads on the screen now, for `DexPlaytest`.
+    pub fn facts(&self) -> Value {
+        if self.spec.is_none() {
+            return Value::Null;
+        }
+        let mut words = BTreeMap::<&str, Vec<&str>>::new();
+        for text in &self.seen.texts {
+            words.entry(text.widget.as_str()).or_default().push(&text.shown);
+        }
+        let buttons: Vec<String> = self.hots.iter()
+            .filter(|hot| !hot.locked)
+            .map(|hot| match hot.value.as_str() {
+                "" => hot.id.clone(),
+                value => format!("{}={value}", hot.id),
+            })
+            .collect();
+        json!({ "screen": self.open().unwrap_or("play"), "shows": words, "buttons": buttons,
+                "empty": self.empty(), "cut": self.cut_words(), "for_people": self.for_people() })
+    }
+
+    /// Where the buttons are that no word of a tester presses, in parts of the drawn page: he may click there with a real mouse,
+    /// at the very end ("Quit") or in a folder of his own ("Erase my progress").
+    fn for_people(&self) -> Map<String, Value> {
+        let place = |hot: &Hot| hot.rect.center() / crate::hud_draw::DESIGN;
+        self.hots.iter().filter(|hot| !hot.locked && only_for_people(&hot.id))
+            .map(|hot| (hot.id.clone(), json!([sound(place(hot).x), sound(place(hot).y)]))).collect()
+    }
+
+    /// The ids that the player should have seen filled by now, and game code has never said
+    /// anything about.
+    fn empty(&self) -> Vec<&str> {
+        let Some(spec) = self.spec.as_ref() else { return Vec::new(); };
+        let playing = spec.play.iter()
+            .filter(|entry| self.played > PLAYED_SECONDS && !entry.flag("hidden")
+                && !matches!(entry.kind, Kind::Reticle | Kind::Message | Kind::Prompt
+                    | Kind::Dialog | Kind::Log))
+            .flat_map(|entry| {
+                let own = !matches!(entry.kind, Kind::Abilities | Kind::Counters);
+                own.then_some(entry).into_iter().chain(&entry.items)
+            });
+        let on_menus = spec.screens.iter().filter(|(name, _)| self.read.contains(*name))
+            .flat_map(|(_, screen)| &screen.items).filter(|item| item.kind == Kind::Stat);
+        playing.chain(on_menus).map(|entry| entry.id.as_str())
+            .filter(|id| !self.states.contains_key(*id)).collect()
+    }
+
+    /// What there is to draw of a widget: the parts that game code has said something about, and
+    /// has not hidden. An empty plate helps nobody, and a number without a sign, a name and a word
+    /// would leave nothing but a line between two others.
+    pub(crate) fn filled<'a>(&self, entry: &'a Entry) -> Option<Cow<'a, Entry>> {
+        let said = |entry: &Entry| self.states.contains_key(&entry.id);
+        if self.preview || matches!(entry.kind, Kind::Reticle | Kind::Message | Kind::Prompt) {
+            return Some(Cow::Borrowed(entry));
+        }
+        let there = |item: &Entry| self.states.get(&item.id).is_some_and(|state| {
+            let speaks = state.text.as_ref().is_none_or(|text| !text.is_empty())
+                || state.pips.is_some() || state.icon.is_some()
+                || !item.word("icon").is_empty() || !item.word("name").is_empty();
+            state.shown != Some(false) && (speaks || entry.kind != Kind::Counters)
+        });
+        let only_items = matches!(entry.kind, Kind::Abilities | Kind::Counters);
+        if if only_items { !entry.items.iter().any(there) } else { !said(entry) } {
+            return None;
+        }
+        if entry.items.iter().all(there) {
+            return Some(Cow::Borrowed(entry));
+        }
+        let mut part = entry.clone();
+        part.items.retain(there);
+        Some(Cow::Owned(part))
+    }
+
+    /// The number of a line on a menu. The one in hud.json is made up, for the preview alone.
+    pub(crate) fn stat(&self, item: &Entry, state: &State) -> String {
+        let told = state.text.clone();
+        told.unwrap_or_else(|| if self.preview { item.word("value") } else { "-".into() })
+    }
+
+    /// A tester may only press what a player could: something that is on the screen now.
+    pub(crate) fn press_seen(&mut self, id: &str) {
+        let there = self.hots.iter().any(|hot| {
+            !hot.locked && !only_for_people(&hot.id)
+                && (hot.id == id || format!("{}={}", hot.id, hot.value) == id
+                    || hot.kind == Kind::Slider && id.split_once('=').is_some_and(|(name, part)| name == hot.id && part.parse::<f32>().is_ok()))
+        });
+        if there {
+            self.pressed.push(id.to_string());
+        } else {
+            warn!("DEX_HUD the button \"{id}\" is not on the screen now: nothing was pressed");
+        }
+    }
+
+    /// The buttons of an open menu or conversation as actions for a tester.
+    pub(crate) fn menu_actions(&self) -> Vec<(String, String)> {
+        // The level that is chosen already begins when its card is pressed again; "Play" says that better.
+        let levels = self.spec.as_ref().zip(self.open.as_ref()).and_then(|(spec, page)| spec.screens.get(page))
+            .is_some_and(|screen| screen.layout == crate::hud_levels::LEVELS);
+        let begins = |hot: &Hot| levels && hot.kind == Kind::Card && self.chosen(&hot.id) == "on";
+        let useful = |hot: &&Hot| hot.place.is_some() && !hot.locked && !only_for_people(&hot.id) && !begins(hot);
+        self.hots.iter().filter(useful).map(|hot| {
+            let button = match hot.value.as_str() {
+                "" => hot.id.clone(),
+                value => format!("{}={value}", hot.id),
+            };
+            let words = self.seen.texts.iter().find(|text| hot.rect.contains(text.rect.center()));
+            let thing = (hot.kind == Kind::Slots).then(|| {
+                self.states.get(&hot.id)?.items.get(hot.value.parse::<usize>().ok()?)
+            }).flatten().map(|item| if item.name.is_empty() { &item.icon } else { &item.name });
+            let words = thing.or(words.map(|text| &text.full)).unwrap_or(&button).to_string();
+            (format!("hud:{button}"), format!("Press \"{words}\" on the screen"))
+        }).collect()
+    }
+
+    // -- for the host --------------------------------------------------------
+
+    pub(crate) fn begin(&mut self, spec: Spec) {
+        for (long, short) in &spec.shorts {
+            self.short(long, short);
+        }
+        self.spec = Some(spec);
+    }
+
+    /// The player's own figure in the world, and how large it is. A game that does not say it has
+    /// perhaps a small map with the player on it.
+    pub(crate) fn own_figure(&self) -> Option<(Vec3, f32)> {
+        let said = self.figure.map(|(place, metres, _)| (place, metres));
+        said.or_else(|| self.states.values().find_map(|state| {
+            let place = state.map.as_ref()?.stands.filter(|_| state.map_view.by_game < SURE)?;
+            Some((place + Vec3::Y, 2.4))
+        }))
+    }
+
+    /// Where the camera stands and looks: small maps turn with it.
+    pub(crate) fn look(&mut self, eye: Vec3, forward: Vec3, up: Vec3) {
+        // Straight down, forward is where the upper edge of the picture lies.
+        let flat = forward.xz() - up.xz() * forward.y;
+        if !(eye.is_finite() && flat.is_finite()) || flat.length_squared() < 1e-6 {
+            return;
+        }
+        let turn = flat.x.atan2(-flat.y);
+        for state in self.states.values_mut() {
+            let State { map: Some(map), map_view, .. } = state else { continue; };
+            let ground = Some(eye.y / -forward.y).filter(|far| forward.y < -0.05 && *far > 0.0)
+                .map(|far| eye + forward * far);
+            map_view.follow(map, turn, eye, ground.unwrap_or(eye), self.passed);
+        }
+    }
+
+    /// Pages the host makes for a game that has none of this name.
+    pub(crate) fn add_pages(&mut self, more: Spec) {
+        if let Some(spec) = self.spec.as_mut() {
+            spec.add_pages(more);
+        }
+    }
+
+    /// A round begins: nothing that was said about the last one stands there any more.
+    pub(crate) fn new_round(&mut self) {
+        self.messages.clear();
+        self.marks.clear();
+        self.rings.clear();
+        self.bars.clear();
+        (self.figure, self.prompt, self.cover) = (None, None, None);
+        self.more_keys.clear();
+        (self.moment, self.finale) = (None, None);
+        for state in self.states.values_mut() {
+            state.lines.clear();
+            state.talk = None;
+            // Bars are at once where they belong, without the trail of what was lost before.
+            if state.chosen.is_none() {
+                (state.value, state.drawn, state.trail) = (None, None, 0.0);
+            }
+        }
+    }
+
+    pub(crate) fn entry(&self, id: &str) -> Option<&Entry> {
+        self.spec.as_ref()?.find(id)
+    }
+
+    fn state(&mut self, id: &str) -> Option<&mut State> {
+        // The host puts this button on the title only while it leads somewhere; the game may speak of it before.
+        let waits = self.guided && id == crate::carry_on::CONTINUE;
+        if !waits && !self.has(id) {
+            self.complain(id, "widget or item");
+            return None;
+        }
+        Some(self.states.entry(id.to_string()).or_default())
+    }
+
+    fn complain(&mut self, name: &str, what: &str) {
+        if self.spec.is_some() && self.complained.insert(format!("{what} {name}")) {
+            warn!("DEX_HUD there is no {what} \"{name}\" in assets/hud/hud.json");
+        }
+    }
+
+    pub(crate) fn complain_once(&mut self, problem: &str) {
+        if self.complained.insert(problem.to_string()) {
+            warn!("DEX_HUD {problem}");
+        }
+    }
+
+    pub(crate) fn is_locked(&self, item: &Entry) -> bool {
+        self.states.get(&item.id).and_then(|state| state.locked).unwrap_or(item.flag("locked"))
+    }
+
+    /// What keyboard and gamepad are on now, on the open screen.
+    fn focused(&self) -> Option<&Entry> {
+        let screen = self.spec.as_ref()?.screens.get(self.open.as_ref()?)?;
+        let mut place = 0;
+        screen.items.iter().find(|item| {
+            place += item.places();
+            self.focus < place
+        })
+    }
+
+    /// Where keyboard and gamepad begin on the open screen: on the main button, without one
+    /// on what is chosen in the first row, and never on something that is locked.
+    pub(crate) fn first_focus(&self) -> usize {
+        let Some(screen) = self.open.as_ref()
+            .and_then(|name| self.spec.as_ref()?.screens.get(name)) else { return 0; };
+        let (mut place, mut chosen, mut free) = (0, None, None);
+        for item in &screen.items {
+            if self.is_locked(item) {
+                place += item.places();
+                continue;
+            }
+            if item.flag("primary") {
+                return place;
+            }
+            if free.is_none() && item.places() > 0 {
+                free = Some(place);
+            }
+            if chosen.is_none() && item.kind == Kind::Choice {
+                let now = self.chosen(&item.id);
+                chosen = item.options().iter().position(|option| option.name == now)
+                    .map(|number| place + number);
+            }
+            place += item.places();
+        }
+        chosen.or(free).unwrap_or(0)
+    }
+
+    /// Fills everything with the sample values of hud.json. `everything`: also what is hidden
+    /// at first.
+    pub(crate) fn fill_with_samples(&mut self, everything: bool) {
+        let Some(spec) = self.spec.clone() else { return; };
+        self.preview = true;
+        let on_menus = spec.screens.values().flat_map(|screen| &screen.items)
+            .filter(|item| !item.sample.is_null());
+        for entry in spec.play.iter().flat_map(|widget| [widget].into_iter().chain(&widget.items))
+            .chain(on_menus) {
+            let sample = &entry.sample;
+            let word = |key: &str| sample[key].as_str().map(str::to_string)
+                .or_else(|| sample[key].is_number().then(|| sample[key].to_string()));
+            let count = |key: &str| sample[key].as_u64().map(|value| value as u32);
+            let list = |key: &str| sample[key].as_array().cloned().unwrap_or_default();
+            let words = |key: &str| -> Vec<String> {
+                list(key).iter().filter_map(|value| value.as_str().map(str::to_string)).collect()
+            };
+            let part = |value: &Value| value.as_f64().map(|value| sound(value as f32));
+            let state = State {
+                value: part(&sample["value"]),
+                text: word("text").or_else(|| word("clock")),
+                title: word("title"),
+                note: word("note").or_else(|| word("pips_label")),
+                icon: word("icon"),
+                tone: word("tone"),
+                pips: count("pips")
+                    .map(|have| (have, count("pips_max").unwrap_or(have).max(have))),
+                rows: list("rows").iter().map(|row| {
+                    let word = |key: &str| row[key].as_str().unwrap_or_default().to_string();
+                    Row { name: word("name"), state: word("state"), icon: word("icon"),
+                          tone: word("tone"), value: part(&row["value"]) }
+                }).collect(),
+                orders: words("orders"),
+                slot: {
+                    let seconds = |key: &str, usual: f32| sample[key].as_f64()
+                        .map_or(usual, |seconds| (seconds as f32).clamp(0.0, 9999.0));
+                    match sample["state"].as_str() {
+                        Some("active") => {
+                            let left = seconds("left", 0.0);
+                            Slot::Active { left, total: seconds("total", left).max(left) }
+                        }
+                        Some("locked") => Slot::Locked,
+                        Some("waiting") => {
+                            let left = seconds("left", 9.0);
+                            Slot::Waiting { left, total: seconds("total", 14.0).max(left).max(0.1) }
+                        }
+                        _ => Slot::Ready,
+                    }
+                },
+                items: list("items").iter().map(|item| {
+                    let word = |key: &str| item[key].as_str().unwrap_or_default().to_string();
+                    Item { icon: word("icon"), count: item["count"].as_u64().unwrap_or(0) as u32,
+                           tone: word("tone"), name: word("name"), line: word("line") }
+                }).collect(),
+                selected: count("selected").map(|slot| slot as usize),
+                map: (entry.kind == Kind::Minimap).then(|| HudMap::sample(sample)),
+                lines: list("lines").iter().map(Line::sample).collect(),
+                talk: (entry.kind == Kind::Dialog && sample["text"].is_string()).then(|| Talk {
+                    who: word("who").unwrap_or_default(),
+                    text: word("text").unwrap_or_default(),
+                    answers: words("answers"),
+                }),
+                ..default()
+            };
+            if entry.flag("hidden") && !everything {
+                // What only comes now and then is no part of the usual picture.
+                self.states.insert(entry.id.clone(), State { shown: Some(false), ..state });
+                continue;
+            }
+            let state = State { shown: Some(true), ..state };
+            if let (Kind::Prompt, Some(text)) = (entry.kind, &state.text) {
+                self.prompt(word("key").unwrap_or_default(), text);
+            }
+            let keys = list("keys");
+            let keys: Vec<(&str, &str)> = keys.iter()
+                .filter_map(|row| Some((row[0].as_str()?, row[1].as_str()?))).collect();
+            if entry.kind == Kind::Prompt && !keys.is_empty() {
+                self.keys(&keys);
+            }
+            if entry.kind == Kind::Message {
+                self.messages = state.lines.clone();
+            }
+            self.states.insert(entry.id.clone(), state);
+        }
+        self.settle();
+    }
+
+    /// As if game code had said something about everything, for the tests.
+    #[cfg(test)]
+    pub(crate) fn touch_all(mut self) -> Self {
+        for entry in self.spec.iter().flat_map(|spec| &spec.play) {
+            for one in [entry].into_iter().chain(&entry.items) {
+                self.states.entry(one.id.clone()).or_default();
+            }
+        }
+        self
+    }
+
+    /// A menu with this one button on the screen.
+    #[cfg(test)]
+    pub(crate) fn with_button(id: &str) -> Hud {
+        Hud {
+            spec: Spec::parse(r#"{"play":[],"screens":{"pause":{"items":[{"id":"resume","type":"button"}]}}}"#).ok(),
+            hots: vec![Hot { rect: Rect::default(), id: id.into(), value: String::new(), kind: Kind::Button,
+                             locked: false, place: Some(0) }],
+            ..default()
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn pressed_now(&self) -> &[String] {
+        &self.pressed
+    }
+
+    /// Everything that moves is at once where it was going.
+    pub(crate) fn settle(&mut self) {
+        for state in self.states.values_mut() {
+            state.drawn = state.value;
+            state.trail = state.value.unwrap_or(0.0);
+            state.row_bars = state.rows.iter().map(|row| row.value.unwrap_or(0.0)).collect();
+            (state.flash, state.pulse) = (0.0, 0.0);
+        }
+        (self.open_for, self.dark_for) = (10.0, 10.0);
+    }
+
+    /// Bars, trails, flashes and messages move on by so many seconds.
+    pub(crate) fn step(&mut self, seconds: f32) {
+        if self.preview {
+            return;
+        }
+        let seconds = seconds.clamp(0.0, 0.25);
+        self.clock += seconds;
+        self.open_for += seconds;
+        self.dark_for += seconds;
+        crate::hud_moment::step(self, seconds);
+        crate::hud_ending::step(self, seconds);
+        crate::hud_saved::step(self, seconds);
+        match &self.open {
+            None => self.played += seconds,
+            Some(name) if self.open_for > READ_SECONDS && !self.read.contains(name) => {
+                self.read.insert(name.clone());
+            }
+            Some(_) => {}
+        }
+        let near = 1.0 - (-12.0 * seconds).exp();
+        (self.near, self.passed) = (near, seconds);
+        let waits = self.guided && self.open.is_some();
+        for state in self.states.values_mut() {
+            if let (Some(wanted), Some(drawn)) = (state.value, state.drawn.as_mut()) {
+                *drawn += (wanted - *drawn) * near;
+                if (wanted - *drawn).abs() < 0.001 {
+                    *drawn = wanted;
+                }
+                state.trail_wait -= seconds;
+                if state.trail_wait <= 0.0 {
+                    state.trail -= 0.55 * seconds;
+                }
+                state.trail = state.trail.max(*drawn);
+            }
+            state.flash = (state.flash - seconds).max(0.0);
+            state.pulse = (state.pulse - seconds).max(0.0);
+            let known = state.row_bars.len();
+            state.row_bars.resize(state.rows.len(), 0.0);
+            for (place, (bar, row)) in state.row_bars.iter_mut().zip(&state.rows).enumerate() {
+                let wanted = row.value.unwrap_or(0.0);
+                *bar = if place >= known { wanted } else { *bar + (wanted - *bar) * near };
+            }
+            for line in state.lines.iter_mut().filter(|_| !waits) {
+                line.age += seconds;
+            }
+        }
+        for line in self.messages.iter_mut().filter(|_| !waits) {
+            line.age += seconds;
+        }
+        self.messages.retain(|line| line.age < MESSAGE_SECONDS);
+        // What was said in this frame is drawn once in any case, however slow the frame is.
+        let stays = |age: &mut f32| {
+            let new = *age == 0.0;
+            *age += seconds.max(0.001);
+            new || *age < HOLD_SECONDS
+        };
+        self.marks.retain(|_, (_, age)| stays(age));
+        self.rings.retain(|_, (_, age)| stays(age));
+        self.figure.take_if(|(.., age)| !stays(age));
+        self.bars.retain(|_, bar| stays(&mut bar.age));
+        self.prompt.take_if(|(.., age)| !stays(age));
+        self.cover.take_if(|(.., age)| !stays(age));
+    }
+}
+
+/// The host closes the program for this button.
+pub(crate) fn ends_game(id: &str) -> bool {
+    matches!(id, "quit" | "exit" | "quit_game" | "exit_game" | "quit_to_desktop")
+}
+
+pub(crate) const FULL_SCREEN: &str = "full_screen";
+
+/// A tester gets to press none of these: the test would be over, or cover the desk of whoever works there, or forget
+/// what it has reached so far.
+fn only_for_people(id: &str) -> bool {
+    ends_game(id) || id == FULL_SCREEN || id == crate::hud_settings::ERASE
+}
+
+/// A length on a map: never less than nothing, never NaN or endless.
+fn length(part: f32) -> f32 {
+    if part.is_finite() { part.abs().min(100.0) } else { 0.0 }
+}
+
+/// A number that can be drawn: 0..1, never NaN.
+fn sound(part: f32) -> f32 {
+    if part.is_nan() { 0.0 } else { part.clamp(0.0, 1.0) }
+}
+
+/// 252 seconds as 4:12.
+pub(crate) fn clock_text(seconds: f32) -> String {
+    let whole = if seconds.is_finite() { seconds.max(0.0) as u64 } else { 0 };
+    if whole >= 3600 {
+        return format!("{}:{:02}:{:02}", whole / 3600, whole / 60 % 60, whole % 60);
+    }
+    format!("{}:{:02}", whole / 60, whole % 60)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn hud() -> Hud {
+        let spec = Spec::parse(r#"{"play":[{"id":"hp","type":"vital"},
+            {"id":"skills","type":"abilities","items":[{"id":"scan"}]}],
+            "screens":{"pause":{"items":[{"id":"go","type":"button"},
+                {"id":"quit","type":"button","primary":true}]}}}"#);
+        Hud { spec: spec.ok(), ..default() }
+    }
+
+    #[test]
+    fn a_wrong_id_and_wrong_numbers_do_nothing_bad() {
+        let mut hud = hud();
+        hud.value("nobody", 0.5);
+        hud.text("", "x");
+        hud.screen("nowhere");
+        hud.press("nothing");
+        hud.value("hp", f32::NAN);
+        hud.waiting("scan", f32::INFINITY, f32::NAN);
+        hud.clock("hp", -3.0);
+        assert!(hud.open().is_none() && !hud.states.contains_key("nobody"));
+        assert_eq!(hud.states["hp"].value, Some(0.0));
+        assert_eq!(hud.states["hp"].text.as_deref(), Some("0:00"));
+        assert_eq!(hud.states["scan"].slot, Slot::Ready);
+        // Without a hud.json every call is simply nothing.
+        let mut none = Hud::default();
+        none.value("hp", 1.0);
+        none.screen("pause");
+        assert!(none.states.is_empty() && !none.over_ui() && none.facts().is_null());
+    }
+
+    #[test]
+    fn a_loss_leaves_a_trail_that_goes_away() {
+        let mut hud = hud();
+        hud.value("hp", 1.0);
+        hud.value("hp", 0.4);
+        hud.step(0.1);
+        assert!(hud.states["hp"].trail > 0.99);
+        assert!(hud.states["hp"].drawn.unwrap() < 0.9);
+        for _ in 0..60 {
+            hud.step(0.05);
+        }
+        assert_eq!((hud.states["hp"].drawn, hud.states["hp"].trail), (Some(0.4), 0.4));
+    }
+
+    #[test]
+    fn a_ready_ability_flashes_once_and_marks_go_away() {
+        let mut hud = hud();
+        hud.waiting("scan", 2.0, 5.0);
+        assert_eq!(hud.states["scan"].flash, 0.0);
+        hud.waiting("scan", 0.0, 5.0);
+        assert!(hud.states["scan"].flash > 0.0);
+        for _ in 0..3 {
+            hud.step(0.25);
+        }
+        hud.ready("scan");
+        assert_eq!(hud.states["scan"].flash, 0.0);
+        hud.mark("a", Mark::new(Vec3::ZERO));
+        hud.step(0.1);
+        assert_eq!(hud.marks.len(), 1);
+        hud.step(0.2);
+        assert!(hud.marks.is_empty());
+        // One very slow frame shows them all the same.
+        hud.mark("a", Mark::new(Vec3::ZERO));
+        hud.unit_bar(Entity::PLACEHOLDER, Vec3::ZERO, 0.5, "good");
+        hud.prompt('E', "Open");
+        hud.cover("dark", 2.0, "Signal lost");
+        hud.step(9.0);
+        assert_eq!((hud.marks.len(), hud.bars.len(), hud.prompt.is_some()), (1, 1, true));
+        assert_eq!(hud.cover.as_ref().map(|cover| cover.1), Some(1.0));
+        hud.step(9.0);
+        assert_eq!((hud.marks.len(), hud.bars.len(), hud.prompt.is_some()), (0, 0, false));
+        assert!(hud.cover.is_none());
+    }
+
+    #[test]
+    fn several_keys_work_at_one_moment_and_one_alone_takes_their_place() {
+        let mut hud = hud();
+        hud.keys(&[("H", "One more card"), ("S", "Stay"), ("D", "Double")]);
+        hud.step(0.1);
+        assert_eq!((hud.prompt.as_ref().map(|prompt| prompt.0.as_str()), hud.more_keys.len()), (Some("H"), 2));
+        hud.prompt("E", "Open");
+        assert!(hud.more_keys.is_empty());
+        hud.keys(&[("A", "Left"), ("D", "Right")]);
+        hud.keys(&[] as &[(&str, &str)]);
+        assert!(hud.prompt.is_none() && hud.more_keys.is_empty());
+        let many: Vec<(char, u32)> = ('A'..='I').zip(1..).collect();
+        hud.keys(&many);
+        assert_eq!(hud.more_keys.len(), KEYS_NOW - 1);
+    }
+
+    #[test]
+    fn a_number_that_says_nothing_leaves_no_line_behind() {
+        let mut hud = Hud { spec: Spec::parse(r#"{"play":[{"id":"n","type":"counters","items":[
+            {"id":"now","icon":"key"},{"id":"offer"},{"id":"coins","name":"Coins"}]}]}"#).ok(), ..default() };
+        let there = |hud: &Hud| hud.filled(&hud.spec.as_ref().unwrap().play[0])
+            .map_or(Vec::new(), |entry| entry.items.iter().map(|item| item.id.clone()).collect());
+        assert!(there(&hud).is_empty());
+        hud.text("now", "Space: deal");
+        hud.text("offer", "");
+        hud.text("coins", "");
+        assert_eq!(there(&hud), ["now", "coins"]);
+        hud.text("offer", "E: offer your cards");
+        hud.show("now", false);
+        assert_eq!(there(&hud), ["offer", "coins"]);
+        hud.show("now", true);
+        assert_eq!(there(&hud), ["now", "offer", "coins"]);
+    }
+
+    #[test]
+    fn numbers_of_every_kind_are_welcome() {
+        let mut hud = hud();
+        hud.value("hp", 0.5_f64);
+        hud.text("hp", 12);
+        hud.pips("hp", 2_usize, 5_i32);
+        hud.clock("hp", 252_u32);
+        hud.rows("hp", [Row::new("Gate").value(1)]);
+        hud.active_for("scan", 3, 8.0_f64);
+        hud.orders("hp", &["Hold", ""]);
+        assert_eq!(hud.states["hp"].pips, Some((2, 5)));
+        assert_eq!(hud.states["hp"].text.as_deref(), Some("4:12"));
+        assert_eq!(hud.states["hp"].orders, ["Hold"]);
+        assert_eq!(hud.states["scan"].slot, Slot::Active { left: 3.0, total: 8.0 });
+        hud.active_for("scan", 0, 8);
+        assert_eq!(hud.states["scan"].slot, Slot::Ready);
+        hud.map("hp", HudMap::new(Vec2::ZERO, Vec2::ONE).road(Vec3::ZERO, Vec3::X, 1));
+        assert_eq!(hud.states["hp"].map.as_ref().unwrap().roads.len(), 1);
+    }
+
+    #[test]
+    fn somebody_who_waits_for_an_answer_is_talking() {
+        let spec = Spec::parse(r#"{"play":[{"id":"talk","type":"dialog"}],"screens":{}}"#);
+        let mut hud = Hud { spec: spec.ok(), ..default() };
+        assert!(!hud.talking());
+        hud.dialog("talk", "Anna", "Hello", &[""]);
+        assert!(!hud.talking());
+        hud.dialog("talk", "Anna", "Hello", &["Hi"]);
+        assert!(hud.talking());
+        hud.end_dialog("talk");
+        assert!(!hud.talking());
+    }
+
+    #[test]
+    fn what_the_game_never_fills_is_known_and_not_drawn() {
+        let spec = Spec::parse(r#"{"play":[{"id":"hp","type":"vital","items":[{"id":"air"}]},
+            {"id":"goal","type":"objectives"},{"id":"boss","type":"boss","hidden":true},
+            {"id":"purse","type":"counters","items":[{"id":"gold"},{"id":"wood"}]},
+            {"id":"skills","type":"abilities","items":[{"id":"scan"}]},{"id":"news","type":"message"}],
+            "screens":{"victory":{"items":[{"id":"time","type":"stat","value":"04:12"},
+                {"id":"lost","type":"stat","value":"2"},{"id":"again","type":"button"}]}}}"#).unwrap();
+        let mut hud = Hud { spec: Some(spec.clone()), ..default() };
+        let empty = |hud: &Hud| hud.facts()["empty"].as_array().unwrap().iter()
+            .map(|id| id.as_str().unwrap().to_string()).collect::<Vec<_>>();
+        hud.value("hp", 0.5);
+        hud.text("gold", 3);
+        assert!(empty(&hud).is_empty(), "nobody has looked at it yet");
+        for _ in 0..30 {
+            hud.step(0.25);
+        }
+        assert_eq!(empty(&hud), ["air", "goal", "wood", "scan"]);
+        let drawn = |hud: &Hud| spec.play.iter().filter_map(|entry| hud.filled(entry))
+            .map(|entry| (entry.id.clone(), entry.items.len())).collect::<Vec<_>>();
+        assert_eq!(drawn(&hud), [("hp".to_string(), 0), ("purse".into(), 1), ("news".into(), 0)]);
+        hud.value("air", 1);
+        hud.text("wood", 0);
+        hud.ready("scan");
+        hud.rows("goal", [Row::new("Gate")]);
+        assert!(empty(&hud).is_empty());
+        assert_eq!(drawn(&hud).len(), 5);
+        // The numbers of a menu count once the menu was there to read.
+        hud.screen("victory");
+        hud.text("time", "1:00");
+        assert!(empty(&hud).is_empty());
+        for _ in 0..5 {
+            hud.step(0.25);
+        }
+        assert_eq!(empty(&hud), ["lost"]);
+        let lost = &spec.screens["victory"].items[1];
+        assert_eq!(hud.stat(lost, &State::default()), "-");
+        hud.preview = true;
+        assert_eq!(hud.stat(lost, &State::default()), "2");
+        assert!(hud.filled(&spec.play[2]).is_some());
+    }
+
+    #[test]
+    fn a_tester_cannot_end_the_test() {
+        let mut hud = hud();
+        let hot = |id: &str| Hot { rect: Rect::default(), id: id.into(), value: String::new(),
+                                   kind: Kind::Button, locked: false, place: Some(0) };
+        hud.hots = ["start", "quit", "full_screen"].map(hot).into();
+        assert_eq!(hud.menu_actions().iter().map(|(name, _)| name.as_str()).collect::<Vec<_>>(), ["hud:start"]);
+        for id in ["quit", "full_screen", "start"] {
+            hud.press_seen(id);
+        }
+        assert_eq!(hud.pressed, ["start"]);
+        hud.hots[1].rect = Rect::from_center_size(crate::hud_draw::DESIGN * Vec2::new(0.25, 0.75), Vec2::new(200.0, 40.0));
+        let told = hud.facts();
+        assert_eq!(told["for_people"]["quit"], json!([0.25, 0.75]), "a tester with a real mouse finds it");
+        assert_eq!(told["for_people"].as_object().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn a_menu_starts_on_its_main_button() {
+        let mut hud = hud();
+        hud.screen("pause");
+        assert_eq!((hud.open(), hud.focus), (Some("pause"), 1));
+        assert!(hud.over_ui());
+    }
+
+    #[test]
+    fn a_menu_never_waits_on_a_locked_button() {
+        let spec = Spec::parse(r#"{"play":[],"screens":{"victory":{"items":[
+            {"id":"time","type":"stat"},{"id":"next_map","type":"button","primary":true},
+            {"id":"again","type":"button"}]}}}"#);
+        let mut hud = Hud { spec: spec.ok(), ..default() };
+        hud.lock("next_map", true);
+        hud.screen("victory");
+        assert_eq!(hud.focus, 1);
+        hud.close();
+        // The other order: it opens first, and the game says a line later that there is no next map.
+        hud.lock("next_map", false);
+        hud.screen("victory");
+        assert_eq!(hud.focus, 0);
+        hud.lock("next_map", true);
+        assert_eq!(hud.focus, 1);
+    }
+
+    #[test]
+    fn the_words_of_a_slot_work_on_a_menu_too() {
+        let spec = Spec::parse(r#"{"play":[{"id":"hp","type":"vital"}],"screens":{"map_select":{"items":[
+            {"id":"map_1","type":"card"},{"id":"map_2","type":"card","locked":true},
+            {"id":"music","type":"slider","value":0.6},{"id":"rain","type":"toggle"}]}}}"#);
+        let mut hud = Hud { spec: spec.ok(), ..default() };
+        let locked = |hud: &Hud, id: &str| hud.is_locked(hud.entry(id).unwrap());
+        assert!(locked(&hud, "map_2"));
+        hud.ready("map_2");
+        hud.active("map_1");
+        assert!(!locked(&hud, "map_2") && !locked(&hud, "map_1"));
+        assert_eq!((hud.chosen("map_1"), hud.chosen("map_2")), ("on".to_string(), String::new()));
+        hud.ready("map_1");
+        hud.active("map_2");
+        assert_eq!((hud.chosen("map_1"), hud.chosen("map_2")), ("off".to_string(), "on".to_string()));
+        hud.locked("map_1");
+        assert!(locked(&hud, "map_1"));
+        // hud.choose is as good, and hud.ready does not take it back.
+        hud.choose("map_1", "on");
+        hud.ready("map_1");
+        assert_eq!(hud.chosen("map_1"), "on");
+        hud.value("music", 0.7);
+        hud.value("rain", 1);
+        assert_eq!((hud.chosen("music"), hud.chosen("rain")), ("0.70".to_string(), "on".to_string()));
+        // The same value again does not push the slider back from where the player has moved it.
+        hud.choose("music", "0.30");
+        hud.value("music", 0.7);
+        assert_eq!(hud.chosen("music"), "0.30");
+        hud.value("hp", 0.4);
+        assert!(hud.states["hp"].chosen.is_none());
+    }
+
+    #[test]
+    fn a_key_joins_the_list_once() {
+        let mut hud = hud();
+        for _ in 0..3 {
+            hud.key("Tab", "Next drone");
+            hud.key('G', "Hold fire");
+            hud.key("", "nothing");
+        }
+        let names: Vec<_> = hud.spec.as_ref().unwrap().controls.iter().map(|(key, _)| key.as_str()).collect();
+        assert_eq!(names, ["Tab", "G"]);
+        Hud::default().key("Tab", "nobody listens");
+    }
+
+    #[test]
+    fn a_map_knows_where_things_are() {
+        let mut map = HudMap::new(Vec2::splat(-50.0), Vec2::splat(50.0));
+        map.me(Vec3::ZERO, Vec3::X).dot(Vec3::new(50.0, 9.0, -50.0), "bad");
+        assert_eq!(map.dots[0].0, Vec2::new(1.0, 0.0));
+        let (place, turn) = map.me.unwrap();
+        assert_eq!(place, Vec2::splat(0.5));
+        assert!((turn.to_degrees() - 90.0).abs() < 0.01);
+    }
+
+    /// A camera above a drone at `focus` that looks down along `ahead`, and what the game says about its map.
+    fn from_above(hud: &mut Hud, focus: Vec3, ahead: Vec3, by_itself: bool, frames: usize) {
+        let turn = ahead.x.atan2(-ahead.z);
+        for _ in 0..frames {
+            let mut map = HudMap::new(Vec2::splat(-80.0), Vec2::splat(80.0));
+            let spin = Quat::from_rotation_y(turn);
+            // A game that turns its map itself turns every place before it sends it.
+            let send = |place: Vec3| if by_itself { spin * place } else { place };
+            map.me(send(focus), send(ahead)).dot(send(focus + ahead * 40.0), "bad");
+            hud.map("map", map);
+            hud.step(1.0 / 60.0);
+            hud.look(focus + Vec3::Y * 30.0 - ahead * 18.0, (ahead - Vec3::Y * 1.4).normalize(),
+                     (ahead * 1.4 + Vec3::Y).normalize());
+        }
+    }
+
+    fn with_a_map() -> Hud {
+        Hud { spec: Spec::parse(r#"{"play":[{"id":"map","type":"minimap"}]}"#).ok(), ..default() }
+    }
+
+    #[test]
+    fn a_map_turns_with_the_camera_and_never_twice() {
+        use std::f32::consts::PI;
+        let focus = Vec3::new(30.0, 0.0, -50.0);
+        for (ahead, turn) in [(Vec3::NEG_Z, 0.0), (Vec3::Z, PI), (Vec3::X, PI / 2.0), (Vec3::NEG_X, -PI / 2.0),
+                              (Vec3::new(1.0, 0.0, -1.0).normalize(), PI / 4.0)] {
+            let mut hud = with_a_map();
+            from_above(&mut hud, focus, ahead, false, 30);
+            assert!((hud.states["map"].map_view.turn() - turn).abs() < 0.001, "{ahead}");
+            let mut old = with_a_map();
+            from_above(&mut old, focus, ahead, true, 30);
+            assert_eq!(old.states["map"].map_view.turn(), 0.0, "{ahead} turned by the game");
+        }
+        // In the middle of the map nobody can tell, and later it is not taken back.
+        let mut hud = with_a_map();
+        from_above(&mut hud, Vec3::ZERO, Vec3::Z, false, 30);
+        assert!(hud.states["map"].map_view.turn() > 3.0);
+        from_above(&mut hud, focus, Vec3::Z, false, 60);
+        from_above(&mut hud, Vec3::ZERO, Vec3::Z, false, 30);
+        assert!(hud.states["map"].map_view.turn() > 3.0);
+    }
+
+    /// Strategy: the own base stays where it is, and the camera flies over the whole map.
+    #[test]
+    fn a_free_camera_over_the_base_of_the_enemy_does_not_turn_the_map_over() {
+        let base = Vec3::new(20.0, 0.0, 60.0);
+        let over = |hud: &mut Hud, focus: Vec3, frames: usize| for _ in 0..frames {
+            let mut map = HudMap::new(Vec2::splat(-80.0), Vec2::splat(80.0));
+            map.me(base, Vec3::NEG_Z);
+            hud.map("map", map);
+            hud.step(1.0 / 60.0);
+            hud.look(focus + Vec3::new(0.0, 30.0, -18.0), Vec3::new(0.0, -30.0, 18.0).normalize(), Vec3::Y);
+        };
+        for first in [base, Vec3::ZERO] {
+            let mut hud = with_a_map();
+            over(&mut hud, first, 130);
+            for step in 0..200 {
+                over(&mut hud, first.lerp(-base, step as f32 / 200.0), 1);
+                assert!(hud.states["map"].map_view.turn() > 3.0, "{first} {step}");
+            }
+            over(&mut hud, -base, 900);
+            assert!(hud.states["map"].map_view.turn() > 3.0);
+        }
+        // An old game that turns its map itself, where the player first stands in the middle and then goes.
+        let mut old = with_a_map();
+        from_above(&mut old, Vec3::ZERO, Vec3::Z, true, 200);
+        for step in 0..200 {
+            from_above(&mut old, Vec3::new(step as f32 * 0.3, 0.0, step as f32 * -0.2), Vec3::Z, true, 1);
+        }
+        assert_eq!(old.states["map"].map_view.turn(), 0.0);
+    }
+
+    #[test]
+    fn a_map_moves_as_fast_at_ten_frames_a_second() {
+        let after = |frames: usize| {
+            let mut hud = with_a_map();
+            let look = |hud: &mut Hud, ahead: Vec3, frames: usize, seconds: f32| for _ in 0..frames {
+                hud.map("map", HudMap::new(Vec2::splat(-80.0), Vec2::splat(80.0)));
+                hud.step(seconds);
+                hud.look(Vec3::Y * 30.0, (ahead - Vec3::Y).normalize(), (ahead + Vec3::Y).normalize());
+            };
+            look(&mut hud, Vec3::NEG_Z, frames, 1.0 / frames as f32);
+            look(&mut hud, Quat::from_rotation_y(0.45) * Vec3::NEG_Z, frames / 5, 1.0 / frames as f32);
+            (hud.states["map"].map_view.turn(), hud.states["map"].map_view.small())
+        };
+        let (slow, fast) = (after(10), after(140));
+        assert!((slow.0 - fast.0).abs() < 0.02 && (slow.1 - fast.1).abs() < 0.02, "{slow:?} {fast:?}");
+    }
+
+    #[test]
+    fn a_shaking_camera_does_not_shake_the_map() {
+        let mut hud = with_a_map();
+        let focus = Vec3::new(30.0, 0.0, -50.0);
+        for shake in [0.0, 0.02, -0.03, 0.01, -0.02] {
+            from_above(&mut hud, focus, Quat::from_rotation_y(0.4 + shake) * Vec3::NEG_Z, false, 1);
+            assert!((hud.states["map"].map_view.turn() + 0.4).abs() < 0.002);
+        }
+        // A camera that really turns takes the map along, and at rest nothing is left of the way behind.
+        for step in 0..60 {
+            from_above(&mut hud, focus, Quat::from_rotation_y(0.4 + step as f32 * 0.02) * Vec3::NEG_Z, false, 1);
+            assert!((hud.states["map"].map_view.turn() + 0.4 + step as f32 * 0.02).abs() < 0.101);
+        }
+        assert_eq!(hud.states["map"].map_view.small(), 1.0);
+        from_above(&mut hud, focus, Vec3::NEG_X, false, 20);
+        assert_eq!(hud.states["map"].map_view.small(), 1.0, "it does not breathe while the camera goes round");
+        from_above(&mut hud, focus, Vec3::NEG_X, false, 200);
+        assert_eq!(hud.states["map"].map_view.turn(), -std::f32::consts::FRAC_PI_2);
+        assert_eq!(hud.states["map"].map_view.small(), 0.0);
+        // Straight down, the upper edge of the picture is forward.
+        hud.look(Vec3::Y * 50.0, Vec3::NEG_Y, Vec3::X);
+        hud.look(Vec3::Y * 50.0, Vec3::NEG_Y, Vec3::X);
+        assert!((hud.states["map"].map_view.turn() - std::f32::consts::FRAC_PI_2).abs() < 0.001);
+        hud.look(Vec3::splat(f32::NAN), Vec3::NEG_Y, Vec3::Z);
+        assert!(hud.states["map"].map_view.turn() < 1.6);
+    }
+
+    #[test]
+    fn a_ring_goes_away_and_odd_ones_never_come() {
+        let mut hud = hud();
+        hud.ring("tank", Ring::new(Vec3::ZERO, 3).tone("good").part(2.0));
+        hud.ring("odd", Ring::new(Vec3::splat(f32::NAN), 3));
+        hud.ring("none", Ring::new(Vec3::ZERO, 0));
+        hud.ring("endless", Ring::new(Vec3::ZERO, f32::INFINITY));
+        assert_eq!(hud.rings.len(), 1);
+        assert_eq!(hud.rings["tank"].0.part, Some(1.0));
+        hud.step(0.1);
+        hud.step(0.2);
+        assert!(hud.rings.is_empty());
+    }
+
+    #[test]
+    fn a_map_leaves_out_what_is_no_place() {
+        for odd in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, -7.0] {
+            let bad = Vec3::splat(odd);
+            for mut map in [HudMap::new(Vec2::ZERO, Vec2::splat(100.0)),
+                            HudMap::new(Vec2::splat(odd), Vec2::splat(9.0)), HudMap::default()] {
+                map.road(Vec3::ZERO, Vec3::X, odd).road(bad, Vec3::X, 4.0).block(bad, Vec3::X)
+                    .water(Vec3::ZERO, bad, odd).water(Vec3::ZERO, Vec3::X, odd).land(bad, odd)
+                    .land(Vec3::X, odd).ring(Vec3::ZERO, odd, "good").ring(bad, 1.0, "good")
+                    .dot(bad, "bad").icon(bad, "flag", "good").me(bad, bad).me(Vec3::X, bad)
+                    .view(Vec3::ZERO, odd, odd).view(bad, 3.0, 3.0);
+                map.within();
+                let fine = |at: Vec2| at.is_finite();
+                assert!(map.roads.iter().chain(&map.waters)
+                    .all(|(from, to, wide)| fine(*from) && fine(*to) && *wide >= 0.0));
+                assert!(map.rings.iter().all(|(at, far, _)| fine(*at) && *far >= 0.0));
+                assert!(map.lands.iter().all(|(at, far)| fine(*at) && *far >= 0.0));
+                assert!(map.view.is_none_or(|view| fine(view.min) && fine(view.max)
+                    && view.min.cmple(view.max).all()));
+            }
+        }
+    }
+
+    #[test]
+    fn a_track_ends_inside_its_map_and_a_street_does_not() {
+        let mut map = HudMap::new(Vec2::ZERO, Vec2::splat(100.0));
+        map.road(Vec3::new(20.0, 0.0, 30.0), Vec3::new(80.0, 0.0, 30.0), 4.0);
+        map.road(Vec3::new(80.0, 0.0, 30.0), Vec3::new(20.0, 0.0, 60.0), 4.0);
+        let all = map.within().unwrap();
+        assert!((all.min - Vec2::new(0.18, 0.28)).length() < 0.001);
+        assert!((all.max - Vec2::new(0.82, 0.62)).length() < 0.001);
+        map.road(Vec3::ZERO, Vec3::new(100.0, 0.0, 0.0), 4.0);
+        assert!(map.within().is_none() && HudMap::default().within().is_none());
+    }
+
+    #[test]
+    fn a_clock_reads_like_a_clock() {
+        assert_eq!(clock_text(252.7), "4:12");
+        assert_eq!(clock_text(3725.0), "1:02:05");
+    }
+}

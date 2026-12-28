@@ -1,0 +1,470 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://cinti.dex/schemas/template-manifest/1",
+  "title": "Cinti DEX Template Manifest",
+  "description": "Manifest for one immutable, published template version. Lists the complete generated kit, its pinned toolchain, compatibility matrix, and checksums. Required artefact paths and Definition-of-Done checks are defined in docs/schemas/README.md.",
+  "$comment": "Structural schema only. Presence of every required kit artefact, checksum agreement with kit.zip, immutable-version rules, and engine/toolchain pinning are enforced by the semantic validator.",
+  "type": "object",
+  "additionalProperties": false,
+  "patternProperties": {
+    "^x-": true
+  },
+  "required": [
+    "schema",
+    "template_id",
+    "name",
+    "version",
+    "status",
+    "owner",
+    "created_at",
+    "updated_at",
+    "engine",
+    "blueprint",
+    "compatibility",
+    "requirements",
+    "artefacts",
+    "kit",
+    "previews",
+    "changelog_path",
+    "license_path",
+    "release_gate",
+    "provenance",
+    "checksums"
+  ],
+  "properties": {
+    "schema": {
+      "const": "cinti-dex.template-manifest/1"
+    },
+    "template_id": {
+      "type": "string",
+      "pattern": "^TPL-[A-Za-z0-9._-]+$"
+    },
+    "name": {
+      "type": "string",
+      "minLength": 1
+    },
+    "version": {
+      "$ref": "#/$defs/semver"
+    },
+    "status": {
+      "enum": ["draft", "candidate", "approved", "published", "deprecated"]
+    },
+    "owner": {
+      "type": "string",
+      "minLength": 1
+    },
+    "created_at": {
+      "type": "string",
+      "format": "date-time"
+    },
+    "updated_at": {
+      "type": "string",
+      "format": "date-time"
+    },
+    "published_at": {
+      "type": ["string", "null"],
+      "format": "date-time"
+    },
+    "engine": {
+      "$ref": "#/$defs/engine"
+    },
+    "blueprint": {
+      "$ref": "#/$defs/blueprintRef"
+    },
+    "compatibility": {
+      "$ref": "#/$defs/compatibility"
+    },
+    "requirements": {
+      "$ref": "#/$defs/requirements"
+    },
+    "artefacts": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "$ref": "#/$defs/artefact"
+      }
+    },
+    "kit": {
+      "$ref": "#/$defs/kit"
+    },
+    "previews": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/preview"
+      }
+    },
+    "changelog_path": {
+      "type": "string",
+      "minLength": 1
+    },
+    "license_path": {
+      "type": "string",
+      "minLength": 1
+    },
+    "known_limitations": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "release_gate": {
+      "$ref": "#/$defs/releaseGate"
+    },
+    "provenance": {
+      "$ref": "#/$defs/provenance"
+    },
+    "checksums": {
+      "$ref": "#/$defs/checksums"
+    }
+  },
+  "$defs": {
+    "semver": {
+      "type": "string",
+      "pattern": "^(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)\\.(0|[1-9][0-9]*)(?:-[0-9A-Za-z.-]+)?(?:\\+[0-9A-Za-z.-]+)?$"
+    },
+    "pinnedVersion": {
+      "type": "string",
+      "minLength": 1,
+      "pattern": "^\\S+$"
+    },
+    "engine": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["name", "version", "render_pipeline", "language", "adapter_version"],
+      "properties": {
+        "name": {
+          "enum": ["unity", "unreal", "godot", "bevy"]
+        },
+        "version": {
+          "$ref": "#/$defs/pinnedVersion"
+        },
+        "render_pipeline": {
+          "type": "string",
+          "minLength": 1
+        },
+        "language": {
+          "type": "string",
+          "minLength": 1
+        },
+        "adapter_version": {
+          "$ref": "#/$defs/pinnedVersion"
+        },
+        "toolchain": {
+          "type": "object",
+          "propertyNames": {
+            "pattern": "^[a-z][a-z0-9_.-]*$"
+          },
+          "additionalProperties": {
+            "$ref": "#/$defs/pinnedVersion"
+          }
+        }
+      }
+    },
+    "blueprintRef": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["path", "schema", "revision"],
+      "properties": {
+        "path": {
+          "type": "string",
+          "minLength": 1
+        },
+        "schema": {
+          "const": "cinti-dex.game-blueprint/1"
+        },
+        "revision": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "sha256": {
+          "type": "string",
+          "pattern": "^[a-f0-9]{64}$"
+        }
+      }
+    },
+    "compatibility": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["dex_min_version", "os", "engine_versions", "migrations"],
+      "properties": {
+        "dex_min_version": {
+          "$ref": "#/$defs/semver"
+        },
+        "os": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "enum": ["windows", "linux", "macos"]
+          }
+        },
+        "engine_versions": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["version", "status"],
+            "properties": {
+              "version": {
+                "$ref": "#/$defs/pinnedVersion"
+              },
+              "status": {
+                "enum": ["tested", "supported", "deprecated"]
+              },
+              "notes": {
+                "type": "string"
+              }
+            }
+          }
+        },
+        "migrations": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/migration"
+          }
+        }
+      }
+    },
+    "migration": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["from_version", "to_version", "path"],
+      "properties": {
+        "from_version": {
+          "$ref": "#/$defs/semver"
+        },
+        "to_version": {
+          "$ref": "#/$defs/semver"
+        },
+        "path": {
+          "type": "string",
+          "minLength": 1
+        },
+        "notes": {
+          "type": "string"
+        }
+      }
+    },
+    "requirements": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["providers", "local_tools", "disk_mb", "licences"],
+      "properties": {
+        "providers": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/providerRequirement"
+          }
+        },
+        "local_tools": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/toolRequirement"
+          }
+        },
+        "disk_mb": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "licences": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "minLength": 1
+          }
+        }
+      }
+    },
+    "providerRequirement": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["role", "provider", "model", "mode"],
+      "properties": {
+        "role": {
+          "enum": [
+            "planner",
+            "designer",
+            "vision_critic",
+            "coder",
+            "image_generator",
+            "model_3d",
+            "audio"
+          ]
+        },
+        "provider": {
+          "type": "string",
+          "minLength": 1
+        },
+        "model": {
+          "type": "string",
+          "minLength": 1
+        },
+        "mode": {
+          "enum": ["free_preview", "paid", "local", "subscription"]
+        }
+      }
+    },
+    "toolRequirement": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["name", "required"],
+      "properties": {
+        "name": {
+          "type": "string",
+          "minLength": 1
+        },
+        "version": {
+          "type": "string"
+        },
+        "required": {
+          "type": "boolean"
+        },
+        "install_url": {
+          "type": "string"
+        }
+      }
+    },
+    "artefact": {
+      "type": "object",
+      "additionalProperties": false,
+      "patternProperties": {
+        "^x-": true
+      },
+      "required": ["path", "kind", "required"],
+      "properties": {
+        "path": {
+          "type": "string",
+          "minLength": 1
+        },
+        "kind": {
+          "enum": [
+            "doc",
+            "config",
+            "script",
+            "source",
+            "asset",
+            "report",
+            "directory",
+            "binary"
+          ]
+        },
+        "required": {
+          "type": "boolean"
+        },
+        "sha256": {
+          "type": "string",
+          "pattern": "^[a-f0-9]{64}$"
+        },
+        "bytes": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "description": {
+          "type": "string"
+        }
+      },
+      "allOf": [
+        {
+          "if": {
+            "properties": { "required": { "const": true } },
+            "required": ["required"]
+          },
+          "then": {
+            "required": ["description"]
+          }
+        }
+      ]
+    },
+    "kit": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["path", "sha256", "bytes", "format"],
+      "properties": {
+        "path": {
+          "type": "string",
+          "minLength": 1
+        },
+        "sha256": {
+          "type": "string",
+          "pattern": "^[a-f0-9]{64}$"
+        },
+        "bytes": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "format": {
+          "enum": ["zip", "7z", "tar.gz"]
+        }
+      }
+    },
+    "preview": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["kind", "path"],
+      "properties": {
+        "kind": {
+          "enum": ["image", "video", "gif"]
+        },
+        "path": {
+          "type": "string",
+          "minLength": 1
+        },
+        "caption": {
+          "type": "string"
+        }
+      }
+    },
+    "releaseGate": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["ruleset_version", "scanner_version", "must_be_green"],
+      "properties": {
+        "ruleset_version": {
+          "$ref": "#/$defs/pinnedVersion"
+        },
+        "scanner_version": {
+          "$ref": "#/$defs/pinnedVersion"
+        },
+        "must_be_green": {
+          "const": true
+        }
+      }
+    },
+    "provenance": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["project_id", "blueprint_revision", "generated_at", "generator_version"],
+      "properties": {
+        "project_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "blueprint_revision": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "generated_at": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "generator_version": {
+          "$ref": "#/$defs/pinnedVersion"
+        }
+      }
+    },
+    "checksums": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["algorithm", "path"],
+      "properties": {
+        "algorithm": {
+          "const": "sha256"
+        },
+        "path": {
+          "type": "string",
+          "minLength": 1
+        }
+      }
+    }
+  }
+}

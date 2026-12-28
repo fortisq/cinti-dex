@@ -1,0 +1,1262 @@
+//! The effects of a realistic game. Fire and smoke are films (server/bevy_fx_sheets.py) that the
+//! sun of the map lights; an explosion is a flash, one to three films, thrown earth, pieces that
+//! draw smoke behind them, dust along the ground, and dark smoke that stays for half a minute.
+//! The names, the sounds, the light and the shake are those of fx.rs. A game that was made on a
+//! computer without the films (`FILMS` is false) keeps the drawn effects of fx.rs, and its
+//! explosions still leave holes in the ground.
+
+use super::*;
+use crate::surfaces::{FILMS, FX_CUTS, FX_LAYERS};
+use bevy::image::ImageFilterMode;
+use std::f32::consts::PI;
+
+/// A picture of a film, lit by the sun. How much of its own fire it shows is added to it.
+pub const FILM: f32 = 4.0;
+/// On its foot, upright, but it leans to a camera high above.
+pub const STANDING: f32 = 4.0;
+const PAGE: f32 = 64.0;
+
+// The films, as server/bevy_fx_sheets.py lists them.
+const BIG: usize = 0;
+const MUSHROOM: usize = 1;
+const COLUMN: usize = 2;
+const AIR: usize = 3;
+const FUEL: usize = 4;
+const SAND: usize = 5;
+const PUFFS_OF_SMOKE: usize = 6;
+const FLAMES_AND_JET: usize = 7;
+const FLAME_PICTURES: f32 = 48.0;
+const JET_PICTURES: f32 = 16.0;
+
+const CUTS: usize = 512;
+
+/// Which part of its frame each picture of a film fills.
+#[derive(ShaderType, Clone)]
+pub struct Cuts {
+    of: [Vec4; CUTS],
+}
+
+pub fn cuts() -> Cuts {
+    let mut of = [Vec4::new(0.0, 0.0, 1.0, 1.0); CUTS];
+    for (cut, known) in of.iter_mut().zip(FX_CUTS) {
+        *cut = Vec4::from_array(*known);
+    }
+    Cuts { of }
+}
+
+/// The two strips of pages: how the smoke is shaped, and how solid and hot it is.
+pub fn films(server: &AssetServer) -> [Option<Handle<Image>>; 2] {
+    ["dex_real_fx_a.jpg", "dex_real_fx_b.jpg"].map(|name| {
+        FILMS.then(|| server.load_builder()
+            .with_settings(|settings: &mut ImageLoaderSettings| {
+                settings.is_srgb = false;
+                settings.array_layout = Some(ImageArrayLayout::RowCount { rows: (FX_CUTS.len() / 64) as u32 });
+                settings.sampler = ImageSampler::Descriptor(ImageSamplerDescriptor {
+                    address_mode_u: ImageAddressMode::ClampToEdge, address_mode_v: ImageAddressMode::ClampToEdge,
+                    mag_filter: ImageFilterMode::Linear, min_filter: ImageFilterMode::Linear,
+                    mipmap_filter: ImageFilterMode::Linear, lod_max_clamp: 3.5, ..default()
+                });
+            })
+            .load(name))
+    })
+}
+
+/// The shader that knows films, or the one of fx.rs.
+pub fn shader(drawn: &'static str) -> &'static str {
+    if FILMS { FX_WESL } else { drawn }
+}
+
+/// Something that flies and draws smoke behind it.
+#[derive(Clone, Copy)]
+pub struct Trail {
+    place: Vec3,
+    speed: Vec3,
+    age: f32,
+    life: f32,
+    size: f32,
+    floor: f32,
+    color: Vec3,
+    /// Metres until the next puff.
+    due: f32,
+}
+
+fn film(number: usize, from: f32, count: f32, a_second: f32) -> Vec3 {
+    Vec3::new(FX_LAYERS[number] as f32 * PAGE + from, count, a_second)
+}
+
+/// Any of the two balls of smoke, from the moment on when it is a ball.
+fn ball(fx: &mut Fx) -> f32 {
+    FX_LAYERS[PUFFS_OF_SMOKE] as f32 * PAGE + if fx.dice() < 0.5 { 0.0 } else { 32.0 }
+}
+
+/// A film as a square; nothing for what is no film. Smoke of the simple kind becomes one too.
+pub fn square(part: &Particle, quads: &mut Quads) -> bool {
+    if !FILMS || (part.paint != FILM && part.paint != LIT) {
+        return false;
+    }
+    if part.age < 0.0 {
+        return true; // its moment comes
+    }
+    let age = (part.age / part.life).clamp(0.0, 1.0);
+    let (first, picture, count, own);
+    if part.paint == LIT {
+        let other = if part.turn > 0.0 { 32.0 } else { 0.0 };
+        first = FX_LAYERS[PUFFS_OF_SMOKE] as f32 * PAGE + other;
+        (picture, count, own) = (9.0 + 21.0 * age.powf(0.75), 32.0, 0.0);
+    } else {
+        first = part.film.x;
+        count = part.film.y;
+        let walked = part.age * part.film.z.abs();
+        // A negative speed goes round and round.
+        picture = if part.film.z < 0.0 { (walked + part.angle) % count } else { walked.min(count - 1.001) };
+        own = 1.0;
+    }
+    let (size, solid, gone) = stage(part);
+    let now = picture.floor();
+    let next = if part.film.z < 0.0 { (now + 1.0) % count } else { (now + 1.0).min(count - 1.0) };
+    let along = part.stands == ALONG;
+    let way = if along {
+        (part.speed.normalize_or(Vec3::Y) * part.long).extend(0.0).to_array()
+    } else {
+        [0.0, part.floor, 0.0, if part.film.z < 0.0 || part.stands == STANDING { 0.0 } else { part.angle }]
+    };
+    let heat = part.heat * (-part.cooling * part.age).exp();
+    // Half of all are shown in a mirror; the sign of the size says so.
+    let mirror = if part.turn < 0.0 { -1.0 } else { 1.0 };
+    let color = part.color;
+    quads.add(part.place.extend(size * mirror).to_array(), way, [color.x, color.y, color.z, color.w * solid],
+              [first + now + picture.fract() * 0.99, first + next, heat, gone], [FILM + 0.9 * own, part.stands]);
+    // How much sun each corner gets stands where the way has room.
+    let first = quads.way.len() - 4;
+    for (way, light) in quads.way[first..].iter_mut().zip(part.light) {
+        way[if along { 3 } else { 0 }] = light.abs();
+    }
+    true
+}
+
+// ---------------------------------------------------------------------------
+// Bursts
+// ---------------------------------------------------------------------------
+
+/// A name that asks for a white wall of smoke.
+pub fn is_screen(name: &str) -> bool {
+    let name = name.to_lowercase();
+    FILMS && name.contains("smok") && ["screen", "white", "grenade", "cover"].iter().any(|word| name.contains(word))
+}
+
+/// The kinds that look other than in a simple game; false for all others.
+pub fn make(fx: &mut Fx, air: &DexAir, asked: &Asked, floor: f32) -> bool {
+    let (place, size, direction) = (asked.place, asked.size, asked.direction);
+    let low = place.y - floor < size * 0.9;
+    if !FILMS {
+        if asked.kind == "explosion" && low {
+            let seed = fx.dice();
+            fx.scars.push((place.with_y(floor), size, true, seed));
+        }
+        return false;
+    }
+    match asked.kind {
+        "explosion" | "wreck" | "ruin" => explosion(fx, air, place, floor, size, low, asked.kind),
+        "muzzle" => muzzle(fx, air, place, floor, size, direction),
+        "screen" => screen(fx, place, floor, size),
+        "dust" => haze(fx, place, floor, size, 9, air.dust(), 0.34),
+        "splash" => water(fx, place, floor, size, direction),
+        "smoke" => {
+            for _ in 0..fx.many(6, place, size) {
+                let start = place + fx.somewhere(0.4) * size * 0.16;
+                let speed = fx.somewhere(1.0) * size.sqrt() * fx.between(0.4, 1.1);
+                let (from, life, tone) = (fx.between(0.10, 0.17) * size, fx.between(2.4, 4.4), fx.between(0.7, 1.3));
+                cloud(fx, start, speed, [from, from * 2.8], life * (0.6 + 0.25 * size.sqrt()), grey(0.16 * tone, 0.75), floor);
+            }
+        }
+        "fire" => {
+            blaze(fx, place, floor, size, 1.3);
+            blaze(fx, place, floor, size * 0.8, 1.0);
+            let up = place + Vec3::Y * size * 0.5;
+            for _ in 0..2 {
+                let speed = Vec3::Y * size.sqrt() + fx.sideways() * 0.4;
+                cloud(fx, up, speed, [size * 0.16, size * 0.55], 3.5, grey(0.05, 0.7), floor);
+            }
+            sparks(fx, up, Vec3::Y, size * 0.7, 8, floor);
+            fx.add_lamp(up, Color::srgb(1.0, 0.55, 0.2), size * size * 160_000.0, 0.9, true);
+        }
+        _ => return false,
+    }
+    true
+}
+
+/// Dust that lies in the air: wide, thin and low.
+fn haze(fx: &mut Fx, place: Vec3, floor: f32, size: f32, wanted: usize, color: Vec3, solid: f32) {
+    for _ in 0..fx.many(wanted, place, size) {
+        let way = fx.sideways();
+        let from = fx.between(0.14, 0.24) * size;
+        let (start, tone) = (place + way * size * 0.16 + Vec3::Y * from * 0.4, fx.between(0.85, 1.12));
+        let speed = way * fx.between(0.4, 1.5) * size.sqrt() + Vec3::Y * fx.between(0.1, 0.5);
+        let (life, to_size) = (fx.between(1.6, 3.4), from * fx.between(2.6, 3.8));
+        let color = (color * tone).extend(solid * fx.between(0.6, 1.0));
+        cloud(fx, start, speed, [from, to_size], life, color, floor);
+    }
+}
+
+/// Water that is hit: jets that stand up and fall back, drops, and spray that hangs in the air. No crown and no rings.
+fn water(fx: &mut Fx, place: Vec3, floor: f32, size: f32, direction: Vec3) {
+    let ground = place.with_y(place.y.max(floor));
+    const DRAG: f32 = 4.0;
+    const EACH: usize = 5;
+    let (quick, white) = (size.sqrt(), Vec3::new(0.80, 0.86, 0.90));
+    let jets = fx.many(7, place, size);
+    let first = fx.turn();
+    for jet in 0..jets {
+        let turn = first + (jet as f32 + 0.9 * fx.dice()) / jets as f32 * TAU;
+        // One stands in the middle, the others lean outwards and are lower.
+        let steep = if jet == 0 { 9.0 } else { fx.between(1.2, 3.4) };
+        let way = (Vec3::new(turn.cos(), steep, turn.sin()) + direction * 0.8).normalize_or(Vec3::Y);
+        let far = size * if jet == 0 { 0.85 } else { fx.between(0.35, 0.65) };
+        for number in 0..EACH {
+            let part = (number as f32 + 0.6 + 0.4 * fx.dice()) / EACH as f32;
+            let goal = way * far * part + fx.somewhere(0.0) * size * 0.02;
+            // Wide at the foot and thin at the top.
+            let from = size * fx.between(0.040, 0.055) * (1.25 - 0.75 * part);
+            let color = (white * fx.between(0.85, 1.08)).extend(0.88);
+            let (life, turn) = (fx.between(0.75, 1.1) * quick.clamp(0.7, 1.6), fx.between(-0.4, 0.4));
+            fx.add(Particle {
+                place: ground + Vec3::Y * from * 0.5, speed: goal * DRAG, life, from_size: from,
+                to_size: from * 2.4, turn, long: (far / EACH as f32 / from * 0.8).clamp(1.1, 3.0), stands: ALONG, color,
+                drag: DRAG, lift: -5.0, drift: 0.0, arrive: 0.02, leave: 0.35, floor: ground.y, ..default()
+            });
+        }
+    }
+    for _ in 0..fx.many(26, place, size) {
+        let speed = (fx.somewhere(1.6) + direction * 0.8).normalize_or(Vec3::Y) * fx.between(1.8, 4.8) * quick;
+        let (life, big) = (fx.between(0.4, 0.95), (fx.between(0.007, 0.016) * quick * 1.3).max(0.010));
+        fx.add(Particle { place: ground, speed, life, from_size: big, to_size: big * 0.7, layer: DROP, paint: FLAT, stands: ALONG,
+                          long: 3.2, color: white.extend(0.75), drag: 0.6, lift: -GRAVITY, floor: ground.y - 0.02, ..default() });
+    }
+    haze(fx, ground, floor, size * 0.62, 5, white, 0.30);
+}
+
+/// What wheels and chains throw up behind them.
+pub fn behind_wheels(fx: &mut Fx, place: Vec3, speed: Vec3, puff: f32, life: f32, color: Vec4, floor: f32) -> bool {
+    if FILMS {
+        let (from, to) = (puff * fx.between(1.3, 1.9), puff * fx.between(4.2, 6.0));
+        cloud(fx, place, speed, [from, to], life * 1.7, color * Vec4::new(0.82, 0.82, 0.82, 0.36), floor);
+    }
+    FILMS
+}
+
+/// Smoke as a film, as simple as it comes: grows, drifts, comes apart.
+fn cloud(fx: &mut Fx, place: Vec3, speed: Vec3, sizes: [f32; 2], life: f32, color: Vec4, floor: f32) {
+    let (angle, turn) = (fx.turn(), fx.between(-0.22, 0.22));
+    fx.add(Particle {
+        place, speed, life, from_size: sizes[0], to_size: sizes[1], angle, turn, color, drag: 0.7, lift: 0.12, drift: 0.9,
+        arrive: (life * 0.12).min(0.5), leave: 0.30, floor, ..default()
+    });
+}
+
+/// The clouds of poison and shadow (fx_spells.rs).
+pub fn fume(fx: &mut Fx, place: Vec3, speed: Vec3, size: f32, life: f32, color: Vec4, floor: f32) -> bool {
+    if FILMS {
+        cloud(fx, place, speed, [size * 1.25, size * 2.9], life * 1.3, color, floor);
+    }
+    FILMS
+}
+
+/// The smoke of burning fuel, with a part of earth in it. Soot in the sun is dark brown, not black:
+/// one still sees its billows.
+fn soot(air: &DexAir, part: f32) -> Vec3 {
+    let earth = earth_of(air) * if air.is_snowy() { 0.75 } else { 0.5 };
+    Vec3::new(0.062, 0.054, 0.048).lerp(earth, part)
+}
+
+/// Earth that hangs in the air has more colour than the thin dust behind wheels.
+fn earth_of(air: &DexAir) -> Vec3 {
+    let dust = air.dust();
+    match air.kind {
+        // The frozen earth under the snow, and some of the snow with it.
+        _ if air.is_snowy() => Vec3::new(0.262, 0.245, 0.232),
+        "sand" | "desert" => (dust * Vec3::new(1.08, 0.97, 0.80)).min(Vec3::splat(0.86)),
+        _ => (dust * Vec3::new(1.15, 0.96, 0.76)).max(Vec3::new(0.26, 0.215, 0.165)),
+    }
+}
+
+/// What the lamps of the effects throw onto smoke: place and how wide, then colour.
+#[derive(ShaderType, Clone, Copy, PartialEq, Default)]
+pub struct Lamps {
+    of: [Vec4; 8],
+}
+
+pub fn lamps(fx: &Fx) -> Lamps {
+    let mut bright: Vec<(f32, &Lamp)> = fx.lamps.iter().filter(|lamp| lamp.left() > 0.0)
+        .map(|lamp| (lamp.power * (1.0 - lamp.age / lamp.life).powi(2), lamp)).collect();
+    bright.sort_by(|a, b| b.0.total_cmp(&a.0));
+    let mut lamps = Lamps::default();
+    for (number, (power, lamp)) in bright.into_iter().take(4).enumerate() {
+        let color = lamp.color.to_linear().to_vec3() * power / (4.0 * PI);
+        lamps.of[number * 2] = lamp.place.extend((lamp.power / 900_000.0).sqrt() * 0.30);
+        lamps.of[number * 2 + 1] = color.extend(1.0);
+    }
+    lamps
+}
+
+/// A blast that hits a tank or a house is as big as what it tears apart, and looks like it: fuel
+/// burns black, walls become pale dust. Small hits stay small hits.
+pub fn what_bursts(asked: Asked, floor: f32, models: &Query<(&DexModelIndex, &GlobalTransform)>) -> Asked {
+    if asked.kind != "explosion" || asked.size < 4.0 {
+        return asked;
+    }
+    let hit = models.iter().filter_map(|(index, place)| {
+        let model = model_of(index);
+        let (scale, _, at) = place.to_scale_rotation_translation();
+        let (wide, long) = (model.width * scale.x, model.length * scale.z);
+        let far = (at - asked.place).with_y(0.0).length();
+        let inside = far < wide.max(long) * 0.40 && asked.place.y < at.y + model.height * scale.y + 1.5;
+        inside.then_some((far, model.kind, wide, long))
+    }).min_by(|a, b| a.0.total_cmp(&b.0));
+    let (kind, size) = blast_of(asked.size, hit.map(|(_, kind, wide, long)| (kind, wide, long)));
+    let low = asked.place.y - floor < size * 0.9;
+    Asked { kind: if FILMS && low { kind } else { "explosion" }, size, ..asked }
+}
+
+/// What a blast of `size` metres becomes at a model: its kind, its width and its length.
+fn blast_of(size: f32, hit: Option<(&str, f32, f32)>) -> (&'static str, f32) {
+    match hit {
+        Some(("vehicle", _, long)) if long > 2.5 => ("wreck", size.max(long.min(14.0) * 0.9)),
+        Some(("building", wide, long)) if wide.min(long) > 2.5 => ("ruin", size.max(wide.max(long).min(16.0))),
+        _ => ("explosion", size),
+    }
+}
+
+/// 1 for what a grenade or a mortar does, 0 for a real shell. A small blast has no time to billow: it
+/// is a dark star of thin spikes over a little dust.
+fn little(size: f32) -> f32 {
+    ((5.5 - size) / 3.0).clamp(0.0, 1.0)
+}
+
+/// How a blast of a kind is mixed: puffs in the wall of dust, burning lobes, smoke that stays.
+struct Mixed {
+    wall: usize,
+    lobes: usize,
+    hot: f32,
+    black: bool,
+}
+
+/// One blast: a white heart without an edge, one to three films, lobes that burn from white to
+/// red, earth in streaks, a high wall of dust in the colour of the ground, and what hangs in
+/// the air for a long time. `size` is the width of the fire; earth and dust go twice as far.
+fn explosion(fx: &mut Fx, air: &DexAir, place: Vec3, floor: f32, size: f32, low: bool, kind: &str) {
+    let ground = Vec3::new(place.x, floor, place.z);
+    let middle = if low { place.max(ground + Vec3::Y * size * 0.20) } else { place };
+    fx.blasts.push((ground, size, 0.0));
+    let quick = size.sqrt();
+    let slow = 0.74 + 0.085 * size.min(14.0);
+    let mixed = match kind {
+        "wreck" => Mixed { wall: 42, lobes: 26, hot: 1.25, black: true },
+        "ruin" => Mixed { wall: 72, lobes: 12, hot: 1.0, black: false },
+        _ if !low => Mixed { wall: 0, lobes: 20, hot: 1.1, black: true },
+        _ => Mixed { wall: 66, lobes: 18, hot: 1.05, black: false },
+    };
+    // What the blast throws up: sand, brown earth, earth and snow, or the plaster of a wall.
+    let pale = air.dust();
+    let earth = earth_of(air);
+    let earth = if kind == "ruin" { earth.lerp(Vec3::new(0.56, 0.49, 0.40), 0.7) } else { earth };
+    let dark = earth * Vec3::new(0.68, 0.64, 0.60);
+
+    // A moment of pure light. It is only a shine: the burning lobes below give it its shape.
+    let angle = fx.turn();
+    fx.add(Particle { place: middle, life: 0.10, from_size: size * 0.50, to_size: size * 0.85, angle, layer: FLASH,
+                      paint: GLOW, color: Vec4::new(14.0, 10.5, 6.2, 1.0), arrive: 0.0, leave: 0.3, ..default() });
+    // Fire is so much brighter than its smoke that one sees it through and before it.
+    let toward = (fx.eye - middle).normalize_or(Vec3::Y);
+    let before = middle + toward * size * 0.80;
+    // Before white snow the same shine makes everything pale yellow, the fire too. There the fire itself is the colour.
+    let (shine, hot) = if air.is_snowy() { (0.26, mixed.hot * 0.80) } else { (1.0, mixed.hot) };
+    fx.add(Particle { place: before, life: 0.62 * slow, from_size: size * 0.80, to_size: size * 1.20, layer: SOFT, paint: GLOW,
+                      color: (Vec3::new(1.9, 1.05, 0.38) * shine).extend(1.0), arrive: 0.0, leave: 0.05, ..default() });
+
+    // The films. The first carries the picture, smaller ones break its outline.
+    let films: &[usize] = if !low { &[AIR] } else if kind == "wreck" { &[BIG, MUSHROOM, COLUMN, BIG] } else { &[SAND, BIG, SAND, COLUMN] };
+    let first = (fx.dice() * films.len() as f32) as usize % films.len();
+    let more = if size > 3.5 { fx.many(3, middle, size) } else { 1 };
+    for number in 0..more {
+        let which = films[(first + number * 2 + (number + 1) / 2) % films.len()];
+        let part = [1.0, 0.66, 0.54][number.min(2)];
+        let side = if number == 0 { Vec3::ZERO } else { fx.sideways() * size * fx.between(0.26, 0.48) };
+        let turn = if fx.dice() < 0.5 { -0.001 } else { 0.001 };
+        let half = size * (1.02 - 0.30 * little(size)) * part * fx.between(0.92, 1.10);
+        let shade = if mixed.black { soot(air, fx.dice() * 0.35 + 0.15) } else { dark.lerp(earth, fx.dice()) };
+        let a_second = 25.0 / (slow * (0.75 + 0.25 * part)) * fx.between(0.92, 1.1);
+        let start = if low { ground } else { middle };
+        fx.add(Particle {
+            place: start + side, age: -0.05 * number as f32, life: 60.0 / a_second, from_size: half, to_size: half * 1.12,
+            turn, film: film(which, 1.0, 62.0, a_second), paint: FILM, stands: if low { STANDING } else { FACING },
+            color: shade.extend(1.0), drag: 0.0, drift: 0.0, arrive: 0.13 * slow, leave: 0.62, floor, ..default()
+        });
+    }
+    // A tank also burns out in one rising ball.
+    if kind == "wreck" {
+        let half = size * fx.between(0.72, 0.92);
+        let side = fx.sideways() * size * 0.12;
+        fx.add(Particle {
+            place: ground + side, age: -0.10, life: 61.0 / 24.0 * slow, from_size: half, to_size: half * 1.1, turn: 0.001,
+            film: film(FUEL, 2.0, 61.0, 24.0 / slow), paint: FILM, stands: STANDING, color: soot(air, 0.05).extend(0.96),
+            speed: Vec3::Y * 0.4, drag: 0.0, arrive: 0.10, leave: 0.55, floor, ..default()
+        });
+    }
+
+    // Lobes that burn from white over orange to red, and are smoke then.
+    for number in 0..fx.many(mixed.lobes, middle, size) {
+        let way = fx.somewhere(if low { 0.7 } else { 0.0 });
+        let inner = number % 3 != 0;
+        // A grenade has no billows: a flash, a star of earth, and thin smoke that is gone at once.
+        let (thick, inner) = if size < 2.2 { (0.58, inner && number < 5) } else { (0.94, inner) };
+        if size < 2.2 && !inner {
+            continue;
+        }
+        // The outer ones stay in touch with the others, or they are balls that hang in the air.
+        let fast = if inner { fx.between(0.5, 2.2) } else { fx.between(1.5, 2.7) };
+        let from = size * if inner { fx.between(0.13, 0.22) } else { fx.between(0.08, 0.14) };
+        let (angle, turn, life) = (fx.turn(), fx.between(-0.5, 0.5), fx.between(1.0, 2.2) * slow);
+        let shade = if mixed.black { soot(air, fx.dice() * 0.4) } else { dark * fx.between(0.45, 0.9) };
+        // A grenade flashes and is dark at once; a big shell burns on.
+        let (heat, cooling) = (hot * fx.between(1.20, 1.50), fx.between(1.3, 2.5) * (1.0 + 1.5 * little(size)) / slow);
+        let start = middle + way * size * fx.between(0.04, 0.20);
+        fx.add(Particle {
+            place: start, age: if inner { 0.0 } else { -0.03 }, speed: way * quick * fast, life, from_size: from,
+            to_size: from * 2.1, angle, turn, color: shade.extend(thick), heat, cooling, drag: 3.2, lift: 0.7, drift: 0.4, arrive: 0.02, leave: 0.34, floor, ..default()
+        });
+    }
+    heart(fx, before, floor, size, slow, if mixed.black { soot(air, 0.2) } else { dark * 0.6 }, hot / mixed.hot);
+    sparks(fx, middle, Vec3::ZERO, size, if size > 4.0 { 52 } else { 30 }, floor);
+
+    // Clods that draw smoke behind them.
+    let trails = arms(fx, middle, size);
+    // Most blasts throw more to one side than to the other.
+    let lean = fx.sideways() * fx.between(0.0, 0.9);
+    for number in 0..trails {
+        let way = (fx.somewhere(if low { 1.3 } else { 0.2 }) + lean).normalize_or(Vec3::Y);
+        let speed = way * fx.between(4.2, 9.0) * quick;
+        // Thin smoke is paler than the thick one it comes from.
+        let color = if mixed.black && number % 2 == 0 { soot(air, 0.3) } else { dark.lerp(pale * 0.8, fx.between(0.15, 0.55)) };
+        let life = fx.between(0.7, 1.6) * slow;
+        let thick = fx.between(0.013, 0.028) * size;
+        fx.trails.push(Trail { place: middle, speed, age: 0.0, life, size: thick, floor, color, due: size * 0.2 });
+    }
+
+    if low {
+        thrown(fx, air, ground, size, slow, dark, pale);
+        fingers(fx, ground, size, slow, lean, if mixed.black { [dark * 0.75, soot(air, 0.35)] } else { [earth, dark] });
+        star(fx, air, ground, size, earth);
+        let billows = (mixed.wall as f32 * (1.0 - 0.62 * little(size))) as usize;
+        wall(fx, ground, floor, size, slow, billows, if mixed.black { [dark * 0.6, soot(air, 0.2)] } else { [earth, dark] });
+        // Dust runs along the ground.
+        let around = fx.many(18, ground, size);
+        for number in 0..around {
+            let turn = number as f32 / around as f32 * TAU + fx.between(-0.25, 0.25);
+            let way = Vec3::new(turn.cos(), 0.0, turn.sin());
+            let puff = fx.between(0.12, 0.21) * size;
+            let speed = way * fx.between(3.6, 8.4) * quick + Vec3::Y * fx.between(0.1, 0.7);
+            let life = fx.between(1.8, 3.8) * slow;
+            let (angle, spin) = (fx.turn(), fx.between(-0.4, 0.4));
+            let color = if air.is_snowy() && number % 3 == 0 { pale * 0.8 } else { earth.lerp(pale, 0.35) };
+            fx.add(Particle {
+                place: ground + way * size * 0.25 + Vec3::Y * puff * 0.6, speed, life, from_size: puff, to_size: puff * 2.8,
+                angle, turn: spin, color: color.extend(0.50), drag: 2.7, lift: 0.10, drift: 0.8,
+                arrive: 0.06, leave: 0.16, floor, ..default()
+            });
+        }
+        pieces(fx, middle, floor, size, 46, if kind == "ruin" { earth * 0.7 } else { dark * 0.6 });
+        let seed = fx.dice();
+        fx.scars.push((ground, size, true, seed));
+    } else {
+        pieces(fx, middle, floor, size, 14, Vec3::splat(0.04));
+    }
+    stays(fx, air, middle, floor, size, slow, if mixed.black { None } else { Some(earth) });
+
+    // White for a moment, so that the ground around is burnt out, then a longer orange one.
+    let up = middle + Vec3::Y * size * 0.32;
+    fx.add_lamp(up, Color::srgb(1.0, 0.86, 0.66), size * size * 1_100_000.0, 0.20 + 0.05 * quick, false);
+    fx.add_lamp(up, Color::srgb(1.0, 0.60, 0.28), size * size * 190_000.0, 0.50 + 0.16 * quick, false);
+    fx.shakes.push((place, size * 2.2));
+}
+
+/// The white hot heart of a blast and the tongues of fire that shoot out of it. For half a second they
+/// are the brightest there is, then they go over into the smoke. `before`: between the fire and the eye.
+fn heart(fx: &mut Fx, before: Vec3, floor: f32, size: f32, slow: f32, smoke: Vec3, warm: f32) {
+    let quick = size.sqrt();
+    for number in 0..fx.many(10, before, size) {
+        let way = fx.somewhere(0.4);
+        // One large ball in the middle, smaller ones make its outline uneven.
+        let inner = number < 3;
+        let from = size * if inner { fx.between(0.17, 0.22) } else { fx.between(0.08, 0.14) };
+        let start = before + way * size * if inner { 0.05 } else { fx.between(0.12, 0.30) };
+        let speed = way * quick * fx.between(0.4, 1.5);
+        let (angle, turn, life) = (fx.turn(), fx.between(-0.6, 0.6), fx.between(0.75, 1.15) * slow);
+        let (heat, cooling) = (fx.between(1.7, 2.1) * warm, fx.between(1.3, 1.9) * (1.0 + 2.2 * little(size)) / slow);
+        fx.add(Particle {
+            place: start, speed, life, from_size: from, to_size: from * 1.7, angle, turn, color: smoke.extend(0.92),
+            heat, cooling, drag: 3.0, lift: 0.9, drift: 0.3,
+            arrive: 0.01, leave: 0.55, floor, ..default()
+        });
+    }
+    // Fire bursts out where the ball is thinnest: in two or three places close together, never all
+    // around, or the blast is a flower with orange petals.
+    let tongues = fx.many(5, before, size);
+    let first = fx.turn();
+    for number in 0..tongues {
+        let turn = first + number as f32 * 2.4 + fx.between(-0.5, 0.5);
+        let way = Vec3::new(turn.cos(), fx.between(0.2, 1.5), turn.sin()).normalize();
+        let (long, life) = (fx.between(0.30, 0.62) * size, fx.between(0.30, 0.55) * slow);
+        let (speed, heat) = (way * quick * fx.between(0.8, 1.8), fx.between(0.9, 1.3));
+        fx.add(Particle {
+            place: before + way * long * 0.40, speed, life, from_size: long * 0.24, to_size: long * 0.40,
+            long: 1.9, film: film(FLAMES_AND_JET, FLAME_PICTURES, JET_PICTURES, JET_PICTURES / life * 0.98),
+            turn: if number % 2 == 0 { 0.1 } else { -0.1 }, paint: FILM, stands: ALONG, color: smoke.extend(0.95),
+            heat, cooling: 1.9 / slow, drag: 1.6, lift: -0.8, arrive: 0.01, leave: 0.40, floor, ..default()
+        });
+    }
+}
+
+/// How many smoking pieces fly out of a blast: one, three, six. With the same number every time
+/// all blasts of a battle are the same spider.
+fn arms(fx: &mut Fx, place: Vec3, size: f32) -> usize {
+    let wanted = [1, 2, 2, 3, 3, 4, 5, 6][(fx.dice() * 8.0) as usize % 8];
+    if size < 1.5 || wanted == 0 { 0 } else { fx.many(wanted, place, size) }
+}
+
+/// Earth thrown up: thin dark streaks that fly far, and spikes that fall back into themselves.
+fn thrown(fx: &mut Fx, air: &DexAir, ground: Vec3, size: f32, slow: f32, dark: Vec3, pale: Vec3) {
+    let quick = size.sqrt();
+    for _ in 0..fx.many(30, ground, size) {
+        let way = fx.somewhere(1.1);
+        let speed = way * fx.between(4.5, 10.5) * quick;
+        // Only what is darker than the land: pale ones are scratches in the picture.
+        let color = dark * fx.between(0.25, 0.7);
+        let (thin, long, life) = ((fx.between(0.007, 0.018) * size).max(0.016), fx.between(4.0, 9.0), fx.between(0.5, 1.2) * slow);
+        fx.add(Particle {
+            place: ground + way * size * 0.30, speed, life, from_size: thin, to_size: thin * 1.5, long, layer: STREAK,
+            paint: FLAT, stands: ALONG, color: color.extend(0.9), drag: 0.45, lift: -GRAVITY, arrive: 0.02, leave: 0.45,
+            floor: ground.y, ..default()
+        });
+    }
+    let star = little(size);
+    let wanted = 9 + (fx.dice() * 10.0) as usize;
+    let spikes = fx.many(wanted, ground, size);
+    // One blast is a low star, the next one a high bush.
+    let (first, rises) = (fx.turn(), fx.between(0.6, 1.5));
+    for number in 0..spikes {
+        let turn = first + (number as f32 + 1.6 * fx.dice()) / spikes as f32 * TAU;
+        let steep = fx.between(0.5, 2.6) * rises;
+        let way = Vec3::new(turn.cos(), steep, turn.sin()).normalize();
+        let long = fx.between(0.45, 1.05) * size;
+        let thin = 1.0 - 0.48 * star;
+        let snowy = air.is_snowy() && number % 3 == 0;
+        let shade = if snowy { pale * 0.55 } else { dark * fx.between(0.5, 1.1) };
+        let a_second = 13.0 / slow;
+        // Long fingers: they stand up at once and fall back into themselves.
+        fx.add(Particle {
+            place: ground + way * long * 0.62, speed: way * quick * 0.9, life: 16.0 / a_second * 1.25, from_size: long * 0.15 * thin,
+            to_size: long * 0.25 * thin, long: 3.9 / thin, film: film(FLAMES_AND_JET, FLAME_PICTURES, JET_PICTURES, a_second),
+            turn: if number % 2 == 0 { 0.1 } else { -0.1 }, paint: FILM, stands: ALONG, color: shade.extend(0.95),
+            heat: -1.0, cooling: 0.0, drag: 1.4, lift: -0.5, arrive: 0.02, leave: 0.35, ..default()
+        });
+    }
+}
+
+/// The long arms of a shell: earth and dust that shoot out of it to all sides, thicker than a man, round
+/// at their ends, and bend with their fall. They are at their places in a third of a second and stand
+/// there until they come apart, and what the fire lit of them at the root goes out from the tip on.
+/// `lean`: the side to which this blast throws more.
+fn fingers(fx: &mut Fx, ground: Vec3, size: f32, slow: f32, lean: Vec3, colors: [Vec3; 2]) {
+    if size < 3.2 {
+        return;
+    }
+    const DRAG: f32 = 4.2;
+    const EACH: usize = 8;
+    let wanted = 8 + (fx.dice() * 6.0) as usize;
+    let count = fx.many(wanted, ground, size);
+    let first = fx.turn();
+    for finger in 0..count {
+        let turn = first + (finger as f32 + 0.8 * fx.dice()) / count as f32 * TAU;
+        let side = Vec3::new(turn.cos(), 0.0, turn.sin());
+        // Most stand steep, one or two lie nearly on the ground.
+        let steep = fx.between(0.45, 2.4);
+        let way = (side + Vec3::Y * steep).normalize();
+        let far = size * fx.between(0.75, 1.50) * (1.0 + 0.45 * side.dot(lean));
+        let thick = size * fx.between(0.028, 0.050);
+        let (tone, falls) = (fx.dice(), fx.between(0.10, 0.30));
+        for number in 0..EACH {
+            let part = (number as f32 + 0.8 + 0.2 * fx.dice()) / EACH as f32;
+            let goal = way * far * part - Vec3::Y * far * falls * part * part + fx.somewhere(0.0) * thick * 0.25;
+            let head = number + 1 == EACH;
+            // Thin where it left the blast, thick at its end, and the end is a ball.
+            let from = thick * (0.72 + 0.55 * part) * if head { 1.12 } else { fx.between(0.85, 1.1) };
+            let life = (fx.between(1.1, 1.7) + 0.7 * part) * slow;
+            let (tone, light) = ((tone * 0.8 + 0.35 * fx.dice()).min(1.0), fx.between(0.9, 1.1));
+            let color = colors[0].lerp(colors[1], tone) * light;
+            let turn = fx.between(-0.4, 0.4);
+            fx.add(Particle {
+                place: ground + Vec3::Y * size * 0.10, speed: goal * DRAG, life, from_size: from, to_size: from * 1.9, turn,
+                long: if head { 1.15 } else { (far / EACH as f32 / from * 0.78).clamp(1.2, 6.5) }, stands: ALONG, color: color.extend(0.94),
+                heat: 1.05 - 1.0 * part, cooling: 3.0 / slow, drag: DRAG, lift: 0.0, drift: 0.0, arrive: 0.02, leave: 0.24,
+                floor: ground.y, ..default()
+            });
+        }
+    }
+}
+
+/// What a grenade or a mortar throws up is no cloud but a star: twenty rays of clods and crumbs, pale
+/// where there is snow, around a dark heart.
+fn star(fx: &mut Fx, air: &DexAir, ground: Vec3, size: f32, earth: Vec3) {
+    let star = little(size);
+    if star <= 0.0 || size < 0.8 {
+        return;
+    }
+    const DRAG: f32 = 5.0;
+    const EACH: usize = 4;
+    // They are small and cost next to nothing, also from far away.
+    let rays = fx.many((26.0 * star).round() as usize, ground, size).max(12);
+    let first = fx.turn();
+    // Not as white as the snow it falls on, or nobody sees it.
+    let pale = if air.is_snowy() { air.dust().lerp(earth, 0.50) } else { (earth * 1.25).min(Vec3::splat(0.8)) };
+    for ray in 0..rays {
+        let turn = first + (ray as f32 + 1.3 * fx.dice()) / rays as f32 * TAU;
+        let way = Vec3::new(turn.cos(), fx.between(0.12, 1.0) + if ray % 3 == 0 { 1.3 } else { 0.0 }, turn.sin()).normalize();
+        let far = size * fx.between(0.75, 1.45);
+        let thick = (size * fx.between(0.026, 0.050)).max(0.075);
+        let color = if ray % 3 == 0 { earth * 0.55 } else { pale * fx.between(0.75, 1.05) };
+        for number in 0..EACH {
+            // They hang together near the blast and come apart farther out.
+            let part = 0.30 + 0.70 * (number as f32 + 0.8 * fx.dice()) / EACH as f32;
+            let goal = way * far * part + fx.somewhere(0.0) * thick * 0.8 - Vec3::Y * far * 0.14 * part * part;
+            let from = thick * (1.25 - 0.60 * part) * fx.between(0.75, 1.25);
+            let (life, turn, long) = (fx.between(0.70, 1.30), fx.between(-0.5, 0.5), fx.between(1.8, 3.6));
+            fx.add(Particle {
+                place: ground + Vec3::Y * 0.1, speed: goal * DRAG, life, from_size: from, to_size: from * 1.35, turn,
+                long, stands: ALONG, color: color.extend(0.95), heat: if ray % 5 == 0 { 0.9 } else { 0.0 }, cooling: 5.0,
+                drag: DRAG, lift: -0.9, drift: 0.0, arrive: 0.02, leave: 0.35, floor: ground.y - 0.2, ..default()
+            });
+        }
+    }
+}
+
+/// A wall of dust, up to twice as high as the fire is wide. It is a bundle of fingers that rise
+/// steeply in the middle and lean outwards at the side, each of them a row of billows. They fly to
+/// their places in the first half second, still glowing, and stand there.
+fn wall(fx: &mut Fx, ground: Vec3, floor: f32, size: f32, slow: f32, wanted: usize, colors: [Vec3; 2]) {
+    if size < 1.5 {
+        return;
+    }
+    const DRAG: f32 = 2.6;
+    let all = fx.many(wanted, ground, size);
+    // Far away or in a crowd there are few billows: then fewer fingers of larger ones, for single
+    // balls beside each other are no cloud.
+    let each = 7;
+    let fingers = (all / each).max(2);
+    let large = 1.15 + 0.45 * (1.0 - all as f32 / wanted.max(1) as f32);
+    for finger in 0..fingers {
+        let turn = (finger as f32 + 0.7 * fx.dice()) * 2.39996;
+        let out = ((finger as f32 + 0.5) / fingers as f32).sqrt();
+        let (side, lean) = (Vec3::new(turn.cos(), 0.0, turn.sin()), out * fx.between(0.25, 0.62));
+        let high = size * fx.between(0.95, 1.85) * (1.0 - 0.50 * out);
+        let (way, foot) = ((Vec3::Y + side * lean).normalize(), side * size * out * fx.between(0.22, 0.40));
+        let (tone, late) = (fx.dice(), fx.between(0.05, 0.22));
+        for number in 0..each {
+            let part = (number as f32 + fx.dice()) / each as f32;
+            let goal = foot + way * high * (0.05 + part) + fx.somewhere(0.0) * size * 0.07;
+            let head = if number + 1 == each { 1.25 } else { 1.0 };
+            let from = size * fx.between(0.105, 0.155) * (1.20 - 0.38 * part) * head * large;
+            let to_size = from * fx.between(1.45, 1.95);
+            let life = (fx.between(2.6, 5.0) + 1.8 * (1.0 - part)) * slow * 1.25;
+            let (angle, spin) = (fx.turn(), fx.between(-0.16, 0.16));
+            let color = colors[0].lerp(colors[1], (tone * tone + 0.3 * fx.dice()).min(1.0)) * fx.between(0.88, 1.10);
+            fx.add(Particle {
+                place: ground + Vec3::Y * size * 0.08 + foot * 0.3, age: -late, speed: goal * DRAG, life,
+                from_size: from, to_size, angle, turn: spin, color: color.extend(0.94), heat: 1.20 - 0.70 * part, cooling: (2.3 + 3.0 * part) / slow,
+                drag: DRAG, lift: -0.35, drift: 0.35, arrive: 0.08, leave: 0.30, floor, ..default()
+            });
+        }
+    }
+}
+
+/// What stays, and leans with the wind: a black column over what burnt out, or thin dust in the
+/// colour of the ground. 5 seconds after a grenade, half a minute after a tank.
+fn stays(fx: &mut Fx, air: &DexAir, middle: Vec3, floor: f32, size: f32, slow: f32, dust: Option<Vec3>) {
+    let quick = size.sqrt();
+    let long = (size * 4.0).clamp(4.0, 34.0) * if dust.is_some() { 0.62 } else { 1.0 };
+    for number in 0..fx.many(12, middle, size) {
+        let high = number as f32 / 12.0;
+        let from = fx.between(0.24, 0.36) * size;
+        let wide = if dust.is_some() { 0.55 } else { 0.18 };
+        let start = middle + Vec3::Y * size * (0.02 + 0.95 * high) + fx.sideways() * size * wide * fx.dice();
+        // The lowest part stays where it is, so the column keeps its foot.
+        let speed = Vec3::Y * fx.between(0.30, 0.60) * quick * (0.10 + 1.3 * high) * if dust.is_some() { 0.35 } else { 1.0 };
+        let life = long * fx.between(0.55, 1.1);
+        let (angle, turn) = (fx.turn(), fx.between(-0.07, 0.07));
+        let to_size = from * fx.between(2.0, 2.9);
+        let color = match dust {
+            Some(color) => (color * fx.between(0.8, 1.05)).extend(0.42),
+            None => soot(air, 0.18 + 0.24 * fx.dice()).extend(0.88),
+        };
+        fx.add(Particle {
+            place: start, age: -0.9 * slow, speed, life, from_size: from, to_size, angle, turn,
+            color, drag: 0.05, lift: 0.0, drift: 0.55, arrive: 2.0 * slow, leave: 0.25, floor, ..default()
+        });
+    }
+}
+
+/// Clods and splinters: many and small.
+fn pieces(fx: &mut Fx, place: Vec3, floor: f32, size: f32, wanted: usize, color: Vec3) {
+    chunks(fx, place, floor, size, wanted, color, 1.6, Vec3::ZERO);
+    for number in 0..wanted.min(fx.chunks.len()) {
+        let small = (fx.between(0.005, 0.017) * size).min(0.17);
+        let at = fx.chunks.len() - 1 - number;
+        fx.chunks[at].size = fx.chunks[at].size.min(small);
+    }
+}
+
+fn muzzle(fx: &mut Fx, air: &DexAir, place: Vec3, floor: f32, size: f32, direction: Vec3) {
+    let way = if direction == Vec3::ZERO { Vec3::Y } else { direction };
+    let gun = size > 1.2;
+    let angle = fx.turn();
+    fx.add(Particle { place: place + way * size * 0.18, life: 0.06, from_size: size * 0.28, to_size: size * 0.40, angle,
+                      layer: FLASH, paint: GLOW, color: Vec4::new(16.0, 10.5, 5.0, 1.0), arrive: 0.0, leave: 0.6, ..default() });
+    fx.add(Particle { place: place + way * size * 0.42, speed: way * 0.01, life: 0.07, from_size: size * 0.13,
+                      to_size: size * 0.18, layer: SOFT, paint: GLOW, stands: ALONG, long: 3.0,
+                      color: Vec4::new(12.0, 6.2, 2.0, 1.0), arrive: 0.0, leave: 0.6, ..default() });
+    let a_second = if gun { 26.0 } else { 44.0 };
+    fx.add(Particle {
+        place: place + way * size * 0.50, speed: way * size * 0.8, life: 16.0 / a_second * 1.6, from_size: size * 0.34,
+        to_size: size * 0.44, long: 1.5, film: film(FLAMES_AND_JET, FLAME_PICTURES, JET_PICTURES, a_second), turn: angle - 3.1,
+        paint: FILM, stands: ALONG, color: grey(0.42, 0.85), drag: 2.0, arrive: 0.0, leave: 0.35, ..default()
+    });
+    if gun {
+        // The smoke stays before the barrel for a while.
+        for _ in 0..fx.many(5, place, size) {
+            let speed = way * fx.between(1.0, 5.5) * size.sqrt() + fx.somewhere(0.2) * size * 0.3;
+            let from = fx.between(0.11, 0.17) * size;
+            let life = fx.between(1.6, 3.2);
+            cloud(fx, place + way * size * 0.35, speed, [from, from * 2.6], life, grey(0.40, 0.42), floor);
+        }
+        if place.y - floor < size {
+            let under = Vec3::new(place.x, floor, place.z) + way.with_y(0.0) * size * 0.4;
+            dust(fx, under, floor, size * 1.1, 9, air.dust(), 0.42);
+        }
+    } else if direction != Vec3::ZERO && fx.dice() < 0.5 {
+        // Every second shot of a rifle can be seen.
+        fx.add(Particle { place: place + way * 2.0, speed: way * 150.0, life: 0.26, from_size: 0.030, to_size: 0.024,
+                          layer: STREAK, paint: GLOW, stands: ALONG, long: 44.0, color: Vec4::new(16.0, 7.0, 2.0, 1.0),
+                          drag: 0.0, lift: -1.0, arrive: 0.0, leave: 0.8, floor, ..default() });
+    }
+    fx.add_lamp(place + way * size * 0.5, Color::srgb(1.0, 0.74, 0.42), size * size * 170_000.0, 0.10, false);
+}
+
+/// White smoke that hides what is behind it, for about twenty seconds.
+fn screen(fx: &mut Fx, place: Vec3, floor: f32, size: f32) {
+    for number in 0..fx.many(16, place, size) {
+        let way = fx.sideways();
+        let start = place + way * size * fx.between(0.0, 0.32) + Vec3::Y * size * fx.between(0.05, 0.22);
+        let from = fx.between(0.12, 0.18) * size;
+        let (life, to_size) = (fx.between(11.0, 22.0), from * fx.between(2.2, 3.2));
+        let speed = way * fx.between(0.4, 1.5) + Vec3::Y * fx.between(0.1, 0.45);
+        let (angle, turn, tone) = (fx.turn(), fx.between(-0.12, 0.12), fx.between(0.84, 0.96));
+        fx.add(Particle {
+            place: start, age: -0.12 * number as f32, speed, life,
+            from_size: from, to_size, angle, turn, color: Vec3::splat(tone).extend(0.92),
+            drag: 0.5, lift: 0.02, drift: 0.45, arrive: 0.8, leave: 0.35, floor, ..default()
+        });
+    }
+}
+
+/// Flames that go round for `life` seconds and stand on their foot.
+fn blaze(fx: &mut Fx, place: Vec3, floor: f32, size: f32, life: f32) {
+    let half = size * fx.between(0.85, 1.15);
+    let side = fx.sideways() * size * fx.between(0.0, 0.16);
+    let (angle, turn) = (fx.dice() * FLAME_PICTURES, if fx.dice() < 0.5 { -0.001 } else { 0.001 });
+    let speed = -27.0 / (0.80 + 0.08 * size);
+    fx.add(Particle {
+        place: place + side, life, from_size: half, to_size: half * 1.05, angle, turn,
+        film: film(FLAMES_AND_JET, 0.0, FLAME_PICTURES, speed), paint: FILM, stands: STANDING, color: grey(0.05, 0.95),
+        drag: 0.0, arrive: life * 0.28, leave: 0.62, floor: floor - size, ..default()
+    });
+}
+
+// ---------------------------------------------------------------------------
+// What goes on
+// ---------------------------------------------------------------------------
+
+/// Seconds between two pieces of an effect that goes on; nothing for the kinds of fx.rs.
+pub fn pause(kind: &str, size: f32) -> Option<f32> {
+    match kind {
+        _ if !FILMS => None,
+        "fire" => Some(0.30),
+        "smoke" => Some(0.17 + 0.03 * size.min(6.0)),
+        "dust" => Some(0.22),
+        _ => None,
+    }
+}
+
+pub fn emit(fx: &mut Fx, air: &DexAir, kind: &str, name: &str, place: Vec3, moved: Vec3, floor: f32, size: f32) -> bool {
+    match kind {
+        _ if !FILMS => return false,
+        "dust" => haze(fx, place, floor, size, 2, air.dust(), 0.26),
+        "splash" => water(fx, place, floor, size * 0.5, Vec3::ZERO),
+        "fire" => {
+            blaze(fx, place, floor, size, 1.15);
+            // A campfire has thin grey smoke, a burning house black clouds that rise high.
+            let house = ((size - 1.2) / 3.0).clamp(0.0, 1.0);
+            if fx.dice() < 0.45 + 0.35 * house {
+                rise(fx, place + Vec3::Y * size * 0.9, floor, size * 0.85, 0.20 - 0.165 * house, 0.30 + 0.45 * house);
+            }
+            if fx.dice() < 0.35 {
+                sparks(fx, place + Vec3::Y * size * 0.5, Vec3::Y, size * 0.5, 2, floor);
+            }
+            fx.add_lamp(place + Vec3::Y * size * 0.6, Color::srgb(1.0, 0.52, 0.18), size * size * 80_000.0, 0.6, true);
+        }
+        "smoke" => {
+            let far = moved.length();
+            if far > 1.2 && far < 60.0 {
+                // Behind something fast the trail has no gaps.
+                let step = (size * 0.24).max(0.25);
+                for number in 0..((far / step) as usize).clamp(1, 40) {
+                    let start = place - moved * (number as f32 * step / far) + fx.somewhere(0.0) * size * 0.05;
+                    let from = size * fx.between(0.17, 0.24);
+                    let speed = fx.somewhere(0.2) * 0.35;
+                    let (life, to) = (fx.between(2.6, 5.2), from * fx.between(2.4, 3.6));
+                    cloud(fx, start, speed, [from, to], life, grey(0.62, 0.62), floor);
+                }
+            } else if is_screen(name) {
+                let from = size * fx.between(0.16, 0.22);
+                let speed = Vec3::Y * 0.5 + fx.sideways() * 0.5;
+                let life = fx.between(8.0, 14.0);
+                cloud(fx, place, speed, [from, from * 3.2], life, grey(0.90, 0.88), floor);
+            } else {
+                rise(fx, place, floor, size, 0.10, 0.70);
+            }
+        }
+        _ => return false,
+    }
+    true
+}
+
+/// One ball of a column of smoke that climbs and leans with the wind.
+fn rise(fx: &mut Fx, place: Vec3, floor: f32, size: f32, shade: f32, solid: f32) {
+    let quick = size.sqrt();
+    let speed = Vec3::Y * fx.between(1.3, 2.1) * quick + fx.sideways() * 0.2 * quick;
+    let tone = shade * fx.between(0.7, 1.35);
+    let life = fx.between(7.0, 12.0) * (0.55 + 0.28 * quick);
+    let (angle, turn) = (fx.turn(), fx.between(-0.16, 0.16));
+    let from_size = fx.between(0.21, 0.30) * size;
+    let to_size = from_size * fx.between(3.4, 5.0);
+    fx.add(Particle { place, speed, life, from_size, to_size, angle, turn,
+                      color: grey(tone, solid), drag: 0.10, lift: 0.0, drift: 0.55, arrive: 0.5, leave: 0.20, floor, ..default() });
+}
+
+/// The pieces that draw smoke behind them fly on.
+pub fn run(fx: &mut Fx, delta: f32) {
+    fx.blasts.retain_mut(|(.., age)| {
+        *age += delta;
+        *age < 8.0
+    });
+    if fx.trails.len() > 160 {
+        let more = fx.trails.len() - 160;
+        fx.trails.drain(..more);
+    }
+    let mut trails = std::mem::take(&mut fx.trails);
+    trails.retain_mut(|trail| {
+        trail.age += delta;
+        trail.speed.y -= GRAVITY * 0.85 * delta;
+        trail.speed *= (-0.35 * delta).exp();
+        let step = trail.speed * delta;
+        let (from, long) = (trail.place, step.length());
+        trail.place += step;
+        // The puffs are three times as long as wide, so a few of them make a line that bends with the fall.
+        const LONG: f32 = 3.0;
+        let every = (trail.size * 1.9).max(0.16);
+        let left = 1.0 - trail.age / trail.life;
+        while long > 0.0 && trail.due < long {
+            let place = from + step * (trail.due / long);
+            trail.due += every * fx.between(0.8, 1.3);
+            let big = trail.size * (0.5 + 0.7 * left.max(0.0)) * fx.between(0.7, 1.2);
+            let speed = trail.speed * 0.05;
+            // It thins out from its beginning, and the end hangs in the air for a while.
+            let life = fx.between(1.2, 2.6) * (0.5 + 0.7 * left.max(0.0));
+            let turn = fx.between(-0.4, 0.4);
+            fx.add(Particle {
+                place, speed, life, from_size: big, to_size: big * 2.6, turn, long: LONG, stands: ALONG, color: trail.color.extend(0.66),
+                heat: 0.75 * left.max(0.0), cooling: 5.0, drag: 0.25, lift: -0.1, drift: 0.25, arrive: 0.02, leave: 0.20,
+                floor: trail.floor, ..default()
+            });
+        }
+        trail.due -= long;
+        trail.age < trail.life && trail.place.y > trail.floor
+    });
+    fx.trails.append(&mut trails);
+}
+
+pub const FX_WESL: &str = r#"
+import bevy_pbr::render::mesh_view_bindings::{view, lights};
+import bevy_pbr::render::view_transformations::position_world_to_clip;
+@if(DISTANCE_FOG)
+import bevy_pbr::render::mesh_view_bindings::fog;
+@if(DEPTH_PREPASS)
+import bevy_pbr::prepass::utils::prepass_depth;
+
+struct Light { above: vec4<f32>, below: vec4<f32>, more: vec4<f32> }
+struct Cuts { parts: array<vec4<f32>, 512> }
+struct Lamps { parts: array<vec4<f32>, 8> }
+
+@group(constants::MATERIAL_BIND_GROUP) @binding(0) var<uniform> light: Light;
+@group(constants::MATERIAL_BIND_GROUP) @binding(1) var pictures: texture_2d_array<f32>;
+@group(constants::MATERIAL_BIND_GROUP) @binding(2) var picture_sampler: sampler;
+@group(constants::MATERIAL_BIND_GROUP) @binding(3) var shapes: texture_2d_array<f32>;
+@group(constants::MATERIAL_BIND_GROUP) @binding(4) var film_sampler: sampler;
+@group(constants::MATERIAL_BIND_GROUP) @binding(5) var burning: texture_2d_array<f32>;
+@group(constants::MATERIAL_BIND_GROUP) @binding(6) var<uniform> cuts: Cuts;
+@group(constants::MATERIAL_BIND_GROUP) @binding(7) var<uniform> lamps: Lamps;
+
+struct Given {
+    @location(0) centre: vec4<f32>, // place, size; a size below 0 is seen in a mirror
+    // Direction, angle; y = the floor for those that face us. x or, for those that lie along
+    // their way, w = how much of the sun comes here.
+    @location(1) way: vec4<f32>,
+    @location(2) paint: vec4<f32>,  // colour, how solid
+    @location(3) state: vec4<f32>,  // picture, next picture, heat, how far dissolved
+    @location(4) corner: vec4<f32>, // corner, how it is painted, how it stands
+}
+
+struct Passed {
+    @builtin(position) position: vec4<f32>,
+    @location(0) world: vec3<f32>,
+    @location(1) uv: vec4<f32>, // in this picture, in the next one
+    @location(2) paint: vec4<f32>,
+    @location(3) state: vec4<f32>,
+    @location(4) right: vec3<f32>,
+    @location(5) up: vec3<f32>,
+    @location(6) @interpolate(flat) kind: vec4<f32>, // painted, stands, floor, size
+    @location(7) foot: vec3<f32>, // where in the square, and how much from above
+    @location(8) near: vec4<f32>, // where the light of explosions comes from, and how much sun there is
+    @location(9) glow: vec3<f32>, // and that light
+}
+
+@vertex
+fn vertex(in: Given) -> Passed {
+    var out: Passed;
+    let eye = view.world_position;
+    let size = abs(in.centre.w);
+    let mirror = sign(in.centre.w);
+    var right = view.world_from_view[0].xyz;
+    var up = view.world_from_view[1].xyz;
+    let back = view.world_from_view[2].xyz;
+    let stands = in.corner.w;
+    let is_film = in.corner.z > 3.5;
+    var long = 1.0;
+    let corner = in.corner.xy;
+    var centre = in.centre.xyz;
+    if stands < 0.5 {
+        let turned = vec2(cos(in.way.w), sin(in.way.w));
+        let old = right;
+        right = old * turned.x + up * turned.y;
+        up = up * turned.x - old * turned.y;
+    } else if stands < 1.5 {
+        long = max(length(in.way.xyz), 1e-4);
+        up = in.way.xyz / long;
+        let side = cross(up, in.centre.xyz - eye);
+        right = side / max(length(side), 1e-4);
+    } else if stands < 2.5 {
+        right = vec3(cos(in.way.w), 0.0, sin(in.way.w));
+        up = vec3(right.z, 0.0, -right.x);
+    } else {
+        // Upright, but seen from high above it still has some height.
+        let lean = abs(back.y);
+        up = normalize(mix(vec3(0.0, 1.0, 0.0), up, lean * select(0.7, 0.86, stands > 3.5)));
+        if stands > 3.5 {
+            // The foot of the film is a little above its lower edge.
+            centre += up * size * 0.88;
+        }
+    }
+    let world = centre + (right * corner.x + up * corner.y * long) * size;
+    out.world = world;
+    out.position = position_world_to_clip(world);
+    var pull = light.more.x;
+    if in.corner.z > 0.5 && in.corner.z < 1.5 && stands < 0.5 {
+        pull = min(size * 1.1, distance(eye, world) * 0.5);
+    } else if stands > 3.5 {
+        pull = min(size * 0.35, distance(eye, world) * 0.3);
+    }
+    if pull > 0.0 {
+        // Marks lie a little in front of what they lie on, and light stands in front of the
+        // ground that would cut it in half, without moving on the screen.
+        let nearer = position_world_to_clip(world + normalize(eye - world) * pull);
+        out.position = vec4(out.position.xy / out.position.w * nearer.w, nearer.z, nearer.w);
+    }
+    let uv = vec2(corner.x * mirror * 0.5 + 0.5, 0.5 - corner.y * 0.5);
+    out.uv = vec4(uv, uv);
+    if is_film {
+        let now = cuts.parts[u32(in.state.x)];
+        let next = cuts.parts[u32(in.state.y)];
+        out.uv = vec4((uv - now.xy) / now.zw, (uv - next.xy) / next.zw);
+    }
+    out.paint = in.paint;
+    out.state = in.state;
+    out.right = right * mirror;
+    out.up = up;
+    out.kind = vec4(in.corner.z, stands, in.way.y, size);
+    out.foot = vec3(corner, abs(back.y));
+    var toward = vec3(0.0);
+    for (var number = 0; number < 4; number += 1) {
+        let lamp = lamps.parts[number * 2];
+        let shine = lamps.parts[number * 2 + 1];
+        if shine.a > 0.5 {
+            let away = lamp.xyz - world;
+            let light = shine.rgb * view.exposure / (3.14159 * (dot(away, away) + lamp.w * lamp.w + 1.0));
+            out.glow += light;
+            toward += normalize(away) * light.g;
+        }
+    }
+    out.near = vec4(toward / max(length(toward), 1e-5), select(in.way.x, in.way.w, stands > 0.5 && stands < 1.5));
+    // What the camera flies through does not fill the picture. Lying things may be near.
+    if stands < 0.5 || stands > 2.5 {
+        let away = distance(eye, in.centre.xyz);
+        out.paint.a *= smoothstep(0.55, 1.5, away / max(size, 0.2));
+        if is_film && stands < 0.5 {
+            // One ball of smoke right before the eye is a veil, twenty of them are a wall.
+            out.paint.a *= mix(0.30, 1.0, smoothstep(1.2, 4.0, away / max(size, 0.2)));
+        }
+    }
+    return out;
+}
+
+/// The colour of heat: dark red, orange, yellow, white.
+fn glowing(heat: f32) -> vec3<f32> {
+    var color = mix(vec3(0.16, 0.012, 0.001), vec3(1.7, 0.30, 0.018), smoothstep(0.06, 0.46, heat));
+    color = mix(color, vec3(4.6, 1.35, 0.10), smoothstep(0.34, 0.68, heat));
+    color = mix(color, vec3(10.0, 5.0, 0.95), smoothstep(0.60, 0.88, heat));
+    // Only the very heart of it is white: around it one goes on seeing the folds of the fire.
+    return mix(color, vec3(17.0, 11.5, 5.0), smoothstep(0.94, 1.14, heat));
+}
+
+/// One picture of a film: faces right, faces up, folds, how solid, how hot.
+struct Seen { shape: vec3<f32>, solid: f32, heat: f32 }
+
+fn see(picture: f32, local: vec2<f32>, dx: vec2<f32>, dy: vec2<f32>) -> Seen {
+    let number = u32(picture);
+    let cell = vec2<f32>(f32(number % 8u), f32((number / 8u) % 8u));
+    let page = i32(number / 64u);
+    let scale = vec2(252.0 / 2048.0);
+    let uv = (cell * 256.0 + 2.0) / 2048.0 + clamp(local, vec2(0.0), vec2(1.0)) * scale;
+    let shape = textureSampleGrad(shapes, film_sampler, uv, page, dx * scale, dy * scale).xyz;
+    let fire = textureSampleGrad(burning, film_sampler, uv, page, dx * scale, dy * scale).xy;
+    let inside = step(0.0, min(min(local.x, local.y), min(1.0 - local.x, 1.0 - local.y)));
+    return Seen(shape, fire.x * inside, fire.y);
+}
+
+@fragment
+fn fragment(in: Passed) -> @location(0) vec4<f32> {
+    var solid = in.paint.a;
+    var foot = 1.0;
+    let painted = in.kind.x;
+    let stands = in.kind.y;
+    if (stands < 0.5 && painted > 1.5) || (stands > 2.5 && stands < 3.5) {
+        // It goes softly into the ground instead of being cut off by it.
+        solid *= smoothstep(-0.02, 0.45 * min(in.kind.w, 4.0), in.world.y - in.kind.z);
+    } else if stands > 3.5 {
+        solid *= smoothstep(-0.02, 0.10 * min(in.kind.w, 5.0), in.world.y - in.kind.z);
+        // From above the foot of an explosion is round and not a straight line.
+        foot = smoothstep(0.0, 0.08 + 0.22 * in.foot.z, in.foot.y + 0.90 - in.foot.z * 0.55 * in.foot.x * in.foot.x);
+        solid *= smoothstep(0.0, 0.6, foot);
+    }
+@if(DEPTH_PREPASS) {
+    // Nor by a wall or a tank.
+    let behind = view.clip_from_view[3][2] / max(prepass_depth(in.position, 0u), 1e-6);
+    let here = view.clip_from_view[3][2] / max(in.position.z, 1e-6);
+    if painted > 1.5 && stands < 1.5 {
+        solid *= clamp((behind - here) / (0.30 * min(in.kind.w, 5.0)), 0.0, 1.0);
+    }
+}
+    var color = vec3(0.0);
+    var cover = 0.0;
+    let sun_way = lights.directional_lights[0].direction_to_light;
+    let sunlight = lights.directional_lights[0].color.rgb * view.exposure / 3.14159;
+    if painted > 3.5 {
+        let part = fract(in.state.x) / 0.99;
+        let now = see(floor(in.state.x), in.uv.xy, dpdx(in.uv.xy), dpdy(in.uv.xy));
+        let next = see(in.state.y + 0.1, in.uv.zw, dpdx(in.uv.zw), dpdy(in.uv.zw));
+        let shape = mix(now.shape, next.shape, part);
+        let there = mix(now.solid, next.solid, part);
+        let folds = shape.z * 1.25;
+        // Smoke comes apart: first where it is thin and in its folds.
+        let gone = in.state.w;
+        var whole = clamp((there - gone * (1.15 - 0.55 * folds)) / max(1.0 - gone * 0.85, 0.08), 0.0, 1.0);
+        let film_own = clamp((painted - 4.0) / 0.9, 0.0, 1.0);
+        var faces = shape.xy * 2.0 - 1.0;
+        // White smoke takes nothing out of the light, only turns it: it is bright all through, and
+        // its small folds have no shadows of their own.
+        let white = smoothstep(0.62, 0.84, min(in.paint.r, min(in.paint.g, in.paint.b))) * (1.0 - film_own);
+        if film_own < 0.5 {
+            // A ball of a cloud. Thick smoke has billows with an edge that its folds tear, thin
+            // smoke has none: it is thick in the middle and fades, so twenty of them become one.
+            let here = in.uv.xy * 2.0 - 1.0;
+            let out_there = length(here);
+            let thick = smoothstep(0.50, 0.88, in.paint.a) * (1.0 - gone);
+            let bent = sin(here.yx * 5.3 + here * 2.1 + in.kind.w * 7.0);
+            let edge = 0.42 + 0.50 * clamp(folds, 0.0, 1.0) + 0.07 * (bent.x + bent.y) - 0.04;
+            let torn = 1.0 - smoothstep(edge - mix(0.42, mix(0.16, 0.34, white), thick), edge + 0.04, out_there);
+            whole = mix(whole, max(whole, 0.96), thick) * torn * mix(mix(0.60, 1.0, folds), 1.0, thick);
+            // It is round as a whole, and the film gives it its small billows.
+            faces = vec2(here.x, -here.y) * mix(0.80, 0.56, thick) + faces * mix(0.30, mix(0.74, 0.22, white), thick);
+        }
+        faces /= max(1.0, length(faces) * 1.02);
+        let deep = sqrt(clamp(1.0 - dot(faces, faces), 0.0, 1.0));
+        let toward = normalize(view.world_position - in.world);
+        let normal = normalize(in.right * faces.x + in.up * faces.y + toward * (deep + 0.05));
+        let direct = clamp((dot(normal, sun_way) + mix(0.22, 0.55, white)) / mix(1.22, 1.55, white), 0.0, 1.0);
+        // Thin smoke before the sun shines.
+        let through = pow(clamp(dot(-toward, sun_way), 0.0, 1.0), 6.0) * (1.0 - whole) * 0.9;
+        // What is left of the sun behind other smoke is warm, and in there it is dark on all sides.
+        let sunny = mix(clamp(in.near.w, 0.0, 1.0), 1.0, 0.42 * white);
+        let left = pow(vec3(sunny), mix(vec3(0.84, 1.0, 1.18), vec3(1.0), white));
+        var around = mix(light.below.rgb * 0.8, light.above.rgb, normal.y * 0.5 + 0.5) * mix(0.50, 1.0, sqrt(sunny));
+        // Light goes through smoke in all directions, which takes the blue of the sky out of it.
+        around = mix(around, vec3(dot(around, vec3(0.3, 0.6, 0.1))) * vec3(1.03, 1.0, 0.96), 0.70 * (1.0 - white));
+        // What the sun does not reach in a fold it reaches through the billow, in a warm colour.
+        let dark = mix(mix(vec3(0.18, 0.135, 0.095), vec3(0.80, 0.81, 0.83), white), vec3(1.0), pow(clamp(folds, 0.0, 1.15), mix(1.3, 1.6, film_own)));
+        let blast = in.glow * clamp((dot(normal, in.near.xyz) + 0.45) / 1.45, 0.0, 1.0) * mix(0.35, 1.0, folds);
+        color = in.paint.rgb * (sunlight * left * (direct * dark + through) + around * mix(mix(0.35, 0.75, white), 1.0, folds) + blast);
+        let own = film_own * step(-0.5, in.state.z);
+        // A lobe burns as a whole at first, then only in its folds.
+        let burns = max(in.state.z, 0.0);
+        let glow = mix(smoothstep(0.75, 0.15, folds) * 1.1, 0.62 + 0.45 * (1.0 - folds), smoothstep(0.42, 0.95, burns));
+        let heat = max(mix(now.heat, next.heat, part) * own * mix(0.74, 1.04, folds), burns * glow)
+            * mix(0.45, 1.0, smoothstep(0.05, 0.75, whole)) * mix(0.30, 1.0, foot);
+        // What cools down goes over into the smoke; it has no edge.
+        let glows = smoothstep(0.02, 0.46, heat);
+        color = mix(color, glowing(heat), glows * (0.55 + 0.45 * glows));
+        cover = whole * solid;
+        color *= cover;
+    } else {
+        let layer = in.state.x + 0.002;
+        let picture = mix(textureSample(pictures, picture_sampler, in.uv.xy, i32(layer)),
+                          textureSample(pictures, picture_sampler, in.uv.xy, i32(in.state.y + 0.002)),
+                          fract(layer));
+        if painted < 1.5 {
+            color = in.paint.rgb * picture.rgb * picture.a * solid;
+            // Light hides nothing, but it is not to be averaged with what was there before.
+            cover = 0.06 * smoothstep(0.02, 0.40, max(color.r, color.g));
+        } else {
+            cover = picture.a * solid;
+            let shine = max(sun_way.y, 0.0) * 0.75 + 0.25;
+            let around = mix(light.below.rgb, light.above.rgb, 0.75);
+            color = in.paint.rgb * picture.rgb * (sunlight * shine + around) * cover;
+        }
+    }
+@if(DISTANCE_FOG) {
+    let away = distance(in.world, view.world_position);
+    let hidden = clamp((away - fog.be.x) / max(fog.be.y - fog.be.x, 0.01), 0.0, 1.0) * fog.base_color.a;
+    color = mix(color, fog.base_color.rgb * cover, hidden);
+}
+    return vec4(color, cover);
+}
+"#;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_blast_is_as_big_as_what_it_tears_apart() {
+        assert_eq!(blast_of(5.0, None), ("explosion", 5.0));
+        let (kind, size) = blast_of(5.0, Some(("vehicle", 3.6, 9.0)));
+        assert!(kind == "wreck" && size > 8.0 && size < 9.0);
+        // A big bomb on a small car stays a big bomb, and a bicycle is no tank.
+        assert_eq!(blast_of(20.0, Some(("vehicle", 1.8, 4.0))), ("wreck", 20.0));
+        assert_eq!(blast_of(5.0, Some(("vehicle", 0.5, 1.8))), ("explosion", 5.0));
+        assert_eq!(blast_of(5.0, Some(("building", 40.0, 60.0))), ("ruin", 16.0));
+        assert_eq!(blast_of(5.0, Some(("character", 1.0, 1.0))), ("explosion", 5.0));
+    }
+
+    #[test]
+    fn dust_has_the_colour_of_the_ground() {
+        let of = |kind: &'static str, tone: Vec3| earth_of(&DexAir { kind, tone, ..default() });
+        let sand = of("sand", Vec3::new(0.50, 0.37, 0.24));
+        let field = of("grass", Vec3::new(0.08, 0.10, 0.03));
+        let snow = of("snow", Vec3::new(0.80, 0.83, 0.90));
+        assert!(sand.x > sand.y && sand.y > sand.z * 1.2, "{sand}");
+        assert!(sand.x > field.x * 1.5 && field.x > field.z * 1.2, "{sand} {field}");
+        // A shell throws up the earth under the snow, not only snow.
+        assert!(snow.x < 0.5 && snow.x > snow.z, "{snow}");
+    }
+
+    fn empty() -> Fx {
+        Fx {
+            asked: Vec::new(), particles: Vec::new(), chunks: Vec::new(), marks: Vec::new(), marks_due: 0, shakes: Vec::new(),
+            trauma: 0.0, soft: false, bears: 1.0, lamps: Vec::new(), seed: 7, eye: Vec3::new(0.0, 40.0, 40.0), look: Vec3::new(0.0, -0.7, -0.7), view: 0.6,
+            scars: Vec::new(), trails: Vec::new(), blasts: Vec::new(), net: smoke::Net::empty(), meshes: default(), materials: default(),
+        }
+    }
+
+    #[test]
+    fn no_two_blasts_have_the_same_arms() {
+        let mut fx = empty();
+        let counts: Vec<usize> = (0..60).map(|_| arms(&mut fx, Vec3::ZERO, 9.0)).collect();
+        for count in [1, 2, 3, 5] {
+            assert!(counts.contains(&count), "{counts:?}");
+        }
+        assert!(counts.iter().all(|count| *count < 8), "{counts:?}");
+        assert_eq!((0..20).map(|_| arms(&mut fx, Vec3::ZERO, 1.0)).sum::<usize>(), 0);
+    }
+
+    /// Where a piece comes to rest, seen from the middle of the blast.
+    fn rests(part: &Particle) -> Vec3 {
+        part.place + part.speed / part.drag
+    }
+
+    #[test]
+    fn a_shell_throws_long_arms_and_a_grenade_a_star() {
+        let mut fx = empty();
+        fingers(&mut fx, Vec3::ZERO, 10.0, 1.5, Vec3::ZERO, [Vec3::ONE; 2]);
+        let count = fx.particles.len() / 8;
+        assert!((5..=14).contains(&count) && fx.particles.len() == count * 8, "{}", fx.particles.len());
+        for arm in fx.particles.chunks(8) {
+            // Rows of billows that go out, thicker at the end than where they come from, without a gap.
+            let far: Vec<f32> = arm.iter().map(|part| rests(part).length()).collect();
+            assert!(far[7] > 6.0 && far[7] < 17.0 && far.windows(2).all(|two| two[1] > two[0]), "{far:?}");
+            assert!(arm[7].from_size > arm[0].from_size && arm[7].from_size * 2.0 < 2.2);
+            assert!(arm.windows(2).zip(far.windows(2)).all(|(two, far)| far[1] - far[0] < (two[0].from_size * two[0].long + two[1].from_size * two[1].long) * 1.3));
+        }
+        fx.particles.clear();
+        fingers(&mut fx, Vec3::ZERO, 2.0, 0.9, Vec3::ZERO, [Vec3::ONE; 2]);
+        assert!(fx.particles.is_empty());
+        star(&mut fx, &DexAir::default(), Vec3::ZERO, 2.0, Vec3::splat(0.3));
+        assert!(fx.particles.len() >= 48 && fx.particles.iter().all(|part| part.life < 1.6 && rests(part).length() < 4.5), "{}", fx.particles.len());
+        fx.particles.clear();
+        star(&mut fx, &DexAir::default(), Vec3::ZERO, 9.0, Vec3::splat(0.3));
+        assert!(fx.particles.is_empty());
+    }
+
+    #[test]
+    fn water_that_is_hit_is_jets_and_spray_and_no_paper_crown() {
+        let mut fx = empty();
+        water(&mut fx, Vec3::Y * 0.4, 0.0, 5.0, Vec3::ZERO);
+        let jets: Vec<&Particle> = fx.particles.iter().filter(|part| part.stands == ALONG && part.drag == 4.0).collect();
+        assert!(jets.len() >= 20 && jets.iter().all(|jet| jet.speed.y > 0.0 && jet.life < 2.0), "{}", jets.len());
+        let high = jets.iter().map(|jet| rests(jet).y).fold(0.0, f32::max);
+        assert!(high > 2.5 && high < 5.5, "{high}");
+        assert!(fx.particles.iter().all(|part| part.stands != LYING && part.color.x > 0.5), "no ring lies on the ground, and nothing is dark");
+        // The spray hangs a little longer than the jets stand.
+        assert!(fx.particles.iter().any(|part| part.stands != ALONG && part.life > 1.2));
+        assert!(fx.particles.iter().all(|part| part.place.is_finite() && part.speed.is_finite() && part.life > 0.0));
+    }
+
+    #[test]
+    fn a_big_blast_is_a_high_wall_that_stays() {
+        let mut fx = empty();
+        explosion(&mut fx, &DexAir::default(), Vec3::ZERO, 0.0, 12.0, true, "explosion");
+        assert!(fx.particles.len() > 150 && fx.particles.len() < 400, "{}", fx.particles.len());
+        // Where the dust of the wall comes to rest.
+        let high = fx.particles.iter().filter(|part| part.color.w == 0.94 && part.drag == 2.6)
+            .map(|part| part.place.y + part.speed.y / part.drag).fold(0.0, f32::max);
+        assert!(high > 13.0 && high < 30.0, "{high}");
+        assert!(fx.particles.iter().any(|part| part.life > 14.0));
+        assert!(fx.particles.iter().all(|part| part.place.is_finite() && part.speed.is_finite() && part.life > 0.0));
+    }
+}

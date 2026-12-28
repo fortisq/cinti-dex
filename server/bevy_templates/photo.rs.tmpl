@@ -1,0 +1,139 @@
+//! Eye and hand of the test player. A window cannot always be photographed from outside, the game
+//! itself can: the action `picture:<name>` puts <name>.png into the folder that DEX_PICTURE_DIR
+//! names. And the tester clicks into this window alone, while the real mouse lies elsewhere.
+//! In a game somebody plays nothing of this is added.
+
+use bevy::prelude::*;
+use bevy::render::view::screenshot::{save_to_disk, Screenshot};
+use bevy::window::{CursorMoved, PrimaryWindow};
+use std::path::PathBuf;
+use std::sync::Mutex;
+
+/// Seconds for which the pointer of the tester stays where it was seen last.
+const POINTER_STAYS: f32 = 0.6;
+
+/// The pictures that are asked for; None while nobody tests.
+static WANTED: Mutex<Option<Vec<String>>> = Mutex::new(None);
+
+/// main.rs: true when this action of a tester asked for a picture; the game does not hear it then.
+pub fn takes(action: &str) -> bool {
+    let Some(name) = action.strip_prefix("picture:") else { return false; };
+    let mut wanted = WANTED.lock().unwrap_or_else(|broken| broken.into_inner());
+    let Some(wanted) = wanted.as_mut() else { return false; };
+    let plain = |letter: char| letter.is_ascii_alphanumeric() || letter == '-';
+    if !name.is_empty() && name.len() <= 80 && name.chars().all(plain) && wanted.len() < 8 {
+        wanted.push(name.to_string());
+    }
+    true
+}
+
+#[derive(Resource)]
+struct Album(PathBuf);
+
+/// `on` = a tester is there.
+pub fn plugin(app: &mut App, on: bool) {
+    let Some(folder) = std::env::var_os("DEX_PICTURE_DIR").filter(|_| on) else { return; };
+    *WANTED.lock().unwrap_or_else(|broken| broken.into_inner()) = Some(Vec::new());
+    let first = std::env::var("DEX_PICTURE_FIRST").ok().and_then(|seconds| seconds.parse().ok());
+    app.insert_resource(Album(folder.into()))
+        .insert_resource(FirstPictures(first.unwrap_or(0.0), std::time::Instant::now(), 0.0))
+        .init_resource::<Hand>()
+        .add_systems(First, keep_pointer)
+        .add_systems(PostUpdate, give_pointer_back)
+        .add_systems(Last, take_pictures);
+}
+
+/// Where the tester pointed last and when; `lent` while the window is told so.
+#[derive(Resource, Default)]
+struct Hand { at: Vec2, seen: f32, lent: bool }
+
+/// The system reports at once that the pointer has left, because the real mouse is not over this
+/// window. A click would then hit nothing. Both reports may come within one picture, most of all in a slow game: then the
+/// window never knew the place, and only the message still tells it.
+fn keep_pointer(
+    time: Res<Time<Real>>,
+    mut moves: MessageReader<CursorMoved>,
+    mut hand: ResMut<Hand>,
+    mut window: Single<&mut Window, With<PrimaryWindow>>,
+) {
+    let now = time.elapsed_secs();
+    let passed = moves.read().last().map(|told| told.position);
+    if let Some(at) = window.cursor_position() {
+        *hand = Hand { at, seen: now, lent: false };
+        return;
+    }
+    if let Some(at) = passed {
+        (hand.at, hand.seen) = (at, now);
+    }
+    if hand.seen > 0.0 && now - hand.seen < POINTER_STAYS {
+        window.bypass_change_detection().set_cursor_position(Some(hand.at));
+        hand.lent = true;
+    }
+}
+
+/// Before the frame ends: a window that is told a place would move the real mouse there.
+fn give_pointer_back(mut hand: ResMut<Hand>, mut window: Single<&mut Window, With<PrimaryWindow>>) {
+    if std::mem::take(&mut hand.lent) {
+        window.bypass_change_detection().set_cursor_position(None);
+    }
+}
+
+/// DEX_PICTURE_FIRST=8: ten pictures a second of the first 8 seconds, from the very first one on. "at-1240-open.jpg" is what
+/// was there after 1.24 seconds, in an open window or in one that nobody saw yet.
+#[derive(Resource)]
+struct FirstPictures(f32, std::time::Instant, f32);
+
+/// One picture at a time: the next one waits until this frame is drawn.
+fn take_pictures(mut commands: Commands, album: Res<Album>, under_way: Query<(), With<Screenshot>>, mut first: ResMut<FirstPictures>,
+                 window: Single<&Window, With<PrimaryWindow>>) {
+    if !under_way.is_empty() {
+        return;
+    }
+    let since = first.1.elapsed().as_secs_f32();
+    if since < first.0 && since >= first.2 {
+        first.2 = since + 0.095;
+        let name = format!("at-{:05}-{}.jpg", (since * 1000.0) as u32, if window.visible { "open" } else { "closed" });
+        commands.spawn(Screenshot::primary_window()).observe(save_to_disk(album.0.join(name)));
+        return;
+    }
+    let mut wanted = WANTED.lock().unwrap_or_else(|broken| broken.into_inner());
+    let Some(name) = wanted.as_mut().and_then(|wanted| (!wanted.is_empty()).then(|| wanted.remove(0))) else { return; };
+    let path = album.0.join(format!("{name}.png"));
+    commands.spawn(Screenshot::primary_window()).observe(save_to_disk(path));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    /// Moved and left within one picture: the game has to see the pointer all the same, and the real mouse stays where it
+    /// is, because the window is not told of a place when the picture ends.
+    #[test]
+    fn a_pointer_that_came_and_left_within_one_picture_is_still_seen() {
+        #[derive(Resource, Default)]
+        struct Seen(Option<Vec2>);
+        let mut app = App::new();
+        app.init_resource::<Time<Real>>().init_resource::<Hand>().init_resource::<Seen>()
+            .add_message::<CursorMoved>()
+            .add_systems(First, keep_pointer)
+            .add_systems(Update, |window: Single<&Window>, mut seen: ResMut<Seen>| seen.0 = window.cursor_position())
+            .add_systems(PostUpdate, give_pointer_back);
+        let window = app.world_mut().spawn((Window::default(), PrimaryWindow)).id();
+        let mut picture = |to: Option<Vec2>, later: f32| {
+            if let Some(position) = to {
+                app.world_mut().write_message(CursorMoved { window, position, delta: None });
+            }
+            app.world_mut().resource_mut::<Time<Real>>().advance_by(Duration::from_secs_f32(later));
+            app.update();
+            assert_eq!(app.world().get::<Window>(window).unwrap().cursor_position(), None);
+            app.world().resource::<Seen>().0
+        };
+        let (one, two) = (Vec2::new(640.0, 360.0), Vec2::new(700.0, 380.0));
+        assert_eq!(picture(None, 0.1), None, "nobody has pointed anywhere");
+        assert_eq!(picture(Some(one), 0.1), Some(one));
+        assert_eq!(picture(None, 0.1), Some(one), "it stays for a moment");
+        assert_eq!(picture(Some(two), 0.1), Some(two), "it follows a drag");
+        assert_eq!(picture(None, 1.0), None, "and goes when the tester does nothing more");
+    }
+}

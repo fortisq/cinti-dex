@@ -1,0 +1,277 @@
+//! An even pace for a realistic game, also while other programs work on the same computer.
+//!
+//! The time of every frame was written down with what happened in it: 20 tanks, all cores busy with
+//! other programs. The slow frames (200 to 400 ms) were not the explosions, pictures or tracks.
+//! They were the engine handing the places of parents down to their children: one worker for
+//! each core takes turns at one queue, and all others run in circles until it is their turn. When
+//! another program gets the core of the one that is at work, twenty others burn theirs meanwhile.
+//! So here:
+//!
+//! * `hand_down` does that work in one go in one thread. It takes less time than waking the others.
+//! * `few_hands` keeps the number of workers small. Each one a frame waits for can be held up.
+//!   (Putting those threads before other programs was tried too: seven pairs of runs, no better.)
+//! * `warm_up` draws everything there is once behind the loading picture and waits for its shaders.
+
+use bevy::camera::visibility::NoFrustumCulling;
+use bevy::ecs::entity::EntityHashSet;
+use bevy::ecs::schedule::ScheduleCleanupPolicy;
+use bevy::prelude::*;
+use bevy::render::render_asset::{reset_render_asset_bytes_per_frame, RenderAssetBytesPerFrameLimiter};
+use bevy::render::render_resource::PipelineCache;
+use bevy::render::{Render, RenderApp, RenderSystems};
+use bevy::tasks::{ComputeTaskPool, TaskPoolBuilder};
+use bevy::transform::systems::{mark_dirty_trees, propagate_parent_transforms, sync_simple_transforms};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Instant;
+
+/// With 32 threads in the computer, 8 or 24 workers did not make a frame shorter than 4 did.
+const MOST_HANDS: usize = 4;
+/// Frames in a row without a waiting shader before the curtain rises.
+const CALM_FRAMES: u32 = 4;
+/// Nobody waits longer than this for the last shader.
+const LONGEST_SECONDS: f32 = 20.0;
+
+pub fn plugin(app: &mut App) {
+    app.init_resource::<WarmUp>()
+        .add_systems(PreStartup, take_over)
+        .add_systems(Update, warm_up);
+    if let Some(render) = app.get_sub_app_mut(RenderApp) {
+        render.add_systems(Render, count_waiting.in_set(RenderSystems::Cleanup).before(reset_render_asset_bytes_per_frame));
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Workers
+// ---------------------------------------------------------------------------
+
+fn hands(cores: usize) -> usize {
+    (cores / 2).clamp(1, MOST_HANDS)
+}
+
+/// Before the engine starts: it takes the workers that are there before its own.
+pub fn few_hands() {
+    let cores = std::thread::available_parallelism().map_or(4, |cores| cores.get());
+    ComputeTaskPool::get_or_init(|| {
+        TaskPoolBuilder::new()
+            .num_threads(hands(cores))
+            .thread_name("Compute Task Pool".into())
+            .build()
+    });
+}
+
+// ---------------------------------------------------------------------------
+// Places
+// ---------------------------------------------------------------------------
+
+/// Takes the three systems of the engine out and puts `hand_down` in their place.
+fn take_over(world: &mut World) {
+    let only = || ScheduleCleanupPolicy::RemoveSystemsOnly;
+    // Only this one plan is taken out: the engine looks at the list of all plans while it changes one.
+    let taken = world.schedule_scope(PostUpdate, |world, plan| {
+        plan.add_systems(hand_down.in_set(TransformSystems::Propagate));
+        plan.remove_systems_in_set(mark_dirty_trees, world, only()).is_ok()
+            && plan.remove_systems_in_set(propagate_parent_transforms, world, only()).is_ok()
+            && plan.remove_systems_in_set(sync_simple_transforms, world, only()).is_ok()
+    });
+    if !taken {
+        warn!("the engine keeps its own way to hand places down"); // twice the work, the same places
+    }
+}
+
+/// Where everything stands in the world: whatever moved, and all that hangs on it.
+fn hand_down(
+    mut all: ParamSet<(
+        Query<Entity, Or<(Changed<Transform>, Changed<ChildOf>, Added<GlobalTransform>)>>,
+        Query<(&Transform, &mut GlobalTransform)>,
+    )>,
+    mut let_go: RemovedComponents<ChildOf>,
+    parents: Query<&ChildOf>,
+    children: Query<&Children>,
+    mut moved: Local<EntityHashSet>,
+    mut open: Local<Vec<(Entity, GlobalTransform)>>,
+) {
+    moved.clear();
+    moved.extend(all.p0().iter());
+    moved.extend(let_go.read());
+    let mut places = all.p1();
+    for &entity in moved.iter() {
+        // Whoever hangs on something else that moved gets its place from there.
+        let mut above = entity;
+        let from_above = loop {
+            match parents.get(above) {
+                Ok(parent) if moved.contains(&parent.parent()) => break true,
+                Ok(parent) => above = parent.parent(),
+                Err(_) => break false,
+            }
+        };
+        if from_above {
+            continue;
+        }
+        let start = match parents.get(entity) {
+            Ok(parent) => match places.get(parent.parent()) {
+                Ok((_, whole)) => *whole,
+                Err(_) => continue, // hangs on something that is nowhere
+            },
+            Err(_) => GlobalTransform::IDENTITY,
+        };
+        open.push((entity, start));
+        while let Some((entity, above)) = open.pop() {
+            let Ok((place, mut whole)) = places.get_mut(entity) else { continue; };
+            let new = above.mul_transform(*place);
+            whole.set_if_neq(new);
+            if let Ok(children) = children.get(entity) {
+                open.extend(children.iter().map(|child| (child, new)));
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Behind the curtain
+// ---------------------------------------------------------------------------
+
+/// Shaders the graphics card does not have yet. Counted in the engine's drawing half.
+static WAITING: AtomicUsize = AtomicUsize::new(0);
+
+/// And one more while pictures are still on their way to it.
+fn count_waiting(shaders: Res<PipelineCache>, travel: Res<RenderAssetBytesPerFrameLimiter>) {
+    let full = travel.max_bytes.is_some_and(|most| travel.bytes_written.load(Ordering::Relaxed) >= most);
+    WAITING.store(shaders.waiting_pipelines().count() + full as usize, Ordering::Relaxed);
+}
+
+/// Everything is drawn once before the player sees anything: what stands behind the camera, what
+/// smoke darkens. A shader that is first needed in the middle of a fight halts the game or lets a
+/// thing appear seconds late.
+#[derive(Resource, Default)]
+pub struct WarmUp {
+    began: Option<Instant>,
+    frames: u32,
+    calm: u32,
+    over: bool,
+}
+
+impl WarmUp {
+    /// Asks for it, and says when it is done.
+    pub fn over(&mut self) -> bool {
+        self.began.get_or_insert_with(Instant::now);
+        self.over
+    }
+
+    /// One more frame with so many shaders still missing. The first ones do not count: what they
+    /// draw has not been asked for yet.
+    fn step(&mut self, waiting: usize, seconds: f32) {
+        self.frames += 1;
+        self.calm = if waiting == 0 && self.frames > 3 { self.calm + 1 } else { 0 };
+        self.over = self.calm >= CALM_FRAMES || seconds > LONGEST_SECONDS;
+    }
+}
+
+/// Drawn for the warm-up although the camera does not see it.
+#[derive(Component)]
+struct Fetched;
+
+fn warm_up(
+    mut commands: Commands,
+    mut warm: ResMut<WarmUp>,
+    unseen: Query<Entity, (With<Mesh3d>, Without<NoFrustumCulling>)>,
+    fetched: Query<Entity, With<Fetched>>,
+    mut effects: Query<&mut Visibility, With<crate::fx::Falls>>,
+) {
+    let Some(began) = warm.began.filter(|_| !warm.over) else { return; };
+    warm.step(WAITING.load(Ordering::Relaxed), began.elapsed().as_secs_f32());
+    for mut visible in &mut effects {
+        *visible = if warm.over { Visibility::Hidden } else { Visibility::Inherited };
+    }
+    if !warm.over {
+        commands.insert_batch(unseen.iter().map(|entity| (entity, (NoFrustumCulling, Fetched))).collect::<Vec<_>>());
+        return;
+    }
+    for entity in &fetched {
+        commands.entity(entity).try_remove::<(NoFrustumCulling, Fetched)>();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn both_ways(engine: bool) -> Vec<GlobalTransform> {
+        let mut app = App::new();
+        app.add_plugins((MinimalPlugins, TransformPlugin));
+        if !engine {
+            app.add_systems(PreStartup, take_over);
+        }
+        let at = |x: f32, turn: f32| Transform::from_xyz(x, 1.0, 0.5).with_rotation(Quat::from_rotation_y(turn));
+        let hull = app.world_mut().spawn(at(1.0, 0.3)).id();
+        let turret = app.world_mut().spawn((at(2.0, 0.7), ChildOf(hull))).id();
+        let barrel = app.world_mut().spawn((at(3.0, -0.2), ChildOf(turret))).id();
+        let nowhere = app.world_mut().spawn_empty().id();
+        let lost = app.world_mut().spawn((at(5.0, 0.1), ChildOf(nowhere))).id();
+        let house = app.world_mut().spawn(at(9.0, 0.0)).id();
+        let all = [hull, turret, barrel, house, lost];
+        let mut seen = Vec::new();
+        let mut look = |app: &mut App| {
+            app.update();
+            seen.extend(all.iter().filter_map(|entity| app.world().get::<GlobalTransform>(*entity).copied()));
+        };
+        look(&mut app);
+        app.world_mut().get_mut::<Transform>(hull).unwrap().translation.x = 7.0;
+        app.world_mut().get_mut::<Transform>(barrel).unwrap().translation.y = 4.0;
+        look(&mut app);
+        app.world_mut().get_mut::<Transform>(turret).unwrap().rotation = Quat::from_rotation_y(1.0);
+        look(&mut app);
+        app.world_mut().entity_mut(turret).remove::<ChildOf>();
+        look(&mut app);
+        app.world_mut().entity_mut(turret).insert(ChildOf(house));
+        app.world_mut().get_mut::<Transform>(house).unwrap().translation.z = -3.0;
+        look(&mut app);
+        app.world_mut().entity_mut(hull).despawn();
+        look(&mut app);
+        seen
+    }
+
+    #[test]
+    fn places_are_the_same_as_the_engine_makes_them() {
+        let (engine, own) = (both_ways(true), both_ways(false));
+        assert_eq!(engine.len(), 5 * 5 + 4);
+        assert_eq!(engine, own);
+    }
+
+    #[test]
+    fn only_one_hands_places_down() {
+        let mut app = App::new();
+        app.add_plugins((MinimalPlugins, TransformPlugin)).add_systems(PreStartup, take_over);
+        let plans = app.world().resource::<Schedules>().iter().count();
+        app.update();
+        let all = app.world().resource::<Schedules>();
+        assert_eq!(all.iter().count(), plans);
+        let names: Vec<String> = all.get(PostUpdate).unwrap().systems().unwrap()
+            .map(|(_, system)| system.name().to_string()).collect();
+        let has = |what: &str| names.iter().filter(|name| name.contains(what)).count();
+        assert_eq!(has("hand_down"), 1, "{names:?}");
+        assert_eq!(has("mark_dirty_trees") + has("propagate_parent") + has("sync_simple"), 0, "{names:?}");
+    }
+
+    #[test]
+    fn a_big_computer_gets_no_more_workers() {
+        assert_eq!((hands(1), hands(4), hands(8), hands(32)), (1, 2, 4, 4));
+    }
+
+    #[test]
+    fn the_curtain_waits_for_the_last_shader() {
+        let mut warm = WarmUp::default();
+        assert!(!warm.over());
+        for _ in 0..50 {
+            warm.step(3, 1.0);
+        }
+        assert!(!warm.over());
+        for _ in 0..CALM_FRAMES {
+            assert!(!warm.over());
+            warm.step(0, 2.0);
+        }
+        assert!(warm.over());
+        let mut stuck = WarmUp::default();
+        stuck.step(1, LONGEST_SECONDS + 1.0);
+        assert!(stuck.over());
+    }
+}

@@ -1,0 +1,1183 @@
+//! What the HUD is made of: the pictures, colours and letters of a theme (assets/hud/theme.json),
+//! and the one shader that draws plates, bars, sweeps and signs.
+//! Everything may be missing: then plain shapes and the built-in letters take its place.
+
+use bevy::asset::{uuid_handle, RenderAssetUsages};
+use bevy::image::{CompressedImageFormats, ImageAddressMode, ImageFilterMode, ImageSampler,
+                  ImageSamplerDescriptor, ImageType};
+use bevy::prelude::*;
+use bevy::reflect::TypePath;
+use bevy::render::render_resource::{AsBindGroup, TextureFormat};
+use bevy::shader::{Shader, ShaderRef};
+use serde_json::Value;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::hash::{DefaultHasher, Hash, Hasher};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+
+use crate::closed;
+
+const USUAL_COLORS: [(&str, &str); 8] = [
+    ("panel", "#11171d"), ("line", "#5a6a7a"), ("text", "#d0d4d8"), ("muted", "#9aa5b0"),
+    ("accent", "#5b93ee"), ("good", "#58d68d"), ("warn", "#f0803c"), ("bad", "#e5503f"),
+];
+/// The height of a line of letters, as part of their size: what Bevy uses.
+pub const LINE: f32 = 1.2;
+/// The corner of a plate without a picture.
+pub const PLAIN_CUT: f32 = 18.0;
+
+// ---------------------------------------------------------------------------
+// The theme
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Shape {
+    Hex,
+    Round,
+    Square,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BarShape {
+    Slant,
+    Round,
+    Flat,
+}
+
+/// One picture of the theme.
+#[derive(Clone, Debug)]
+pub struct Art {
+    file: PathBuf,
+    pub image: Handle<Image>,
+    /// Pixels of the file.
+    pub size: Vec2,
+    /// Left, top, right, bottom: these borders are not stretched.
+    pub slice: [f32; 4],
+    /// Top, right, bottom, left: room to the content, in design pixels.
+    pub padding: Option<[f32; 4]>,
+    /// Design pixels for one pixel of the file.
+    pub scale: f32,
+    /// White art that gets a colour; other art keeps its own.
+    pub tint: bool,
+    pub opacity: f32,
+}
+
+#[derive(Resource, Clone, Debug)]
+pub struct Skin {
+    colors: BTreeMap<String, Srgba>,
+    parts: HashMap<String, Art>,
+    icons: HashMap<String, Art>,
+    pub regular: Letters,
+    pub bold: Letters,
+    pub shape: Shape,
+    pub bar: BarShape,
+    pub caps: bool,
+    pub spacing: f32,
+    /// How much of every corner of a plate is cut away, in design pixels: top left and clockwise.
+    pub corners: [f32; 4],
+    /// The lettering of the name and the picture of the loading (title.rs).
+    pub title: crate::hud_title::Art,
+}
+
+impl Skin {
+    /// Reads theme.json and measures pictures and letters. Nothing goes to the graphics card yet.
+    /// `wishes` are the colours of hud.json: they win.
+    pub fn read(folder: &Path, wishes: &BTreeMap<String, String>) -> Skin {
+        let theme = closed::read_text(&folder.join("theme.json")).ok()
+            .and_then(|text| {
+                serde_json::from_str::<Value>(text.trim_start_matches('\u{feff}'))
+                    .map_err(|error| warn!("DEX_HUD theme.json is not valid JSON: {error}")).ok()
+            })
+            .unwrap_or_default();
+        let mut colors = BTreeMap::new();
+        let own = theme["colors"].as_object().into_iter().flatten()
+            .filter_map(|(name, value)| Some((name.as_str(), value.as_str()?)));
+        for (name, text) in USUAL_COLORS.into_iter().chain(own)
+            .chain(wishes.iter().map(|(name, text)| (name.as_str(), text.as_str()))) {
+            match Srgba::hex(text) {
+                Ok(color) => { colors.insert(name.to_string(), color); }
+                Err(_) => warn!("DEX_HUD the colour {name} \"{text}\" is not like \"#5b93ee\""),
+            }
+        }
+        let art = |value: &Value| -> Option<Art> {
+            let file = folder.join(value["file"].as_str().or_else(|| value.as_str())?);
+            let size = picture_size(&file)?;
+            let four = |key: &str| {
+                let numbers: Vec<f32> = value[key].as_array()?.iter()
+                    .filter_map(|number| Some(number.as_f64()? as f32)).collect();
+                <[f32; 4]>::try_from(numbers).ok()
+            };
+            Some(Art {
+                file,
+                image: Handle::default(),
+                size,
+                slice: four("slice").unwrap_or_default(),
+                padding: four("padding"),
+                scale: value["scale"].as_f64().unwrap_or(1.0).clamp(0.02, 20.0) as f32,
+                tint: value["tint"].as_bool().unwrap_or(true),
+                opacity: value["opacity"].as_f64().unwrap_or(1.0).clamp(0.0, 1.0) as f32,
+            })
+        };
+        let all = |key: &str| -> HashMap<String, Art> {
+            theme[key].as_object().into_iter().flatten()
+                .filter_map(|(name, value)| match art(value) {
+                    Some(art) => Some((name.clone(), art)),
+                    None => {
+                        warn!("DEX_HUD the picture of \"{name}\" is not there or no PNG");
+                        None
+                    }
+                })
+                .collect()
+        };
+        let letters = |key: &str| -> Option<Letters> {
+            Letters::read(closed::read(&folder.join(theme["fonts"][key].as_str()?)).ok()?)
+        };
+        let regular = letters("regular").or_else(|| letters("bold")).unwrap_or_else(Letters::usual);
+        let bold = letters("bold").unwrap_or_else(|| regular.clone());
+        let style = &theme["style"];
+        let parts = all("parts");
+        let corners = parts.get("panel").map_or([PLAIN_CUT, 0.0, PLAIN_CUT / 3.0, 0.0], |art| {
+            corners(&art.file).unwrap_or_default().map(|cut| cut * art.scale)
+        });
+        Skin {
+            colors,
+            corners,
+            parts,
+            icons: all("icons"),
+            regular,
+            bold,
+            shape: match style["shape"].as_str() {
+                Some("round") => Shape::Round,
+                Some("square") => Shape::Square,
+                _ => Shape::Hex,
+            },
+            bar: match style["bar"].as_str() {
+                Some("round") => BarShape::Round,
+                Some("flat") => BarShape::Flat,
+                _ => BarShape::Slant,
+            },
+            caps: style["caps"].as_bool().unwrap_or(true),
+            spacing: style["spacing"].as_f64().unwrap_or(1.0).clamp(0.0, 8.0) as f32,
+            title: crate::hud_title::Art::read(folder),
+        }
+    }
+
+    /// Hands pictures and letters to Bevy.
+    pub fn load(&mut self, images: &mut Assets<Image>, fonts: &mut Assets<Font>) {
+        for art in self.parts.values_mut().chain(self.icons.values_mut()) {
+            if let Some(image) = picture(&art.file, art.tint) {
+                art.image = images.add(image);
+            }
+        }
+        self.title.load(images);
+        for letters in [&mut self.regular, &mut self.bold] {
+            if let Some(data) = letters.data.take() {
+                letters.font = fonts.add(Font::from_bytes(data));
+            }
+        }
+    }
+
+    /// "good", "text"... or "#rrggbb"; anything else is the colour of the text.
+    pub fn color(&self, tone: &str) -> Srgba {
+        self.colors.get(tone).copied()
+            .or_else(|| tone.starts_with('#').then(|| Srgba::hex(tone).ok()).flatten())
+            .or_else(|| self.colors.get("text").copied())
+            .unwrap_or(Srgba::WHITE)
+    }
+
+    pub fn part(&self, name: &str) -> Option<&Art> {
+        self.parts.get(name)
+    }
+
+    pub fn icon(&self, name: &str) -> Option<&Art> {
+        self.icons.get(name)
+    }
+
+    pub fn icon_names(&self) -> impl Iterator<Item = &String> {
+        self.icons.keys()
+    }
+}
+
+/// How bright a colour looks, 0..1.
+pub fn brightness(color: Srgba) -> f32 {
+    color.luminance()
+}
+
+/// Reads only the head of a PNG.
+fn picture_size(file: &Path) -> Option<Vec2> {
+    let mut head = [0u8; 24];
+    closed::head(file, &mut head).ok()?;
+    if !head.starts_with(b"\x89PNG") {
+        return None;
+    }
+    let number = |at: usize| u32::from_be_bytes([head[at], head[at + 1], head[at + 2], head[at + 3]]);
+    Some(UVec2::new(number(16), number(20)).as_vec2().max(Vec2::ONE))
+}
+
+/// How far from its corners the first and the last row of a plate begin.
+fn corners(file: &Path) -> Option<[f32; 4]> {
+    let image = Image::from_buffer(&closed::read(file).ok()?, ImageType::Extension("png"),
+                                   CompressedImageFormats::NONE, true, ImageSampler::Default,
+                                   RenderAssetUsages::MAIN_WORLD).ok()?;
+    let image = image.convert(TextureFormat::Rgba8UnormSrgb).unwrap_or(image);
+    let (wide, data) = (image.width() as usize, image.data.as_ref()?);
+    let ends = |row: &[u8]| {
+        let there = |pixel: &[u8]| pixel[3] > 100;
+        Some((row.chunks_exact(4).position(there)?, row.chunks_exact(4).rposition(there)?))
+    };
+    let rows: Vec<(usize, usize)> = data.chunks_exact(wide * 4).filter_map(ends).collect();
+    let left = rows.iter().map(|row| row.0).min()?;
+    let right = rows.iter().map(|row| row.1).max()?;
+    let (top, bottom) = (rows.first()?, rows.last()?);
+    Some([top.0 - left, right - top.1, right - bottom.1, bottom.0 - left].map(|cut| cut as f32))
+}
+
+/// A picture with all its smaller copies, so that it stays clean at every size.
+pub(crate) fn picture(file: &Path, white: bool) -> Option<Image> {
+    let sampler = ImageSampler::Descriptor(ImageSamplerDescriptor {
+        address_mode_u: ImageAddressMode::ClampToEdge,
+        address_mode_v: ImageAddressMode::ClampToEdge,
+        mag_filter: ImageFilterMode::Linear,
+        min_filter: ImageFilterMode::Linear,
+        mipmap_filter: ImageFilterMode::Linear,
+        ..default()
+    });
+    let mut image = Image::from_buffer(&closed::read(file).ok()?, ImageType::Extension("png"),
+                                       CompressedImageFormats::NONE, true, sampler,
+                                       RenderAssetUsages::RENDER_WORLD)
+        .map_err(|error| warn!("DEX_HUD cannot read {file:?}: {error}")).ok()?;
+    if image.texture_descriptor.format != TextureFormat::Rgba8UnormSrgb {
+        image = image.convert(TextureFormat::Rgba8UnormSrgb)?;
+    }
+    let size = image.texture_descriptor.size;
+    let mut data = image.data.take()?;
+    fill_holes(&mut data, white);
+    let levels = shrink(&mut data, size.width as usize, size.height as usize);
+    image.data = Some(data);
+    image.texture_descriptor.mip_level_count = levels;
+    Some(image)
+}
+
+/// See-through pixels still have a colour, and it shines through at the edges.
+fn fill_holes(data: &mut [u8], white: bool) {
+    let mut sum = [0u64; 4];
+    for pixel in data.chunks_exact(4) {
+        for channel in 0..3 {
+            sum[channel] += u64::from(pixel[channel]) * u64::from(pixel[3]);
+        }
+        sum[3] += u64::from(pixel[3]);
+    }
+    let usual = [0, 1, 2].map(|channel| {
+        if white { 255 } else { sum[channel].checked_div(sum[3]).unwrap_or(0) as u8 }
+    });
+    for pixel in data.chunks_exact_mut(4).filter(|pixel| pixel[3] == 0) {
+        pixel[..3].copy_from_slice(&usual);
+    }
+}
+
+/// Appends ever smaller copies, each the average of the one before, weighted by how solid the
+/// pixels are. Answers how many sizes there are.
+fn shrink(data: &mut Vec<u8>, mut width: usize, mut height: usize) -> u32 {
+    let (mut start, mut levels) = (0, 1);
+    while width > 1 || height > 1 {
+        let (wide, high) = ((width / 2).max(1), (height / 2).max(1));
+        let mut level = Vec::with_capacity(wide * high * 4);
+        let source = &data[start..];
+        for y in 0..high {
+            for x in 0..wide {
+                let (mut color, mut solid) = ([0u32; 3], 0u32);
+                for (dx, dy) in [(0, 0), (1, 0), (0, 1), (1, 1)] {
+                    let at = ((y * 2 + dy).min(height - 1) * width + (x * 2 + dx).min(width - 1)) * 4;
+                    let alpha = u32::from(source[at + 3]);
+                    for channel in 0..3 {
+                        // A little weight for empty pixels keeps the colour of the edge.
+                        color[channel] += u32::from(source[at + channel]) * (alpha * 64 + 1);
+                    }
+                    solid += alpha;
+                }
+                level.extend(color.map(|sum| (sum / (solid * 64 + 4)) as u8));
+                level.push((solid / 4) as u8);
+            }
+        }
+        start += width * height * 4;
+        (width, height) = (wide, high);
+        data.extend(level);
+        levels += 1;
+    }
+    levels
+}
+
+// ---------------------------------------------------------------------------
+// Letters
+// ---------------------------------------------------------------------------
+
+/// How wide every letter of a font is. The host places and cuts words before they are drawn.
+#[derive(Clone, Debug)]
+pub struct Letters {
+    pub font: Handle<Font>,
+    data: Option<Vec<u8>>,
+    /// All in parts of the letter size.
+    /// Asked for every letter of every frame: this map is several times as fast as the usual one.
+    widths: bevy::platform::collections::HashMap<char, f32>,
+    usual: f32,
+    pub ascent: f32,
+    pub descent: f32,
+    pub capital: f32,
+    /// How words were made to fit: the same words stand on the screen for many frames.
+    fits: Arc<Mutex<HashMap<u64, Fitted>>>,
+}
+
+/// So many answers are kept; then it begins anew, because some words change all the time.
+const MOST_FITS: usize = 1000;
+
+/// Stands for the "-" at the end of a line while a text is laid out: a word that is parted there.
+const PARTED: &str = "\u{ad}";
+
+/// How words were made to fit: on which lines, how large, how far apart, and whether a part is missing.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Fitted {
+    pub lines: Vec<String>,
+    pub size: f32,
+    pub spacing: f32,
+    pub cut: bool,
+}
+
+impl Letters {
+    /// The letters that every Bevy program has.
+    fn usual() -> Letters {
+        Letters {
+            font: Handle::default(),
+            data: None,
+            widths: default(),
+            fits: default(),
+            usual: 0.6,
+            ascent: 0.935,
+            descent: 0.265,
+            capital: 0.689,
+        }
+    }
+
+    /// Reads the tables of a TrueType or OpenType font; `None` when it is something else.
+    fn read(data: Vec<u8>) -> Option<Letters> {
+        let short = |at: usize| Some(u16::from_be_bytes([*data.get(at)?, *data.get(at + 1)?]));
+        let signed = |at: usize| Some(f32::from(short(at)? as i16));
+        let long = |at: usize| Some(u32::from(short(at)?) << 16 | u32::from(short(at + 2)?));
+        let table = |name: &[u8; 4]| {
+            (0..usize::from(short(4)?)).map(|number| 12 + number * 16)
+                .find(|at| data.get(*at..at + 4) == Some(name))
+                .and_then(|at| Some(long(at + 8)? as usize))
+        };
+        let (head, across, metrics) = (table(b"head")?, table(b"hhea")?, table(b"hmtx")?);
+        let unit = f32::from(short(head + 18)?).max(1.0);
+        let counted = usize::from(short(across + 34)?).max(1);
+        let width = |glyph: u32| {
+            Some(f32::from(short(metrics + (glyph as usize).min(counted - 1) * 4)?) / unit)
+        };
+        let map = table(b"cmap")?;
+        let mut widths = bevy::platform::collections::HashMap::default();
+        let mut figures: Vec<(char, u16)> = Vec::new();
+        for number in 0..usize::from(short(map + 2)?) {
+            let at = map + long(map + 4 + number * 8 + 4)? as usize;
+            match short(at)? {
+                4 => {
+                    let count = usize::from(short(at + 6)?) / 2;
+                    for part in 0..count {
+                        let field = |row: usize| short(at + 14 + row * count * 2 + part * 2);
+                        let (last, first) = (field(0)?, short(at + 16 + count * 2 + part * 2)?);
+                        let shift = short(at + 16 + count * 4 + part * 2)?;
+                        let place = at + 16 + count * 6 + part * 2;
+                        let offset = short(place)?;
+                        for code in first..=last.min(0xFFFE) {
+                            let glyph = if offset == 0 {
+                                code.wrapping_add(shift)
+                            } else {
+                                let found = place + usize::from(offset)
+                                    + usize::from(code - first) * 2;
+                                match short(found) {
+                                    None | Some(0) => continue,
+                                    Some(glyph) => glyph.wrapping_add(shift),
+                                }
+                            };
+                            if let (Some(letter), Some(width), true) =
+                                (char::from_u32(u32::from(code)), width(u32::from(glyph)), glyph > 0) {
+                                widths.insert(letter, width);
+                                if letter.is_ascii_digit() {
+                                    figures.push((letter, glyph));
+                                }
+                            }
+                        }
+                    }
+                }
+                12 => {
+                    for group in 0..long(at + 12)?.min(20_000) as usize {
+                        let place = at + 16 + group * 12;
+                        let (first, last) = (long(place)?, long(place + 4)?);
+                        for code in first..=last.min(first.saturating_add(70_000)) {
+                            if let (Some(letter), Some(width)) = (
+                                char::from_u32(code), width(long(place + 8)? + code - first)) {
+                                widths.insert(letter, width);
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        // The host asks for even figures, so they are measured as they will be drawn.
+        if let Some(rules) = table(b"GSUB") {
+            for (letter, glyph) in figures {
+                let even = even_figure(&data, rules, glyph).and_then(|even| width(u32::from(even)));
+                if let Some(width) = even {
+                    widths.insert(letter, width);
+                }
+            }
+        }
+        let (ascent, descent) = (signed(across + 4)? / unit, -signed(across + 6)? / unit);
+        let capital = table(b"OS/2")
+            .filter(|at| short(*at).is_some_and(|version| version >= 2))
+            .and_then(|at| signed(at + 88)).map(|height| height / unit)
+            .filter(|height| (0.3..1.2).contains(height)).unwrap_or(ascent * 0.8);
+        let usual = widths.get(&'n').copied().unwrap_or(0.55);
+        Some(Letters {
+            font: Handle::default(),
+            widths,
+            usual,
+            ascent,
+            descent,
+            capital,
+            fits: default(),
+            data: Some(data),
+        })
+    }
+
+    /// The font has a picture for this letter. The letters of every Bevy program are plain ones.
+    pub fn has(&self, letter: char) -> bool {
+        letter.is_whitespace() || if self.widths.is_empty() { letter.is_ascii() }
+                                  else { self.widths.contains_key(&letter) }
+    }
+
+    /// How wide a text is with letters of this size and so much extra room after each.
+    pub fn width(&self, text: &str, size: f32, spacing: f32) -> f32 {
+        text.chars().map(|letter| {
+            self.widths.get(&letter).copied().unwrap_or(self.usual) * size + spacing
+        }).sum()
+    }
+
+    /// The text, or its beginning with "..." when it is wider than the room it has.
+    pub fn cut(&self, text: &str, size: f32, spacing: f32, room: f32) -> (String, bool) {
+        if self.width(text, size, spacing) <= room {
+            return (text.to_string(), false);
+        }
+        let dots = self.width("...", size, spacing);
+        let mut end = 0;
+        let mut used = 0.0;
+        for (at, letter) in text.char_indices() {
+            used += self.width(letter.encode_utf8(&mut [0; 4]), size, spacing);
+            if used + dots > room {
+                break;
+            }
+            end = at + letter.len_utf8();
+        }
+        (format!("{}...", text[..end].trim_end()), true)
+    }
+
+    /// Breaks a text into lines between words. What does not fit in the last line is cut.
+    pub fn lines(&self, text: &str, size: f32, room: f32, most: usize) -> (Vec<String>, bool) {
+        self.spaced_lines(text, size, 0.0, room, most, false)
+    }
+
+    /// `apart`: a word that is longer than a line goes on in the next one.
+    fn spaced_lines(&self, text: &str, size: f32, spacing: f32, room: f32, most: usize, apart: bool)
+        -> (Vec<String>, bool) {
+        let mut lines: Vec<String> = Vec::new();
+        for paragraph in text.lines() {
+            let (mut line, mut used) = (String::new(), 0.0);
+            let space = self.width(" ", size, spacing);
+            for word in paragraph.split_whitespace() {
+                let mut word = word;
+                let mut wide = self.width(word, size, spacing);
+                while apart && wide > room {
+                    // Its beginning may still stand on the line that is there.
+                    let free = if line.is_empty() { room } else { room - used - space };
+                    let Some((at, sign)) = self.parting(word, size, spacing, free) else {
+                        if line.is_empty() {
+                            break;
+                        }
+                        lines.push(std::mem::take(&mut line));
+                        continue;
+                    };
+                    let gap = if line.is_empty() { "" } else { " " };
+                    lines.push(format!("{}{gap}{}{sign}", std::mem::take(&mut line), &word[..at]));
+                    word = &word[at..];
+                    wide = self.width(word, size, spacing);
+                }
+                if line.is_empty() {
+                    (line, used) = (word.to_string(), wide);
+                } else if used + space + wide <= room {
+                    line.push(' ');
+                    line.push_str(word);
+                    used += space + wide;
+                } else {
+                    lines.push(std::mem::replace(&mut line, word.to_string()));
+                    used = wide;
+                }
+            }
+            lines.push(line);
+        }
+        let most = most.max(1);
+        if lines.len() > most {
+            // Words that were parted for nothing are whole again.
+            let rest = lines.split_off(most - 1).join(" ").replace(&format!("{PARTED} "), "");
+            lines.push(rest);
+        }
+        let mut any = false;
+        for line in &mut lines {
+            *line = line.replace(PARTED, "-");
+            let (shown, cut) = self.cut(line, size, spacing, room);
+            (*line, any) = (shown, any || cut);
+        }
+        (lines, any)
+    }
+
+    /// Where a word that is too long for its line can go on in the next one, and the sign that stands there:
+    /// behind a "-" or "/" in it, else before the consonants that a syllable begins with ("rand-streifen").
+    fn parting(&self, word: &str, size: f32, spacing: f32, room: f32) -> Option<(usize, &'static str)> {
+        const TOGETHER: [&str; 27] = ["schl", "schm", "schn", "schr", "schw", "sch", "str", "spr", "spl", "st", "sp",
+            "tr", "dr", "pr", "br", "kr", "gr", "fr", "bl", "pl", "kl", "gl", "fl", "ch", "ck", "ph", "th"];
+        let vowel = |letter: char| "aeiouyäöüáàâéèêíìîóòôúùûåæø".contains(letter);
+        let letters: Vec<(usize, char)> = word.char_indices().collect();
+        let small: Vec<char> = letters.iter().map(|(_, letter)| letter.to_lowercase().next().unwrap_or(' ')).collect();
+        let low = |number: usize| small[number];
+        // How many consonants a syllable that begins there has before its vowel; 0: none begins there.
+        let begins = |at: usize| {
+            let all = TOGETHER.iter().filter(|sound| {
+                at + sound.len() <= small.len() && sound.chars().zip(&small[at..]).all(|(one, other)| one == *other)
+            }).map(|sound| sound.len()).max().unwrap_or(1);
+            let after = small.get(at + all).is_some_and(|letter| vowel(*letter));
+            if after && !vowel(small[at]) { all } else { 0 }
+        };
+        let (mut used, mut best, mut good) = (0.0, None, false);
+        for number in 1..letters.len().saturating_sub(1) {
+            used += self.width(letters[number - 1].1.encode_utf8(&mut [0; 4]), size, spacing);
+            if used > room {
+                break;
+            }
+            let before = low(number - 1);
+            if matches!(before, '-' | '/' | '_') && number > 1 {
+                (best, good) = (Some((letters[number].0, "")), used > room * 0.4);
+            } else if !good && number > 2 && number + 3 <= letters.len()
+                && (number - 3..number + 3).all(|at| letters[at].1.is_alphabetic())
+                && begins(number) > 0 && !(1..=3).any(|back| begins(number - back) > back)
+                && used + self.width("-", size, spacing) <= room {
+                best = Some((letters[number].0, PARTED));
+            }
+        }
+        best
+    }
+
+    /// Words as whole as this room allows. `sizes`: the wished size and the smaller ones that can still be
+    /// read. Every size is tried on `counts[0]` lines, then on `counts[1]`, then with a long word in two parts,
+    /// and only what fits in no way is cut. Smaller letters also stand closer together where they were set apart.
+    pub fn fit(&self, text: &str, sizes: &[f32], spacing: f32, room: f32, counts: &[usize]) -> Fitted {
+        let mut key = DefaultHasher::new();
+        (text, counts, room.to_bits(), spacing.to_bits()).hash(&mut key);
+        sizes.iter().for_each(|size| size.to_bits().hash(&mut key));
+        let key = key.finish();
+        let Ok(mut fits) = self.fits.lock() else { return self.fit_anew(text, sizes, spacing, room, counts); };
+        if let Some(fitted) = fits.get(&key) {
+            return fitted.clone();
+        }
+        if fits.len() >= MOST_FITS {
+            fits.clear();
+        }
+        let fitted = self.fit_anew(text, sizes, spacing, room, counts);
+        fits.insert(key, fitted.clone());
+        fitted
+    }
+
+    fn fit_anew(&self, text: &str, sizes: &[f32], spacing: f32, room: f32, counts: &[usize]) -> Fitted {
+        // Letters are only counted once: what all of them take at a size says at once whether it is worth to try it.
+        let (all, letters) = (self.width(text, 1.0, 0.0), text.chars().count() as f32);
+        let space = self.width(" ", 1.0, 0.0);
+        let mut last = None;
+        let more = counts.iter().copied().max().filter(|most| *most > 1);
+        let ways = counts.iter().map(|most| ((*most).max(1), false)).chain(more.map(|most| (most, true)));
+        for (most, apart) in ways {
+            for (step, size) in sizes.iter().enumerate() {
+                for spacing in [spacing, spacing * 0.3].into_iter().skip(usize::from(step > 0))
+                    .take(if spacing > 0.0 { 2 } else { 1 }) {
+                    last = Some((*size, spacing, most, apart));
+                    let between = (most - 1) as f32 * (space * size + spacing);
+                    if all * size + spacing * letters - between > room * most as f32 {
+                        continue;
+                    }
+                    let (lines, cut) = if most == 1 && !text.contains('\n') {
+                        (vec![text.to_string()], false)
+                    } else {
+                        self.spaced_lines(text, *size, spacing, room, most, apart)
+                    };
+                    if !cut {
+                        return Fitted { lines, size: *size, spacing, cut };
+                    }
+                }
+            }
+        }
+        let Some((size, spacing, most, apart)) = last else { return Fitted::default(); };
+        let (lines, cut) = self.spaced_lines(text, size, spacing, room, most, apart);
+        Fitted { lines, size, spacing, cut }
+    }
+
+    /// From the top of a line of letters to the middle of its capital letters, in parts of the size.
+    pub fn middle(&self) -> f32 {
+        (LINE - self.ascent - self.descent) / 2.0 + self.ascent - self.capital / 2.0
+    }
+}
+
+/// Many fonts have two kinds of figures. This is the glyph of the one that stands straight and is
+/// as wide as all others ("lnum" and "tnum"), or the same glyph when there is only one kind.
+fn even_figure(data: &[u8], rules: usize, glyph: u16) -> Option<u16> {
+    let short = |at: usize| {
+        Some(usize::from(u16::from_be_bytes([*data.get(at)?, *data.get(at + 1)?])))
+    };
+    let (features, lookups) = (rules + short(rules + 6)?, rules + short(rules + 8)?);
+    let mut wanted = BTreeSet::new();
+    for number in 0..short(features)? {
+        let record = features + 2 + number * 6;
+        if matches!(data.get(record..record + 4)?, b"lnum" | b"tnum") {
+            let feature = features + short(record + 4)?;
+            for place in 0..short(feature + 2)? {
+                wanted.insert(short(feature + 4 + place * 2)?);
+            }
+        }
+    }
+    let mut now = usize::from(glyph);
+    for number in wanted {
+        let lookup = lookups + short(lookups + 2 + number * 2)?;
+        for part in 0..short(lookup + 4)? {
+            let (mut kind, mut table) = (short(lookup)?, lookup + short(lookup + 6 + part * 2)?);
+            if kind == 7 {
+                (kind, table) = (short(table + 2)?,
+                                 table + ((short(table + 4)? << 16) | short(table + 6)?));
+            }
+            if kind != 1 {
+                continue; // not one glyph for another
+            }
+            let covered = table + short(table + 2)?;
+            let place = (0..short(covered + 2)?).find_map(|entry| {
+                if short(covered)? == 1 {
+                    return (short(covered + 4 + entry * 2)? == now).then_some(entry);
+                }
+                let range = covered + 4 + entry * 6;
+                let (first, last) = (short(range)?, short(range + 2)?);
+                let from = short(range + 4)?;
+                (first..=last).contains(&now).then(|| from + now - first)
+            });
+            if let Some(place) = place {
+                now = if short(table)? == 1 {
+                    (now + short(table + 4)?) & 0xFFFF
+                } else {
+                    short(table + 6 + place * 2)?
+                };
+                break;
+            }
+        }
+    }
+    u16::try_from(now).ok()
+}
+
+// ---------------------------------------------------------------------------
+// The shader
+// ---------------------------------------------------------------------------
+
+/// What the shader draws; the numbers are those in SHADER.
+#[derive(Clone, Copy, Debug, PartialEq)]
+#[repr(u32)]
+pub enum Draw {
+    /// The picture with fixed corners. p = borders, q = size of the file, scale, how much of b
+    /// shines on it from above.
+    Plate = 0,
+    /// p = value, trail, slant, radius. q = cuts at, cuts at, glow, number of even parts.
+    /// a = bar, b = back, c = trail.
+    Bar = 1,
+    /// The dark part of a clock over a picture. p = how much is left.
+    Sweep = 2,
+    /// A plate with cut corners, or with round ones. p = the cuts, q = border, 0, radius.
+    /// a = inside, b = border.
+    Chamfer = 3,
+    /// Standing on a point. q = border. a = inside, b = border.
+    Hexagon = 4,
+    /// p = middle, radius, thickness. a = line, b = inside. q.y, q.w: see `on_map`.
+    Ring = 5,
+    /// p = from, to. q = thickness, shape of the map, 1 for ends that are cut off, its corners.
+    Stroke = 6,
+    /// Pointing right, turned by p.x.
+    Triangle = 7,
+    Chevron = 8,
+    /// p = gap, length, thickness, dot. a = line, b = outline.
+    Cross = 10,
+    /// Light at one end, dark at the other. p = from, to, 1 for across, 1 for soft at both ends.
+    Fade = 11,
+    /// What somebody on a map looks at. p = place, direction, half its width; q = how far, and
+    /// the shape of the map as in `on_map`.
+    Cone = 12,
+}
+
+/// One drawing. Lengths are design pixels; `r` = kind, real pixels per design pixel.
+#[derive(Asset, AsBindGroup, TypePath, Clone, Debug, PartialEq)]
+pub struct Strokes {
+    #[uniform(0)]
+    pub a: Vec4,
+    #[uniform(0)]
+    pub b: Vec4,
+    #[uniform(0)]
+    pub c: Vec4,
+    #[uniform(0)]
+    pub p: Vec4,
+    #[uniform(0)]
+    pub q: Vec4,
+    #[uniform(0)]
+    pub r: Vec4,
+    #[texture(1)]
+    #[sampler(2)]
+    pub picture: Handle<Image>,
+}
+
+impl Strokes {
+    pub fn new(draw: Draw, a: Srgba) -> Self {
+        Strokes {
+            a: a.to_linear_vec(),
+            b: Vec4::ZERO,
+            c: Vec4::ZERO,
+            p: Vec4::ZERO,
+            q: Vec4::ZERO,
+            r: Vec4::new(draw as u32 as f32, 1.0, 0.0, 0.0),
+            picture: Handle::default(),
+        }
+    }
+    pub fn second(mut self, color: Srgba) -> Self {
+        self.b = color.to_linear_vec();
+        self
+    }
+    pub fn third(mut self, color: Srgba) -> Self {
+        self.c = color.to_linear_vec();
+        self
+    }
+    pub fn p(mut self, x: f32, y: f32, z: f32, w: f32) -> Self {
+        self.p = Vec4::new(x, y, z, w);
+        self
+    }
+    pub fn q(mut self, x: f32, y: f32, z: f32, w: f32) -> Self {
+        self.q = Vec4::new(x, y, z, w);
+        self
+    }
+    pub fn picture(mut self, image: &Handle<Image>) -> Self {
+        self.picture = image.clone();
+        self
+    }
+    /// Everything fainter by the same part.
+    pub fn faded(mut self, part: f32) -> Self {
+        for color in [&mut self.a, &mut self.b, &mut self.c] {
+            color.w *= part;
+        }
+        self
+    }
+}
+
+trait Linear {
+    fn to_linear_vec(self) -> Vec4;
+}
+
+impl Linear for Srgba {
+    fn to_linear_vec(self) -> Vec4 {
+        LinearRgba::from(self).to_vec4()
+    }
+}
+
+/// The screen mixes light, picture programs mix numbers: a dark plate that is 80 % solid in a
+/// drawing needs to be about 92 % solid here to look the same.
+pub fn solid(part: f32) -> f32 {
+    1.0 - (1.0 - part.clamp(0.0, 1.0)).powf(1.6)
+}
+
+const SHADER_HANDLE: Handle<Shader> = uuid_handle!("6b0c5b0e-6f0e-4b1b-9a53-9f1d2c7a4e11");
+
+impl UiMaterial for Strokes {
+    fn fragment_shader() -> ShaderRef {
+        ShaderRef::Handle(SHADER_HANDLE)
+    }
+}
+
+pub fn plugin(app: &mut App) {
+    let shader = Shader::from_wesl(SHADER, "dex_hud.wesl");
+    let _ = app.world_mut().resource_mut::<Assets<Shader>>().insert(SHADER_HANDLE.id(), shader);
+    app.add_plugins(UiMaterialPlugin::<Strokes>::default());
+}
+
+const SHADER: &str = r#"
+import bevy_ui_render::ui_vertex_output::UiVertexOutput;
+
+struct Strokes {
+    a: vec4<f32>,
+    b: vec4<f32>,
+    c: vec4<f32>,
+    p: vec4<f32>,
+    q: vec4<f32>,
+    r: vec4<f32>,
+}
+
+@group(1) @binding(0) var<uniform> s: Strokes;
+@group(1) @binding(1) var picture: texture_2d<f32>;
+@group(1) @binding(2) var picture_sampler: sampler;
+
+const TAU: f32 = 6.2831853;
+
+// How much of a pixel lies inside an edge that is this far away (in design pixels).
+fn cover(distance: f32) -> f32 {
+    return clamp(0.5 - distance * s.r.y, 0.0, 1.0);
+}
+
+fn over(top: vec4<f32>, under: vec4<f32>) -> vec4<f32> {
+    let alpha = top.a + under.a * (1.0 - top.a);
+    let color = top.rgb * top.a + under.rgb * under.a * (1.0 - top.a);
+    return vec4<f32>(color / max(alpha, 0.0001), alpha);
+}
+
+fn part(color: vec4<f32>, amount: f32) -> vec4<f32> {
+    return vec4<f32>(color.rgb, color.a * amount);
+}
+
+fn slice_axis(at: f32, size: f32, texels: f32, low: f32, high: f32, scale: f32) -> f32 {
+    if at < low * scale {
+        return at / scale;
+    }
+    if at > size - high * scale {
+        return texels - (size - at) / scale;
+    }
+    let inner = max(size - (low + high) * scale, 0.001);
+    return low + (at - low * scale) / inner * (texels - low - high);
+}
+
+fn plate(at: vec2<f32>, size: vec2<f32>) -> vec4<f32> {
+    let room = max(vec2<f32>(s.p.x + s.p.z, s.p.y + s.p.w) * s.q.z, vec2<f32>(0.001));
+    let scale = s.q.z * min(1.0, min(size.x / room.x, size.y / room.y));
+    let texel = vec2<f32>(
+        slice_axis(at.x, size.x, s.q.x, s.p.x, s.p.z, scale),
+        slice_axis(at.y, size.y, s.q.y, s.p.y, s.p.w, scale));
+    let level = max(0.0, -log2(scale * s.r.y) - 0.3);
+    let found = textureSampleLevel(picture, picture_sampler, texel / s.q.xy, level);
+    let light = s.q.w * (1.0 - smoothstep(0.0, 1.0, at.y / min(size.y, 240.0)));
+    return found * mix(s.a, s.b, light);
+}
+
+fn box(at: vec2<f32>, half: vec2<f32>, radius: f32) -> f32 {
+    let q = abs(at) - half + radius;
+    return length(max(q, vec2<f32>(0.0))) + min(max(q.x, q.y), 0.0) - radius;
+}
+
+fn bar(at: vec2<f32>, size: vec2<f32>) -> vec4<f32> {
+    let slant = s.p.z * at.y / size.y;
+    var shape = cover(at.x - size.x + slant);
+    if s.p.w > 0.0 {
+        shape = cover(box(at - size * 0.5, size * 0.5, min(s.p.w, size.y * 0.5)));
+    }
+    let light = 1.07 - 0.16 * at.y / size.y;
+    var color = s.b;
+    if s.p.y > s.p.x {
+        color = over(part(s.c, cover(at.x - s.p.y * size.x + slant)), color);
+    }
+    if s.p.x > 0.0 {
+        var filled = vec4<f32>(mix(s.a.rgb * light, vec3<f32>(1.0), s.q.z), s.a.a);
+        let end = at.x - s.p.x * size.x + slant;
+        if s.p.x < 0.995 && s.p.w <= 0.0 {
+            // The end of the bar is what the eye looks for.
+            filled = vec4<f32>(mix(filled.rgb, vec3<f32>(1.0), 0.5 * cover(-end - 2.5)), filled.a);
+        }
+        if s.q.w > 1.0 {
+            let step = size.x / s.q.w;
+            let near = round((at.x + slant) / step);
+            let line = select(0.0, cover(abs(at.x + slant - near * step) - 1.0), near > 0.5 && near < s.q.w - 0.5);
+            filled = vec4<f32>(filled.rgb * (1.0 - 0.5 * line), filled.a);
+        }
+        color = over(part(filled, cover(end)), color);
+    }
+    for (var i = 0; i < 2; i++) {
+        let cut = s.q[i];
+        if cut > 0.0 {
+            let line = cover(abs(at.x - cut * size.x + slant) - 1.5);
+            color = vec4<f32>(color.rgb * (1.0 - 0.85 * line), max(color.a, line * 0.9));
+        }
+    }
+    return part(color, shape);
+}
+
+fn sweep(at: vec2<f32>, size: vec2<f32>, uv: vec2<f32>) -> vec4<f32> {
+    let mask = textureSampleLevel(picture, picture_sampler, uv, 1.0).a;
+    let from_middle = at - size * 0.5;
+    let turn = fract(atan2(from_middle.x, -from_middle.y) / TAU + 1.0);
+    let far = max(length(from_middle), 1.0) * TAU;
+    let dark = cover((1.0 - s.p.x - turn) * far) * min(1.0, cover((turn - 1.0) * far) * 2.0);
+    return part(s.a, mask * dark);
+}
+
+fn bordered(distance: f32) -> vec4<f32> {
+    let rim = part(s.b, cover(distance) * cover(-(distance + s.q.x)));
+    return over(rim, part(s.a, cover(distance)));
+}
+
+fn chamfer(at: vec2<f32>, size: vec2<f32>) -> vec4<f32> {
+    if s.q.z > 0.0 {
+        let half = size * 0.5;
+        return bordered(box(at - half, half, min(s.q.z, min(half.x, half.y))));
+    }
+    let far = size - at;
+    var d = max(max(-at.x, -at.y), max(-far.x, -far.y));
+    d = max(d, (s.p.x - at.x - at.y) * 0.7071);
+    d = max(d, (s.p.y - far.x - at.y) * 0.7071);
+    d = max(d, (s.p.z - far.x - far.y) * 0.7071);
+    d = max(d, (s.p.w - at.x - far.y) * 0.7071);
+    return bordered(d);
+}
+
+fn hexagon(at: vec2<f32>, size: vec2<f32>) -> vec4<f32> {
+    let half = size * 0.5;
+    let q = abs(at - half);
+    let across = normalize(vec2<f32>(half.y * 0.5, half.x));
+    return bordered(max(q.x - half.x, dot(q - vec2<f32>(0.0, half.y), across)));
+}
+
+// Nothing is drawn outside of a map. q.y = 1: it is round; else q.w = how much of its corners
+// is cut away, clockwise from the top left, 6 bits for each.
+fn on_map(at: vec2<f32>, size: vec2<f32>) -> f32 {
+    if s.q.y > 0.5 {
+        return cover(length(at - size * 0.5) - size.x * 0.5);
+    }
+    let cut = vec4<f32>((vec4<u32>(u32(s.q.w)) >> vec4<u32>(0u, 6u, 12u, 18u)) & vec4<u32>(63u));
+    let far = size - at;
+    let d = max(max(cut.x - at.x - at.y, cut.y - far.x - at.y),
+                max(cut.z - far.x - far.y, cut.w - at.x - far.y));
+    return cover(d * 0.7071);
+}
+
+fn segment(at: vec2<f32>, a: vec2<f32>, b: vec2<f32>) -> f32 {
+    let along = b - a;
+    let t = clamp(dot(at - a, along) / max(dot(along, along), 0.0001), 0.0, 1.0);
+    return length(at - a - along * t);
+}
+
+fn turned(at: vec2<f32>, angle: f32) -> vec2<f32> {
+    let c = cos(angle);
+    let d = sin(angle);
+    return vec2<f32>(at.x * c + at.y * d, at.y * c - at.x * d);
+}
+
+@fragment
+fn fragment(in: UiVertexOutput) -> @location(0) vec4<f32> {
+    let size = in.size / s.r.y;
+    let at = in.uv * size;
+    let middle = at - size * 0.5;
+    switch u32(s.r.x + 0.5) {
+        case 0u: { return plate(at, size); }
+        case 1u: { return bar(at, size); }
+        case 2u: { return sweep(at, size, in.uv); }
+        case 3u: { return chamfer(at, size); }
+        case 4u: { return hexagon(at, size); }
+        case 5u: {
+            let d = length(at - s.p.xy) - s.p.z;
+            let line = part(s.a, cover(abs(d + s.p.w * 0.5) - s.p.w * 0.5));
+            return part(over(line, part(s.b, cover(d))), on_map(at, size));
+        }
+        case 6u: {
+            var d = segment(at, s.p.xy, s.p.zw) - s.q.x * 0.5;
+            if s.q.z > 0.5 {
+                let along = s.p.zw - s.p.xy;
+                let long = max(length(along), 0.0001);
+                let from_middle = at - (s.p.xy + s.p.zw) * 0.5;
+                let q = vec2<f32>(dot(from_middle, along), from_middle.x * along.y - from_middle.y * along.x);
+                d = box(q / long, vec2<f32>(long, s.q.x) * 0.5, 0.0);
+            }
+            return part(s.a, cover(d) * on_map(at, size));
+        }
+        case 7u: {
+            let q = turned(middle, s.p.x);
+            let half = min(size.x, size.y) * 0.5;
+            let side = dot(vec2<f32>(q.x, abs(q.y)) - vec2<f32>(half * 0.8, 0.0),
+                           normalize(vec2<f32>(0.62, 1.0)));
+            return part(s.a, cover(max(side, -q.x - half * 0.62)));
+        }
+        case 8u: {
+            let q = turned(middle, s.p.x);
+            let half = min(size.x, size.y) * 0.5;
+            let d = segment(vec2<f32>(q.x, abs(q.y)), vec2<f32>(half * 0.45, 0.0),
+                            vec2<f32>(-half * 0.35, half * 0.75));
+            return part(s.a, cover(d - half * 0.17));
+        }
+        case 10u: {
+            let q = abs(middle);
+            let bars = min(box(vec2<f32>(q.x - s.p.x - s.p.y * 0.5, q.y), vec2<f32>(s.p.y, s.p.z) * 0.5, 0.0),
+                           box(vec2<f32>(q.x, q.y - s.p.x - s.p.y * 0.5), vec2<f32>(s.p.z, s.p.y) * 0.5, 0.0));
+            let d = min(select(1000.0, bars, s.p.y > 0.0), length(middle) - s.p.w);
+            return over(part(s.a, cover(d)), part(s.b, cover(d - 1.5)));
+        }
+        case 12u: {
+            let away = at - s.p.xy;
+            let far = length(away);
+            let q = turned(away, s.p.z);
+            let aside = (abs(atan2(q.y, q.x)) - s.p.w) * max(far, 0.001);
+            let light = clamp(1.0 - far / s.q.x, 0.0, 1.0);
+            return part(s.a, cover(aside) * light * on_map(at, size));
+        }
+        default: {
+            let way = select(in.uv.y, in.uv.x, s.p.z > 0.5);
+            if s.p.w > 0.5 {
+                let ends = smoothstep(0.0, 0.32, way) * smoothstep(0.0, 0.32, 1.0 - way);
+                return part(s.a, 1.0 - pow(1.0 - s.p.x * ends, 2.2));
+            }
+            // Eyes see even steps when the light itself falls along a curve.
+            return part(s.a, 1.0 - pow(1.0 - mix(s.p.x, s.p.y, smoothstep(0.0, 1.0, way)), 2.2));
+        }
+    }
+}
+"#;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A font with the letters "a" (half as wide as high) and " ", in the smallest form there is.
+    fn tiny_font() -> Vec<u8> {
+        let words = |numbers: &[u16]| -> Vec<u8> {
+            numbers.iter().flat_map(|number| number.to_be_bytes()).collect()
+        };
+        let mut head = vec![0; 54];
+        head[18..20].copy_from_slice(&1000u16.to_be_bytes());
+        let mut across = vec![0; 36];
+        across[4..6].copy_from_slice(&800i16.to_be_bytes());
+        across[6..8].copy_from_slice(&(-200i16).to_be_bytes());
+        across[34..36].copy_from_slice(&3u16.to_be_bytes());
+        let metrics = words(&[0, 0, 500, 0, 250, 0]);
+        let mut map = words(&[0, 1, 3, 1, 0, 12, 4, 40, 0, 6, 0, 0, 0]);
+        map.extend(words(&[32, 97, 0xFFFF, 0, 32, 97, 0xFFFF]));
+        map.extend(words(&[2u16.wrapping_sub(32), 1u16.wrapping_sub(97), 1, 0, 0, 0]));
+        let mut font = words(&[0, 1, 4, 0, 0, 0]);
+        let mut at = 12 + 4 * 16;
+        let tables = [(b"cmap", map), (b"head", head), (b"hhea", across), (b"hmtx", metrics)];
+        for (name, table) in &tables {
+            font.extend_from_slice(*name);
+            font.extend([0; 4]);
+            font.extend((at as u32).to_be_bytes());
+            font.extend((table.len() as u32).to_be_bytes());
+            at += table.len();
+        }
+        font.extend(tables.into_iter().flat_map(|(_, table)| table));
+        font
+    }
+
+    #[test]
+    fn measures_letters() {
+        let letters = Letters::read(tiny_font()).unwrap();
+        assert_eq!(letters.width("aa a", 10.0, 0.0), 17.5);
+        assert_eq!(letters.width("aa", 10.0, 1.0), 12.0);
+        assert_eq!((letters.ascent, letters.descent), (0.8, 0.2));
+        assert!(Letters::read(b"nonsense".to_vec()).is_none());
+        assert!(Letters::read(Vec::new()).is_none());
+    }
+
+    #[test]
+    fn cuts_long_words_and_breaks_lines() {
+        let letters = Letters::usual();
+        assert_eq!(letters.cut("Tank", 10.0, 0.0, 24.5), ("Tank".into(), false));
+        assert_eq!(letters.cut("Main Battle Tank", 10.0, 0.0, 60.0), ("Main Ba...".into(), true));
+        assert_eq!(letters.cut("Tank", 10.0, 0.0, 1.0), ("...".into(), true));
+        let (lines, cut) = letters.lines("one two three", 10.0, 45.0, 3);
+        assert_eq!((lines, cut), (vec!["one two".to_string(), "three".to_string()], false));
+        let (lines, cut) = letters.lines("one two three four", 10.0, 45.0, 2);
+        assert_eq!((lines[1].as_str(), cut), ("thre...", true));
+    }
+
+    #[test]
+    fn words_become_smaller_and_break_before_they_are_cut() {
+        let letters = Letters::usual();
+        let fit = |text: &str, spacing: f32, room: f32, counts: &[usize]| {
+            letters.fit(text, &[20.0, 19.0, 18.0], spacing, room, counts)
+        };
+        let wide = |size: f32| letters.width("Control Tower", size, 0.0);
+        assert_eq!(fit("Control Tower", 0.0, wide(20.0) + 0.1, &[1]).size, 20.0);
+        let smaller = fit("Control Tower", 0.0, wide(18.0) + 0.1, &[1, 2]);
+        assert_eq!((smaller.size, smaller.lines.len(), smaller.cut), (18.0, 1, false));
+        // Letters that were set apart come closer before they become smaller.
+        let closer = fit("Control Tower", 2.0, wide(20.0) + 8.0, &[1]);
+        assert!(closer.size == 20.0 && closer.spacing < 1.0 && !closer.cut);
+        let two = fit("Control Tower", 0.0, wide(20.0) * 0.62, &[1, 2]);
+        assert_eq!((two.size, two.lines.join("|").as_str(), two.cut), (20.0, "Control|Tower", false));
+        let cut = fit("Control Tower", 0.0, wide(20.0) * 0.62, &[1]);
+        assert!(cut.cut && cut.size == 18.0 && cut.lines[0].ends_with("..."));
+    }
+
+    /// In every frame each name is asked for several times: what was found out once is remembered.
+    #[test]
+    fn the_same_words_are_only_fitted_once() {
+        let letters = Letters::usual();
+        let fit = |text: &str, room: f32| letters.fit(text, &[20.0, 18.0], 0.0, room, &[1, 2]);
+        let first = fit("Zuckerrübenversuchsfeld", 150.0);
+        for _ in 0..10 {
+            assert_eq!(fit("Zuckerrübenversuchsfeld", 150.0), first);
+        }
+        assert_eq!(letters.fits.lock().unwrap().len(), 1);
+        // Another room is another question, and words that change all the time do not fill the memory.
+        assert_ne!(fit("Zuckerrübenversuchsfeld", 1000.0), first);
+        for number in 0..3 * MOST_FITS {
+            fit(&number.to_string(), 5.0);
+        }
+        assert!(letters.fits.lock().unwrap().len() <= MOST_FITS);
+        assert_eq!(fit("Zuckerrübenversuchsfeld", 150.0), first);
+    }
+
+    #[test]
+    fn a_long_word_goes_on_in_the_next_line_before_it_is_cut() {
+        let letters = Letters::usual();
+        let fit = |text: &str, part: f32, counts: &[usize]| {
+            letters.fit(text, &[20.0, 18.0], 0.0, letters.width(text, 20.0, 0.0) * part, counts)
+        };
+        for (text, part, lines) in [
+            ("Zuckerrübenversuchsfeld", 0.7, "Zuckerrübenver-|suchsfeld"),
+            ("GEWÄCHSHAUSHEIZUNG", 0.7, "GEWÄCHSHAUS-|HEIZUNG"),
+            ("Kartoffelackergroßparzelle Nord", 0.65, "Kartoffelackergroß-|parzelle Nord"),
+            ("Nord-Ost-Kontrollturm", 0.6, "Nord-Ost-|Kontrollturm"),
+            ("Sonnenblumenrandstreifen", 0.8, "Sonnenblumenrand-|streifen"),
+        ] {
+            let fitted = fit(text, part, &[1, 2]);
+            assert_eq!((fitted.lines.join("|").as_str(), fitted.cut), (lines, false));
+            assert!(fitted.lines.iter().all(|line| letters.width(line, fitted.size, 0.0) <= letters.width(text, 20.0, 0.0) * part));
+        }
+        // Where words fit on whole lines they stay whole, one line never becomes two, and what is still too
+        // long is cut and told, on its last line.
+        assert_eq!(fit("Control Tower", 0.62, &[1, 2]).lines, ["Control", "Tower"]);
+        assert!(fit("Zuckerrübenversuchsfeld", 0.7, &[1]).cut);
+        let long = fit("Zuckerrübenversuchsfeld", 0.3, &[1, 2]);
+        assert!(long.cut && long.lines.len() == 2 && long.lines[1].ends_with("..."), "{long:?}");
+        for odd in ["", "-", "--------------------", "12345678901234567890", "ßßßßßßßßßßßßßßßß", "a/b/c/d/e/f/g/h/i/j/k"] {
+            for part in [0.0, 0.05, 0.3, 0.8] {
+                assert!(fit(odd, part, &[1, 2]).lines.len() <= 2, "{odd}");
+            }
+        }
+    }
+
+    #[test]
+    fn small_copies_keep_the_colour_of_the_edge() {
+        let mut data = vec![255, 0, 0, 255, 0, 0, 0, 0, 255, 0, 0, 255, 0, 0, 0, 0];
+        fill_holes(&mut data, false);
+        assert_eq!(shrink(&mut data, 2, 2), 2);
+        assert_eq!(data[16..], [255, 0, 0, 127]);
+    }
+
+    #[test]
+    fn without_a_theme_there_is_still_a_skin() {
+        let wishes = BTreeMap::from([("good".to_string(), "#00ff00".to_string()),
+                                     ("bad".to_string(), "reddish".to_string())]);
+        let skin = Skin::read(Path::new("no/such/folder"), &wishes);
+        assert_eq!(skin.color("good"), Srgba::GREEN);
+        assert_eq!(skin.color("bad"), Srgba::hex("#e5503f").unwrap());
+        assert_eq!(skin.color("nonsense"), skin.color("text"));
+        assert!(skin.icon("tank").is_none() && skin.part("panel").is_none());
+    }
+}

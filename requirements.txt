@@ -1,0 +1,15 @@
+# Cinti DEX server dependencies
+fastapi
+uvicorn
+pillow
+soundfile
+numpy
+zipstream-ng
+mcp
+jsonschema
+python-multipart
+websocket-client
+redis
+
+# optional local learned segmentation (U^2-Netp ONNX adapter)
+onnxruntime

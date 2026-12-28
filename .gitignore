@@ -1,0 +1,33 @@
+# Yours alone: keys, database, games, assets, logs
+/db/
+/projects/
+/kits/
+/systems/
+/templates/
+/cache/
+/vendor/
+/server/models/
+/server/logs/
+/server/cast_seen.json
+.env*
+*.log
+*.pem
+*.key
+watchdog.pause
+__pycache__/
+*.pyc
+target/
+
+# Assets never belong in here
+*.fbx
+*.glb
+*.gltf
+*.blend
+*.uasset
+*.umap
+*.unitypackage
+*.wav
+*.ogg
+*.mp3
+*.mp4
+*.zip

@@ -1,0 +1,833 @@
+//! Sky and light of a realistic game: photographed skies (src/surfaces.rs) that turn with the sun
+//! of `DexSky` and take on its colours, light from every part of that sky, a stronger sun,
+//! darkness in corners, smooth edges and the colours of a film.
+
+use super::*;
+use crate::surfaces::SKY_LIGHT;
+use bevy::anti_alias::contrast_adaptive_sharpening::ContrastAdaptiveSharpening;
+use bevy::anti_alias::taa::TemporalAntiAliasing;
+use bevy::camera::RenderTarget;
+use bevy::core_pipeline::prepass::{MotionVectorPrepass, NormalPrepass};
+use bevy::image::{ImageAddressMode, ImageArrayLayout, ImageLoaderSettings, ImageSampler, ImageSamplerDescriptor};
+use bevy::pbr::{ContactShadows, ScreenSpaceAmbientOcclusion, ScreenSpaceAmbientOcclusionQualityLevel};
+use bevy::render::camera::{MipBias, TemporalJitter};
+use bevy::render::render_resource::{TextureViewDescriptor, TextureViewDimension};
+use bevy::render::view::{ColorGrading, ColorGradingGlobal, ColorGradingSection};
+use std::collections::{HashMap, HashSet};
+use std::f32::consts::{PI, TAU};
+
+/// The sun against the one of a simple game: it is what draws the shadows.
+const SUN: f32 = 2.30;
+/// Light from all sides against the one of a simple game.
+const AROUND: f32 = 0.72;
+/// The film: how bright the whole picture is, how strong its colours are, how far light and dark lie
+/// apart, the grey in the middle that stays as it is, and how much brighter than it is the brightest
+/// is shown, so that snow in the sun and fire reach the white of the screen.
+const BRIGHT: f32 = 0.16;
+const COLORS: f32 = 0.98;
+const CONTRAST: f32 = 1.12;
+const PIVOT: f32 = 0.26;
+const PEAK: f32 = 1.35;
+/// How much bluer than the sun's rule the moon is, how dark the ground is that a full moon is made for,
+/// how bright fresh snow is, and how far the eye gets used to a brighter ground.
+const MOON: f32 = 0.75;
+const DARK_GROUND: f32 = 0.14;
+const WHITE_GROUND: Vec3 = Vec3::new(0.70, 0.76, 0.86);
+const EYE: f32 = 0.60;
+/// Metres that the small shadows reach which the large picture of all shadows misses.
+const TOUCH: f32 = 0.45;
+/// How much of the crispness comes back that the averaging of several pictures takes away.
+const CRISP: f32 = 0.60;
+/// A camera that draws into a picture at least this wide shows the game (a film, a photograph);
+/// a smaller one is a map in a corner.
+const WHOLE: u32 = 640;
+/// The pictures of dex_real_sky.jpg.
+const SKIES: usize = 5;
+/// They end this many degrees below the horizon.
+const BELOW: f32 = 2.0;
+const RANGE: f32 = 6.0;
+
+/// Whether a camera shows the game itself and not a small map in a corner.
+pub fn shows_all(target: Option<&RenderTarget>, images: &Assets<Image>) -> bool {
+    match target {
+        Some(RenderTarget::Image(picture)) => images.get(&picture.handle).is_some_and(|image| image.width() >= WHOLE),
+        _ => true,
+    }
+}
+
+/// Everything a camera gets besides what fits to every game.
+pub fn dress(camera: &mut EntityCommands, whole: bool) {
+    camera.insert(Tonemapping::AcesFitted);
+    // A game that has set its own grading keeps it.
+    camera.entry::<ColorGrading>().and_modify(|mut grading| {
+        let grading = &mut *grading;
+        if grading.global.exposure == 0.0 && grading.global.post_saturation == 1.0 {
+            // Shade is a part of the middle here (a range that begins below black). The engine's own
+            // `contrast` takes the same amount away from every dark tone and leaves black holes; a power
+            // makes them darker by a part of themselves, so one still sees what stands in the shade.
+            grading.global = ColorGradingGlobal { exposure: BRIGHT, post_saturation: COLORS, midtones_range: -1.0..0.62,
+                                                  ..grading.global.clone() };
+            for (section, peak) in [(&mut grading.shadows, 1.0), (&mut grading.midtones, 1.0), (&mut grading.highlights, PEAK)] {
+                let (gain, gamma) = film(peak);
+                *section = ColorGradingSection { gain, gamma, ..default() };
+            }
+        }
+    });
+    // A small map in a corner needs none of the rest.
+    if !whole {
+        return;
+    }
+    camera.insert((
+        // A tank a few hundred pixels long is full of gaps and edges thinner than a pixel. Drawn once
+        // they are rows of black dots, and no filter over one picture can tell what they were.
+        // So every picture is drawn a part of a pixel further on, and the last ones are averaged.
+        Msaa::Off,
+        TemporalAntiAliasing::default(),
+        // (Where it is grainy already, as in leaves, sharpening would only make black dots.)
+        ContrastAdaptiveSharpening { sharpening_strength: CRISP, denoise: true, ..default() },
+        ScreenSpaceAmbientOcclusion {
+            quality_level: ScreenSpaceAmbientOcclusionQualityLevel::Low,
+            radius: 1.6,
+            constant_object_thickness: 0.6,
+        },
+        // More steps cost much on every sunny pixel and look the same.
+        ContactShadows { linear_steps: 2, thickness: 0.35, length: TOUCH },
+    ));
+}
+
+/// A system that draws its things several times in every pixel sets `Msaa` at the camera: the ocean does. The averaging of
+/// pictures does not work beside that and would only leave the shaking of the picture, so it goes.
+pub fn one_smoothing(mut commands: Commands, cameras: Query<(Entity, &Msaa), (With<TemporalAntiAliasing>, Changed<Msaa>)>) {
+    for (camera, msaa) in &cameras {
+        if *msaa != Msaa::Off {
+            commands.entity(camera).remove::<(TemporalAntiAliasing, TemporalJitter, MipBias, MotionVectorPrepass,
+                                              ScreenSpaceAmbientOcclusion, NormalPrepass, ContrastAdaptiveSharpening,
+                                              // They look for one depth in every pixel: black dots on every wall.
+                                              ContactShadows)>();
+        }
+    }
+}
+
+/// Gain and gamma that give light * (light / PIVOT) ^ (CONTRAST - 1) * peak.
+fn film(peak: f32) -> (f32, f32) {
+    ((PIVOT.powf(1.0 - CONTRAST) * peak).powf(1.0 / CONTRAST), 1.0 / CONTRAST)
+}
+
+/// What the words of a map mean for a photograph. A desert has a sun that burns golden and stands
+/// a little lower, so that every house throws its shadow over the sand. "Low sun" alone is no
+/// evening: it is a day with long shadows. A cold day is clear and its shade is blue.
+pub fn settle(mut sky: DexSky, text: &str) -> DexSky {
+    let says = |words: &[&str]| words.iter().any(|word| text.contains(word));
+    let evening = says(&["sunset", "evening", "dusk", "golden hour", "twilight", "dawn", "sunrise", "night", "moon"]);
+    let low = says(&["low sun", "low winter sun", "low afternoon sun", "long shadow", "late afternoon"]);
+    if low && !evening && says(&["day", "noon", "clear", "blue", "winter", "bright"]) && sky.sun_lux > 8_000.0 {
+        sky = DexSky::day();
+        if says(&["clear"]) {
+            sky.clouds = 0.15;
+        }
+        if says(&["winter", "cold", "frost", "arctic"]) {
+            sky.top = Color::srgb(0.40, 0.52, 0.69);
+            sky.horizon = Color::srgb(0.80, 0.84, 0.89);
+            sky.sun = Color::srgb(1.0, 0.93, 0.82);
+            sky.sun_direction.y = 0.40;
+            sky.sun_lux = 7_200.0;
+        }
+    }
+    let hot = says(&["desert", "hot", "blazing", "scorching", "glaring", "harsh", "heat"]);
+    if hot && !evening && sky.sun_lux > 5_600.0 {
+        sky.sun = Color::srgb(1.0, 0.85, 0.66);
+        sky.sun_lux = 7_800.0;
+        sky.horizon = Color::srgb(0.90, 0.80, 0.64);
+        sky.sun_direction.y *= if low { 0.84 } else { 0.95 };
+    }
+    sky
+}
+
+/// The sun of a photograph is nearly white while it is high, and gold only when it is low. The moon
+/// (`night` = 1) is blue wherever it stands.
+pub fn sun_color(color: Color, direction: Vec3, night: f32) -> Color {
+    let color = color.to_linear().to_vec3();
+    let bright = Vec3::new(1.0, 0.95, 0.87) * color.max_element();
+    let high = part(0.45, 0.85, direction.normalize_or(Vec3::Y).y);
+    let now = color.lerp(bright, (0.10 + 0.45 * high) * (1.0 - night * MOON));
+    Color::linear_rgb(now.x, now.y, now.z)
+}
+
+/// 0 by day and at sunset, 1 when the sky itself is dark.
+pub fn night(sky: &DexSky) -> f32 {
+    1.0 - part(0.13, 0.36, sky.horizon.to_linear().to_vec3().max_element())
+}
+
+/// How much of the moon and of the night sky falls on this ground. The eye gets used to what is
+/// brightest: over dark earth there has to be much light, or nobody sees a tank. As much of it on snow
+/// or sand would be a grey day.
+pub fn moonlit(air: &DexAir) -> f32 {
+    let night = night(&air.sky);
+    if night <= 0.0 || !air.around.is_empty() {
+        return 1.0;
+    }
+    let bare = luma(air.tone).clamp(0.02, 1.0);
+    let ground = bare + (luma(WHITE_GROUND) - bare).max(0.0) * air.snow.clamp(0.0, 1.0);
+    let less = (DARK_GROUND / ground).min(1.0).powf(EYE);
+    1.0 + (less - 1.0) * night
+}
+
+pub fn sun_lux(lux: f32) -> f32 {
+    lux * SUN
+}
+
+/// For shaders of the host's own: as much light from all sides as everything else gets.
+pub fn around() -> f32 {
+    AROUND * 1.15
+}
+
+// ---------------------------------------------------------------------------
+// Pictures inside models
+// ---------------------------------------------------------------------------
+
+/// Pictures inside models that are the same in every pixel, and the one that is kept of each.
+#[derive(Resource, Default)]
+pub struct SamePictures {
+    first: HashMap<(u64, UVec2, TextureFormat), Handle<Image>>,
+    instead: HashMap<AssetId<Image>, Handle<Image>>,
+}
+
+/// Every surface that is a model's own one, or was made after it.
+pub trait OfModel: Asset {
+    fn own(&self) -> &StandardMaterial;
+    fn own_mut(&mut self) -> &mut StandardMaterial;
+
+    /// A picture it holds besides (wind.rs: the holes between the leaves).
+    fn more(&mut self) -> Option<&mut Option<Handle<Image>>> {
+        None
+    }
+}
+
+impl OfModel for StandardMaterial {
+    fn own(&self) -> &StandardMaterial {
+        self
+    }
+
+    fn own_mut(&mut self) -> &mut StandardMaterial {
+        self
+    }
+}
+
+impl SamePictures {
+    /// True when another model brought this picture already.
+    pub fn is_known(&mut self, id: AssetId<Image>, image: &Image, server: &AssetServer) -> bool {
+        let Some(data) = &image.data else { return false; };
+        let mut sum = 0xCBF2_9CE4_8422_2325u64;
+        for part in data.chunks_exact(8) {
+            let value = u64::from_le_bytes(part.try_into().unwrap_or_default());
+            sum = (sum ^ value).wrapping_mul(0x9E37_79B9_7F4A_7C15).rotate_left(23);
+        }
+        let key = (sum, image.size(), image.texture_descriptor.format);
+        if let Some(first) = self.first.get(&key) {
+            if first.id() != id {
+                self.instead.insert(id, first.clone());
+                return true;
+            }
+        } else if let Some(handle) = server.get_id_handle(id) {
+            self.first.insert(key, handle);
+        }
+        false
+    }
+}
+
+/// Surfaces take the picture that is kept; the others go when nobody holds them any more. They never
+/// reach the graphics card, so a surface that kept one would not be seen.
+pub fn share_pictures<Surface: OfModel>(same: Res<SamePictures>, mut news: MessageReader<AssetEvent<Surface>>,
+                                        mut surfaces: ResMut<Assets<Surface>>, mut known: Local<usize>) {
+    let fresh = news.read().any(|event| matches!(event, AssetEvent::Added { .. }));
+    if !fresh && *known == same.instead.len() {
+        return;
+    }
+    *known = same.instead.len();
+    let other = |picture: &Option<Handle<Image>>| picture.as_ref().and_then(|one| same.instead.get(&one.id()).cloned());
+    let found: Vec<_> = surfaces.iter()
+        .map(|(id, surface)| (id, surface.own()))
+        .map(|(id, surface)| (id, [&surface.base_color_texture, &surface.normal_map_texture, &surface.metallic_roughness_texture,
+                                   &surface.occlusion_texture, &surface.emissive_texture].map(other)))
+        .filter(|(_, others)| others.iter().any(Option::is_some)).collect();
+    for (id, [color, normal, rough, dark, glow]) in found {
+        let Some(mut whole) = surfaces.get_mut(id) else { continue; };
+        if let Some(held) = whole.more() {
+            let new = other(&*held);
+            if new.is_some() {
+                *held = new;
+            }
+        }
+        let surface = whole.own_mut();
+        for (own, new) in [(&mut surface.base_color_texture, color), (&mut surface.normal_map_texture, normal),
+                           (&mut surface.metallic_roughness_texture, rough), (&mut surface.occlusion_texture, dark),
+                           (&mut surface.emissive_texture, glow)] {
+            if new.is_some() {
+                *own = new;
+            }
+        }
+    }
+}
+
+/// Pictures for models are painted stronger than anything is outside: sandbags as orange as a fruit,
+/// autumn leaves like a signal. A photograph has no such thing but fire, and the lighter a thing is
+/// the paler it is. What is stronger than that on the whole loses most of what it has too much; its
+/// light and dark stay.
+pub fn calm_colors(image: &mut Image) {
+    if image.texture_descriptor.format != TextureFormat::Rgba8UnormSrgb {
+        return;
+    }
+    let Some(data) = &mut image.data else { return; };
+    let (mut chroma, mut light, mut count, mut holes, mut mean) = (0.0, 0.0, 0.0, 0.0, Vec3::ZERO);
+    for pixel in data.chunks_exact(4).step_by(7) {
+        if pixel[3] < 128 {
+            holes += 1.0;
+            continue;
+        }
+        let (low, high) = (pixel[0].min(pixel[1]).min(pixel[2]), pixel[0].max(pixel[1]).max(pixel[2]));
+        chroma += (high - low) as f32;
+        light += high as f32;
+        count += 1.0;
+        mean += Vec3::new(pixel[0] as f32, pixel[1] as f32, pixel[2] as f32);
+    }
+    let strong = chroma / f32::max(light, 1.0);
+    // Sacking, planks and dry leaves lie between red and yellow, and there nothing is as strong as a
+    // sign, a car or a flag may be: the sun of an evening makes it orange anyway.
+    let earthy = mean.x > mean.z && (0.25..0.82).contains(&((mean.y - mean.z) / (mean.x - mean.z)));
+    // Leaves shine through, which makes them stronger once more.
+    let (leaves, bright) = (holes > count * 0.15, ((light / f32::max(count, 1.0) - 60.0) / 90.0).clamp(0.0, 1.0));
+    let (most, rest) = match (leaves, earthy) {
+        (true, true) => (0.32, 0.12),
+        (true, false) => (0.38, 0.30),
+        (false, true) => (0.58 - 0.31 * bright, 0.15),
+        (false, false) => (0.60 - 0.24 * bright, 0.30),
+    };
+    if strong <= most {
+        return;
+    }
+    let keep = (most + (strong - most) * rest) / strong;
+    for pixel in data.chunks_exact_mut(4) {
+        let grey = pixel[0] as f32 * 0.3 + pixel[1] as f32 * 0.6 + pixel[2] as f32 * 0.1;
+        for value in &mut pixel[..3] {
+            *value = (grey + (*value as f32 - grey) * keep).clamp(0.0, 255.0) as u8;
+        }
+    }
+}
+
+/// Many painted needles are nearly black, which in the shade of a crown is a hole in the picture.
+/// Real spruces send back about a twentieth of the light; darker leaves are raised to that.
+pub fn brighten_leaves(image: &mut Image) {
+    const LEAST: f32 = 0.058;
+    if image.texture_descriptor.format != TextureFormat::Rgba8UnormSrgb {
+        return;
+    }
+    let Some(data) = &mut image.data else { return; };
+    let (mut sum, mut solid, mut holes) = (Vec3::ZERO, 0.0, 0.0);
+    for pixel in data.chunks_exact(4).step_by(7) {
+        if pixel[3] > 127 {
+            sum += Vec3::new(pixel[0] as f32, pixel[1] as f32, pixel[2] as f32).map(|value| (value / 255.0).powf(2.2));
+            solid += 1.0;
+        } else {
+            holes += 1.0;
+        }
+    }
+    let mean = sum / f32::max(solid, 1.0);
+    // Hair has holes too, but it is not green.
+    if holes < solid * 0.15 || solid == 0.0 || mean.y <= mean.x || mean.y <= mean.z || luma(mean) >= LEAST {
+        return;
+    }
+    let more = (LEAST / luma(mean).max(0.001)).min(2.6).powf(1.0 / 2.2);
+    for pixel in data.chunks_exact_mut(4) {
+        for value in &mut pixel[..3] {
+            *value = (*value as f32 * more).min(255.0) as u8;
+        }
+    }
+}
+
+/// Gives all pictures that just came their smaller copies. Those of all models come in the same
+/// moment, so several threads share them: one alone stopped the loading picture for 15 seconds.
+/// Nobody is told that they changed: the graphics card takes them at the end of this very frame, and
+/// a second time would be a second place for each of them.
+pub fn make_smaller(fresh: &[(AssetId<Image>, bool)], images: &mut Assets<Image>, same: &mut SamePictures,
+                    server: &AssetServer, surfaces: &Assets<StandardMaterial>, how: card::Pictures) {
+    let bumps: HashSet<_> = surfaces.iter().filter_map(|(_, surface)| Some(surface.normal_map_texture.as_ref()?.id())).collect();
+    let mut work = Vec::new();
+    for &(id, inside) in fresh {
+        let Some(image) = images.get(id).filter(|image| super::can_shrink(image)) else { continue; };
+        // Houses of one set all bring the same walls along: the card needs them once.
+        let known = inside && same.is_known(id, image, server);
+        let Some(image) = images.get_mut_untracked(id) else { continue; };
+        if known {
+            image.asset_usage = RenderAssetUsages::MAIN_WORLD;
+            continue;
+        }
+        work.push((id, inside, std::mem::take(image)));
+    }
+    let cores = std::thread::available_parallelism().map_or(4, |cores| cores.get());
+    share_out(&mut work, (cores / 2).clamp(1, 12), |(id, inside, image)| ready(image, *inside, bumps.contains(id), how));
+    for (id, _, picture) in work {
+        if let Some(image) = images.get_mut_untracked(id) {
+            *image = picture;
+        }
+    }
+}
+
+/// Every piece of work is done once, by whoever is free.
+fn share_out<Piece: Send>(work: &mut [Piece], hands: usize, act: impl Fn(&mut Piece) + Sync) {
+    let hands = hands.min(work.len());
+    let next = std::sync::Mutex::new(work.iter_mut());
+    std::thread::scope(|scope| {
+        for _ in 0..hands {
+            scope.spawn(|| loop {
+                let piece = next.lock().ok().and_then(|mut next| next.next());
+                let Some(piece) = piece else { break; };
+                act(piece);
+            });
+        }
+    });
+}
+
+/// One picture with its smaller copies. Inside a model file it is a leaf when it has holes.
+fn ready(image: &mut Image, inside: bool, bumps: bool, how: card::Pictures) {
+    if inside {
+        brighten_leaves(image);
+        calm_colors(image);
+        crate::houses::even_out(image);
+    }
+    super::shrink(image, inside);
+    if inside {
+        super::fit(image, how.most);
+        if how.pressed {
+            press::press(image, bumps);
+        }
+    }
+    // The graphics card has its copy; a second one in memory helps nobody.
+    image.asset_usage = RenderAssetUsages::RENDER_WORLD;
+}
+
+fn part(low: f32, high: f32, value: f32) -> f32 {
+    let x = ((value - low) / (high - low)).clamp(0.0, 1.0);
+    x * x * (3.0 - 2.0 * x)
+}
+
+/// How much of each photograph is in this sky: clear, some clouds, evening, grey, night.
+fn weights(values: &SkyValues) -> [f32; SKIES] {
+    let (clouds, night, high) = (values.top.w, values.way.w, values.way.y);
+    let grey = part(0.60, 0.90, clouds);
+    let evening = (1.0 - part(0.30, 0.48, high)) * (1.0 - grey);
+    let few = 1.0 - part(0.12, 0.42, clouds);
+    let day = (1.0 - night) * (1.0 - grey) * (1.0 - evening);
+    [day * few, day * (1.0 - few), (1.0 - night) * evening, (1.0 - night) * (1.0 - night * 0.0) * grey, night]
+}
+
+fn luma(color: Vec3) -> f32 {
+    color.dot(Vec3::new(0.2126, 0.7152, 0.0722))
+}
+
+/// The light of a part of the mixed sky, before its colours are fitted.
+fn cell(mix: &[f32; SKIES], row: usize, column: usize) -> Vec3 {
+    let mut sum = Vec3::ZERO;
+    for (table, weight) in SKY_LIGHT.iter().zip(mix) {
+        let at = (row * 16 + column) * 3;
+        let value = |channel: usize| (table[at + channel] as f32 / 255.0).powi(2) * RANGE;
+        sum += Vec3::new(value(0), value(1), value(2)) * *weight;
+    }
+    sum
+}
+
+/// What the shader needs to know of the photographs.
+#[derive(ShaderType, Clone, Copy, Default)]
+pub struct Photo {
+    /// How much of the first four; the fifth is the rest.
+    mix: Vec4,
+    /// Times this at the horizon...
+    low: Vec4,
+    /// ... and this at the zenith. So a game still chooses the colours of its sky.
+    high: Vec4,
+}
+
+impl Photo {
+    pub fn of(values: &SkyValues) -> Self {
+        let mix = weights(values);
+        let mean = |rows: std::ops::Range<usize>| {
+            let count = (rows.len() * 16) as f32;
+            rows.flat_map(|row| (0..16).map(move |column| (row, column)))
+                .map(|(row, column)| cell(&mix, row, column)).sum::<Vec3>() / count
+        };
+        let fit = |wanted: Vec3, is: Vec3, own: f32| {
+            let is = is.max(Vec3::splat(0.004));
+            let (grey, colored) = (Vec3::splat(luma(wanted) / luma(is)), wanted / is);
+            grey.lerp(colored, own).clamp(Vec3::splat(0.02), Vec3::splat(6.0))
+        };
+        let own = if values.way.w > 0.5 { 0.9 } else { 0.6 };
+        Photo {
+            mix: Vec4::new(mix[0], mix[1], mix[2], mix[3]),
+            low: (fit(values.horizon.truncate(), mean(5..8), own) * 1.05).extend(0.0),
+            high: (fit(values.top.truncate().lerp(values.horizon.truncate(), 0.18), mean(0..3), own) * 1.05).extend(0.0),
+        }
+    }
+
+    fn fitted(&self, color: Vec3, up: f32) -> Vec3 {
+        color * self.low.truncate().lerp(self.high.truncate(), up.clamp(0.0, 1.0).powf(0.6))
+    }
+}
+
+pub fn picture(server: &AssetServer) -> Handle<Image> {
+    server.load_builder()
+        .with_settings(|settings: &mut ImageLoaderSettings| {
+            settings.is_srgb = false;
+            settings.array_layout = Some(ImageArrayLayout::RowCount { rows: SKIES as u32 });
+            settings.sampler = ImageSampler::Descriptor(ImageSamplerDescriptor {
+                address_mode_u: ImageAddressMode::Repeat, address_mode_v: ImageAddressMode::ClampToEdge,
+                ..ImageSamplerDescriptor::linear()
+            });
+        })
+        .load("dex_real_sky.jpg")
+}
+
+// ---------------------------------------------------------------------------
+// Light from the whole sky
+// ---------------------------------------------------------------------------
+
+const FACE: usize = 8;
+
+/// The way a pixel of a cube looks. The engine turns z around when it reads one.
+fn looks(face: usize, x: usize, y: usize) -> Vec3 {
+    let at = |value: usize| (value as f32 + 0.5) / FACE as f32 * 2.0 - 1.0;
+    let (u, v) = (at(x), at(y));
+    let way = match face {
+        0 => Vec3::new(1.0, -v, -u),
+        1 => Vec3::new(-1.0, -v, u),
+        2 => Vec3::new(u, 1.0, v),
+        3 => Vec3::new(u, -1.0, -v),
+        4 => Vec3::new(u, -v, 1.0),
+        _ => Vec3::new(-u, -v, -1.0),
+    };
+    Vec3::new(way.x, way.y, -way.z).normalize()
+}
+
+/// Everything that shines: a direction, its light, how much of the sky it is.
+fn lights(air: &DexAir) -> Vec<(Vec3, Vec3, f32)> {
+    let values = SkyValues::of(air);
+    let mix = weights(&values);
+    let photo = Photo::of(&values);
+    let [above, beside, below] = air.around().map(|color| Vec3::from(color.to_linear().to_f32_array_no_alpha()));
+    let turned = values.way.x.atan2(values.way.z);
+    let open = air.around.is_empty();
+    let mut all = Vec::with_capacity(160);
+    for row in 0..8 {
+        let height = (90.0 - (row as f32 + 0.5) * (90.0 + BELOW) / 8.0).max(1.0).to_radians();
+        for column in 0..16 {
+            let turn = turned + ((column as f32 + 0.5) / 16.0 - 0.5) * TAU;
+            let way = Vec3::new(turn.sin() * height.cos(), height.sin(), turn.cos() * height.cos());
+            // Half the photograph, half what keeps the shadows of every game readable.
+            let calm = beside.lerp(above, way.y);
+            let color = if open { photo.fitted(cell(&mix, row, column), way.y) * 0.55 + calm * 0.55 } else { calm };
+            all.push((way, color, height.cos()));
+        }
+    }
+    // The ground sends back what falls on it.
+    for row in 0..3 {
+        let height = -(15.0 + 30.0 * row as f32).to_radians();
+        for column in 0..8 {
+            let turn = column as f32 / 8.0 * TAU;
+            all.push((Vec3::new(turn.sin() * height.cos(), height.sin(), turn.cos() * height.cos()), below, height.cos() * 4.0));
+        }
+    }
+    all
+}
+
+fn cube(lights: &[(Vec3, Vec3, f32)], sharp: i32) -> (Image, f32) {
+    let mut seen = Vec::with_capacity(FACE * FACE * 6);
+    for face in 0..6 {
+        for y in 0..FACE {
+            for x in 0..FACE {
+                let look = looks(face, x, y);
+                let (mut sum, mut whole) = (Vec3::ZERO, 0.0);
+                for (way, color, size) in lights {
+                    let much = way.dot(look).max(0.0).powi(sharp) * size;
+                    sum += *color * much;
+                    whole += much;
+                }
+                seen.push(sum / whole.max(1e-4));
+            }
+        }
+    }
+    let most = seen.iter().map(|color| color.max_element()).fold(1e-3, f32::max);
+    let data = seen.iter()
+        .flat_map(|color| {
+            let color = LinearRgba::rgb(color.x / most, color.y / most, color.z / most);
+            Srgba::from(color).to_u8_array()
+        })
+        .collect();
+    let size = Extent3d { width: FACE as u32, height: FACE as u32, depth_or_array_layers: 6 };
+    let mut image = Image::new(size, TextureDimension::D2, data, TextureFormat::Rgba8UnormSrgb, RenderAssetUsages::RENDER_WORLD);
+    image.texture_view_descriptor =
+        Some(TextureViewDescriptor { dimension: Some(TextureViewDimension::Cube), ..default() });
+    image.sampler = ImageSampler::linear();
+    (image, most)
+}
+
+/// The light of the sky for everything the engine draws. The two pictures stay the same ones for
+/// good, only what is in them changes.
+pub fn shine(images: &mut Assets<Image>, air: &DexAir, old: Option<&EnvironmentMapLight>) -> EnvironmentMapLight {
+    let lights = lights(air);
+    let (soft, most) = cube(&lights, 1);
+    let (mut sharp, other) = cube(&lights, 14);
+    if let Some(data) = &mut sharp.data {
+        // Both share one strength.
+        for value in data.chunks_exact_mut(4) {
+            let color = Srgba::from_u8_array([value[0], value[1], value[2], 255]);
+            let linear = LinearRgba::from(color) * (other / most);
+            let fitted = Srgba::from(LinearRgba::rgb(linear.red.min(1.0), linear.green.min(1.0), linear.blue.min(1.0)));
+            value.copy_from_slice(&fitted.to_u8_array());
+        }
+    }
+    // Under clouds there is more light from all sides, and the shade is soft.
+    let soft_light = 1.0 + 0.85 * part(0.40, 0.80, air.sky.clouds);
+    let intensity = AMBIENT * AROUND * soft_light * most * (1.0 + air.flash * 3.0) * moonlit(air) / Exposure::default().exposure();
+    if let Some(old) = old {
+        if images.insert(&old.diffuse_map, soft).is_ok() && images.insert(&old.specular_map, sharp).is_ok() {
+            return EnvironmentMapLight { intensity, ..old.clone() };
+        }
+        return EnvironmentMapLight { intensity, ..old.clone() };
+    }
+    EnvironmentMapLight { diffuse_map: images.add(soft), specular_map: images.add(sharp), intensity, ..default() }
+}
+
+pub const SKY_WESL: &str = r#"
+import bevy_pbr::render::mesh_view_bindings::{view, globals};
+
+struct Sky { top: vec4<f32>, horizon: vec4<f32>, sun: vec4<f32>, way: vec4<f32>, wind: vec4<f32> }
+struct Photo { mixed: vec4<f32>, low: vec4<f32>, high: vec4<f32> }
+
+@group(constants::MATERIAL_BIND_GROUP) @binding(0) var<uniform> sky: Sky;
+@group(constants::MATERIAL_BIND_GROUP) @binding(1) var pictures: texture_2d_array<f32>;
+@group(constants::MATERIAL_BIND_GROUP) @binding(2) var picture_sampler: sampler;
+@group(constants::MATERIAL_BIND_GROUP) @binding(3) var<uniform> photo: Photo;
+
+struct Passed {
+    @builtin(position) position: vec4<f32>,
+    @location(0) ray: vec3<f32>,
+}
+
+@vertex
+fn vertex(@location(0) corner: vec3<f32>) -> Passed {
+    // One triangle over the whole picture, behind everything.
+    var out: Passed;
+    out.position = vec4(corner.xy, 0.0, 1.0);
+    let near = view.world_from_clip * vec4(corner.xy, 1.0, 1.0);
+    out.ray = near.xyz / near.w - view.world_position;
+    return out;
+}
+
+fn seen(uv: vec2<f32>, layer: i32) -> vec3<f32> {
+    return pow(textureSampleLevel(pictures, picture_sampler, uv, layer, 0.0).rgb, vec3(2.2)) * 6.0;
+}
+
+@fragment
+fn fragment(in: Passed) -> @location(0) vec4<f32> {
+    let look = normalize(in.ray);
+    let up = max(look.y, 0.0);
+    let night = sky.way.w;
+    let strength = sky.sun.w;
+    let towards = max(dot(look, sky.way.xyz), 0.0);
+    if sky.wind.w > 0.5 {
+        return vec4(mix(sky.horizon.rgb, sky.top.rgb, min(pow(up, 0.55), 1.0)), 1.0);
+    }
+    // The middle of the picture is where the sun stands; clouds drift a little.
+    let drift = globals.time * length(sky.wind.xy) * 0.00004;
+    let turn = atan2(look.x, look.z) - atan2(sky.way.x, sky.way.z);
+    let uv = vec2(turn / 6.2831853 + 0.5 + drift, clamp((90.0 - degrees(asin(look.y))) / 92.0, 0.002, 0.998));
+    var color = vec3(0.0);
+    if photo.mixed.x > 0.002 { color += seen(uv, 0) * photo.mixed.x; }
+    if photo.mixed.y > 0.002 { color += seen(uv, 1) * photo.mixed.y; }
+    if photo.mixed.z > 0.002 { color += seen(uv, 2) * photo.mixed.z; }
+    if photo.mixed.w > 0.002 { color += seen(uv, 3) * photo.mixed.w; }
+    let rest = 1.0 - dot(photo.mixed, vec4(1.0));
+    if rest > 0.002 { color += seen(uv, 4) * rest; }
+    color *= mix(photo.low.rgb, photo.high.rgb, pow(up, 0.6));
+    if night > 0.01 {
+        let cells = look * 150.0;
+        let cell = floor(cells);
+        let chance = dice(cell.xy + cell.z * 57.0);
+        let spot = 1.0 - smoothstep(0.03, 0.34, length(fract(cells) - 0.5));
+        let twinkle = 0.75 + 0.25 * sin(globals.time * (2.0 + chance * 3.0) + chance * 900.0);
+        color += vec3(0.75, 0.85, 1.0) * step(0.985, chance) * spot * twinkle * night
+            * smoothstep(0.05, 0.40, up) * (0.2 + pow(fract(chance * 917.0), 4.0) * 2.4) * (1.0 - sky.top.w * 0.9);
+    }
+    // Haze: the horizon has the colour of the fog, so that far hills go over into it.
+    let haze = 1.0 - smoothstep(0.0, 0.11 + 0.10 * sky.wind.z, up);
+    let veil = max(haze * haze, sky.wind.z * (1.0 - smoothstep(0.12, 0.60, up)));
+    color = mix(color, sky.horizon.rgb, veil);
+    // The sun, or the moon with its face.
+    let closed = smoothstep(0.55, 0.92, sky.top.w);
+    let clear = (1.0 - closed) * (1.0 - veil * 0.7);
+    let disc = sky.sun.rgb * strength * (smoothstep(0.99992, 0.99997, towards) * 60.0 + pow(towards, 2600.0) * 7.0);
+    let round = smoothstep(0.99955, 0.99965, towards);
+    let face = 0.62 + 0.50 * layered(look.xy * 85.0, 3);
+    let moon = vec3(0.93, 0.96, 1.0) * round * face * 1.8 + sky.sun.rgb * pow(towards, 900.0) * 0.12;
+    color += mix(disc, moon, night) * clear;
+    color += sky.sun.rgb * strength * (pow(towards, 60.0) * 0.40 + pow(towards, 9.0) * 0.10) * (1.0 - night) * (1.0 - closed * 0.75);
+    color += vec3(0.75, 0.82, 1.0) * sky.horizon.w * 0.9;
+    return vec4(color, 1.0);
+}
+"#;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_camera_has_one_way_to_smooth_edges() {
+        let mut app = App::new();
+        app.add_systems(Last, one_smoothing);
+        let camera = |app: &mut App| {
+            let mut commands = app.world_mut().commands();
+            let mut camera = commands.spawn(Camera3d::default());
+            dress(&mut camera, true);
+            let camera = camera.id();
+            app.world_mut().flush();
+            camera
+        };
+        let (land, sea) = (camera(&mut app), camera(&mut app));
+        app.update();
+        app.world_mut().entity_mut(sea).insert(Msaa::Sample4);
+        app.update();
+        let averages = |of: Entity| (app.world().get::<TemporalAntiAliasing>(of).is_some(), app.world().get::<TemporalJitter>(of).is_some());
+        assert_eq!((averages(land), averages(sea)), ((true, true), (false, false)));
+    }
+
+    #[test]
+    fn many_hands_do_every_piece_once() {
+        for hands in [1, 3, 40] {
+            let mut work: Vec<u32> = (0..25).collect();
+            share_out(&mut work, hands, |piece| *piece += 100);
+            assert_eq!(work, (100..125).collect::<Vec<_>>());
+        }
+        share_out(&mut [] as &mut [u32], 4, |_| panic!("there is nothing to do"));
+    }
+
+    #[test]
+    fn a_surface_takes_the_picture_that_is_kept() {
+        let mut app = App::new();
+        app.add_plugins(AssetPlugin::default()).init_asset::<Image>().init_asset::<StandardMaterial>()
+            .init_resource::<SamePictures>().add_systems(Last, share_pictures::<StandardMaterial>);
+        let [kept, double, other] = [0, 1, 2].map(|_| app.world_mut().resource_mut::<Assets<Image>>().add(Image::default()));
+        let surface = StandardMaterial { base_color_texture: Some(double.clone()), normal_map_texture: Some(other.clone()), ..default() };
+        let surface = app.world_mut().resource_mut::<Assets<StandardMaterial>>().add(surface);
+        app.update();
+        // It is found out only later that two models brought the same picture.
+        app.world_mut().resource_mut::<SamePictures>().instead.insert(double.id(), kept.clone());
+        app.update();
+        let surfaces = app.world().resource::<Assets<StandardMaterial>>();
+        let surface = surfaces.get(&surface).unwrap();
+        assert_eq!((&surface.base_color_texture, &surface.normal_map_texture), (&Some(kept), &Some(other)));
+    }
+
+    #[test]
+    fn a_film_looks_like_the_game_and_a_small_map_stays_plain() {
+        let mut images = Assets::<Image>::default();
+        let mut of = |wide: u32, high: u32| {
+            let size = Extent3d { width: wide, height: high, depth_or_array_layers: 1 };
+            let picture = Image::new_fill(size, TextureDimension::D2, &[0; 4], TextureFormat::Rgba8UnormSrgb, RenderAssetUsages::default());
+            RenderTarget::from(images.add(picture))
+        };
+        let (film, map) = (of(1280, 720), of(256, 256));
+        assert!(shows_all(None, &images) && shows_all(Some(&RenderTarget::default()), &images) && shows_all(Some(&film), &images));
+        assert!(!shows_all(Some(&map), &images));
+    }
+
+    #[test]
+    fn every_sky_is_whole() {
+        for sky in [DexSky::day(), DexSky::dawn(), DexSky::sunset(), DexSky::overcast(), DexSky::night()] {
+            let air = DexAir { sky, ..default() };
+            let sum: f32 = weights(&SkyValues::of(&air)).iter().sum();
+            assert!((sum - 1.0).abs() < 0.001, "{sum}");
+        }
+        let night = weights(&SkyValues::of(&DexAir { sky: DexSky::night(), ..default() }));
+        assert!(night[4] > 0.5);
+    }
+
+    #[test]
+    fn light_comes_from_above_and_is_never_wild() {
+        let air = DexAir::default();
+        let (image, most) = cube(&lights(&air), 1);
+        assert!(most > 0.1 && most < 4.0, "{most}");
+        let data = image.data.unwrap();
+        let face = |number: usize| data[number * FACE * FACE * 4..][..FACE * FACE * 4].iter().map(|v| *v as u32).sum::<u32>();
+        assert!(face(2) > face(3));
+        assert!((looks(2, 4, 4).y - 1.0).abs() < 0.1 && looks(4, 4, 4).z < -0.9);
+    }
+
+    #[test]
+    fn needles_are_not_black_and_hair_stays_as_it_is() {
+        let picture = |color: [u8; 3]| {
+            let data = (0..64).flat_map(|at| [color[0], color[1], color[2], if at % 2 == 0 { 255 } else { 0 }]).collect();
+            let size = Extent3d { width: 8, height: 8, depth_or_array_layers: 1 };
+            let mut image = Image::new(size, TextureDimension::D2, data, TextureFormat::Rgba8UnormSrgb, RenderAssetUsages::default());
+            brighten_leaves(&mut image);
+            image.data.unwrap()[1]
+        };
+        assert!(picture([30, 45, 28]) > 60);
+        assert_eq!(picture([40, 30, 22]), 30);
+        assert_eq!(picture([90, 120, 50]), 120);
+    }
+
+    /// How strong a colour is after `calm_colors`, in a picture that has only this one, with holes or without.
+    fn calmed(color: [u8; 3], holes: bool) -> f32 {
+        let one = [color[0], color[1], color[2], 255];
+        let size = bevy::render::render_resource::Extent3d { width: 64, height: 64, depth_or_array_layers: 1 };
+        let mut image = Image::new_fill(size, bevy::render::render_resource::TextureDimension::D2, &one,
+                                        TextureFormat::Rgba8UnormSrgb, RenderAssetUsages::default());
+        if holes {
+            image.data.as_mut().unwrap().chunks_exact_mut(4).step_by(2).for_each(|pixel| pixel[3] = 0);
+        }
+        calm_colors(&mut image);
+        let pixel = &image.data.unwrap()[4..7];
+        let (low, high) = (pixel.iter().min().unwrap(), pixel.iter().max().unwrap());
+        (high - low) as f32 / *high as f32
+    }
+
+    #[test]
+    fn sacking_and_dry_leaves_are_pale_and_paint_is_not() {
+        assert!(calmed([157, 119, 82], false) < 0.34);
+        assert!(calmed([118, 68, 31], true) < 0.46 && calmed([168, 133, 34], true) < 0.46);
+        // A red car, a yellow digger and an olive tank stay what they are.
+        assert!(calmed([190, 40, 35], false) > 0.44 && calmed([200, 180, 40], false) > 0.44);
+        assert!(calmed([92, 95, 66], false) > 0.30);
+    }
+
+    #[test]
+    fn a_night_on_snow_is_a_night_and_one_on_mud_shows_the_tanks() {
+        let on = |sky: DexSky, tone: f32, snow: f32| moonlit(&DexAir { sky, tone: Vec3::splat(tone), snow, ..default() });
+        assert_eq!(on(DexSky::night(), 0.10, 0.0), 1.0);
+        let (sand, snow, fresh) = (on(DexSky::night(), 0.35, 0.0), on(DexSky::night(), 0.75, 0.0), on(DexSky::night(), 0.10, 1.0));
+        assert!(sand < 0.75 && snow < sand - 0.1 && (fresh - snow).abs() < 0.05 && snow > 0.25, "{sand} {snow} {fresh}");
+        // No day and no evening gets darker, and a cellar keeps the light it was given.
+        for sky in [DexSky::day(), DexSky::dawn(), DexSky::sunset(), DexSky::overcast()] {
+            assert_eq!(on(sky, 0.75, 1.0), 1.0);
+        }
+        assert_eq!(moonlit(&DexAir { sky: DexSky::night(), tone: Vec3::ONE, around: "indoors", ..default() }), 1.0);
+        // The white of a high sun is not for the moon.
+        let moon = DexSky::night();
+        let blue = |night: f32| { let now = sun_color(moon.sun, moon.sun_direction, night).to_linear(); now.blue / now.red };
+        assert!(blue(1.0) > 2.0 && blue(0.0) < 1.7, "{} {}", blue(1.0), blue(0.0));
+    }
+
+    #[test]
+    fn a_low_sun_is_no_evening() {
+        let day = DexSky::named("Clear cold winter day, low sun");
+        assert!(day.sun_direction.normalize().y < DexSky::day().sun_direction.normalize().y);
+        assert!(day.sun_direction.x < 0.0 && day.horizon.to_srgba().blue > 0.8);
+        let evening = DexSky::named("Golden evening, low sun");
+        assert_eq!(evening.sun_direction, DexSky::sunset().sun_direction);
+        let desert = DexSky::named("Hot desert noon").sun.to_srgba();
+        assert!(desert.red > desert.blue + 0.25);
+    }
+
+    #[test]
+    fn the_sun_draws_the_shadows() {
+        assert!(sun_lux(6_000.0) > 6_000.0 && around() < 1.0 && PI > 3.0);
+    }
+}

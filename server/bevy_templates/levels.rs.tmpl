@@ -1,0 +1,739 @@
+//! One level after the other, and the best result of each. The host keeps which levels there are, which are open, which are
+//! done and what was reached in them, also when the game is closed. flow.rs asks here what comes next, hud_levels.rs draws
+//! the page.
+//!
+//! A game says how a level is built (`new_round`, which asks `flow.level()`) and how it ended (`flow.won(..)`). Winning opens
+//! the next one and is written down at once. Losing never closes anything. Where the list comes from, the first that is there:
+//! the game's own lines, `play_rounds(app, new_round).levels(&[("Two stones", "S..#..E"), ..])`, the plan (`places::LEVELS`), or
+//! the cards of the page in hud.json on which one chooses a day or a place. A game with nothing to go through has none.
+//!
+//! An update of a game may call a level something else. What is kept about it stands under its name, so the names are kept too, in
+//! their order, and what the player has done goes with the level to its new name.
+
+use bevy::prelude::*;
+use serde_json::{json, Map, Value};
+use std::fmt::Display;
+
+use crate::hud::{clock_text, Hud, Number};
+use crate::hud_levels::{filled, Tile};
+use crate::places::{DexLevel, LEVELS, LEVELS_DO, LEVELS_FREE, MAPS};
+use crate::words::word;
+
+/// Which result is the better one.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DexBest {
+    /// Seconds, and less is better: how fast it was done. It counts when the round is won.
+    Fastest,
+    /// Seconds, and more is better: how long somebody has held out.
+    Longest,
+    /// A number, and more is better: points, coins.
+    Most,
+    /// A number, and less is better: moves, losses. It counts when the round is won.
+    Fewest,
+}
+
+impl DexBest {
+    const ALL: [(&'static str, DexBest); 4] =
+        [("fastest", DexBest::Fastest), ("longest", DexBest::Longest), ("most", DexBest::Most), ("fewest", DexBest::Fewest)];
+
+    fn name(self) -> &'static str {
+        Self::ALL.iter().find(|(_, best)| *best == self).map_or("", |(name, _)| name)
+    }
+
+    fn beats(self, new: f64, old: f64) -> bool {
+        match self {
+            DexBest::Fastest | DexBest::Fewest => new < old,
+            DexBest::Longest | DexBest::Most => new > old,
+        }
+    }
+
+    /// Who gives up after three seconds was not fast.
+    fn only_when_done(self) -> bool {
+        matches!(self, DexBest::Fastest | DexBest::Fewest)
+    }
+
+    fn is_time(self) -> bool {
+        matches!(self, DexBest::Fastest | DexBest::Longest)
+    }
+
+    /// 13.04 seconds as 0:13.04 when it counts how fast it was, 81.5 as 1:21 when it counts how long; 12 moves as 12, 3.5 points as 3.5.
+    fn text(self, value: f64) -> String {
+        match self {
+            DexBest::Fastest if value < 600.0 && value.fract() != 0.0 => to_the_hundredth(value),
+            DexBest::Fastest | DexBest::Longest => clock_text(value as f32),
+            _ if (value - value.round()).abs() < 0.05 => format!("{value:.0}"),
+            _ => format!("{value:.1}").replace('.', word("decimal")),
+        }
+    }
+
+    /// Two results beside each other: when they read the same although they are not, both say more.
+    fn both(self, one: f64, other: f64) -> (String, String) {
+        let (a, b) = (self.text(one), self.text(other));
+        if a == b && one != other && self.is_time() { (to_the_hundredth(one), to_the_hundredth(other)) } else { (a, b) }
+    }
+}
+
+/// 13.049 seconds as 0:13.04.
+fn to_the_hundredth(seconds: f64) -> String {
+    let all = (seconds * 1000.0).round() as u64 / 10;
+    format!("{}{}{:02}", clock_text((all / 100) as f32), word("decimal"), all % 100)
+}
+
+/// The best somebody has reached, or what was reached just now.
+#[derive(Clone, Debug, PartialEq)]
+struct Best {
+    what: String,
+    value: f64,
+    kind: DexBest,
+}
+
+impl Best {
+    /// "Time 1:21"
+    fn text(&self) -> String {
+        format!("{} {}", self.what, self.kind.text(self.value)).trim().to_string()
+    }
+}
+
+/// What is kept about one level.
+#[derive(Clone, Debug, Default, PartialEq)]
+struct Kept {
+    done: bool,
+    best: Vec<Best>,
+}
+
+impl Kept {
+    fn read(value: &Value) -> Self {
+        let best = value["best"].as_array().into_iter().flatten().filter_map(|row| {
+            let kind = DexBest::ALL.iter().find(|(name, _)| row[2] == *name)?.1;
+            Some(Best { what: row[0].as_str()?.to_string(), value: row[1].as_f64()?, kind })
+        });
+        Kept { done: value["done"].as_bool().unwrap_or(false), best: best.collect() }
+    }
+
+    fn write(&self) -> Value {
+        let best: Vec<Value> = self.best.iter().map(|best| json!([best.what, best.value, best.kind.name()])).collect();
+        json!({ "done": self.done, "best": best })
+    }
+}
+
+/// Something that was reached in the round that has just ended.
+#[derive(Clone, Debug, PartialEq)]
+struct Reached {
+    now: Best,
+    before: Option<Best>,
+    /// It is better than everything before.
+    new: bool,
+}
+
+/// A level as it was called when something was kept about it, and its own line of data as a short mark: "" when it had none.
+type Known = (String, String);
+
+fn mark(level: &DexLevel) -> String {
+    let number = level.data.bytes().fold(0xcbf2_9ce4_8422_2325u64, |sum, byte| (sum ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3));
+    if level.data.is_empty() { String::new() } else { format!("{number:016x}") }
+}
+
+/// "The Bridge!" and "the bridge" are one name.
+fn letters(name: &str) -> String {
+    name.chars().filter(|letter| letter.is_alphanumeric()).flat_map(char::to_lowercase).collect()
+}
+
+/// Which level of today every level of before is: the one of the same name, or else the one with the same data, or else what stands at its
+/// place between two that were found. A level that was taken out has none.
+fn found_again(before: &[Known], now: &[Known]) -> Vec<Option<usize>> {
+    let mut found: Vec<Option<usize>> = vec![None; before.len()];
+    let same: [fn(&Known, &Known) -> bool; 3] = [
+        |old, new| old.0 == new.0, |old, new| !old.1.is_empty() && old.1 == new.1, |old, new| !letters(&old.0).is_empty() && letters(&old.0) == letters(&new.0),
+    ];
+    for same in same {
+        for (number, old) in before.iter().enumerate() {
+            let free = |place: &usize| !found.contains(&Some(*place));
+            let mut like: Vec<usize> = (0..now.len()).filter(|place| same(old, &now[*place])).filter(free).collect();
+            if found[number].is_none() && like.len() == 1 {
+                found[number] = like.pop();
+            }
+        }
+    }
+    let mut from = 0;
+    while from < before.len() {
+        let until = (from..before.len()).find(|number| found[*number].is_some()).unwrap_or(before.len());
+        let left = found[..from].iter().rev().find_map(|place| *place).map_or(0, |place| place + 1);
+        let right = found.get(until).copied().flatten().unwrap_or(now.len());
+        let mut free = (left..right).filter(|place| !found.contains(&Some(*place))).collect::<Vec<_>>().into_iter();
+        for place in &mut found[from..until] {
+            *place = free.next();
+        }
+        from = until + 1;
+    }
+    found
+}
+
+/// The levels of the game, and how far the player is. It belongs to `DexFlow`.
+#[derive(Default)]
+pub(crate) struct Levels {
+    list: Vec<DexLevel>,
+    /// As many as `list`, or one for a game without levels.
+    kept: Vec<Kept>,
+    /// Every one is open from the start; the plan says it (`places::LEVELS_FREE`) unless something else has.
+    pub(crate) free: Option<bool>,
+    /// What game code has said about this round, and what became of it at its end.
+    said: Vec<Best>,
+    reached: Vec<Reached>,
+    /// The page they are chosen on and the id of every card; "" when there is none.
+    page: String,
+    cards: Vec<String>,
+    /// How some of them were called before this version, and how they are called now.
+    renamed: Vec<(String, String)>,
+}
+
+/// No level at all, for a game that has none.
+pub(crate) const NOWHERE: DexLevel = DexLevel { name: "", map: "", strength: 3, data: "", about: "", goal: "", light: "", weather: "", news: "" };
+
+impl Levels {
+    /// The game's own lines: a name, and what `new_round` builds it from. What the plan says about the level at the same place stays.
+    pub(crate) fn take(&mut self, lines: &[(&'static str, &'static str)]) {
+        let planned = |number: usize| LEVELS.get(number).copied().unwrap_or(DexLevel {
+            map: LEVELS.last().map(|level| level.map).or(MAPS.first().map(|map| map.name)).unwrap_or(""),
+            strength: 1 + (4 * number / lines.len().saturating_sub(1).max(1)).min(4) as u8, ..NOWHERE
+        });
+        self.list = lines.iter().enumerate().map(|(number, (name, data))| DexLevel { name, data, ..planned(number) }).collect();
+    }
+
+    /// Before the first round: which levels there are, and what is kept about them. `cards` are the names on the page of
+    /// places in hud.json and whether each is closed there; a list that is no list of maps is counted by them.
+    pub(crate) fn begin(&mut self, cards: &[(String, bool)]) {
+        let counted = self.list.is_empty();      // one line of the game's own says: there is only one
+        if counted {
+            self.list = LEVELS.to_vec();
+        }
+        if counted && self.list.is_empty() && cards.len() > 1 {
+            self.free.get_or_insert(!cards.iter().any(|(_, closed)| *closed));
+            let name = |name: &str| -> &'static str { Box::leak(name.to_string().into_boxed_str()) };
+            let map = |name: &str| MAPS.iter().find(|map| map.name.eq_ignore_ascii_case(name)).or(MAPS.first()).map_or("", |map| map.name);
+            self.list = cards.iter().map(|(card, _)| DexLevel { name: name(card), map: map(card), ..NOWHERE }).collect();
+        }
+        if self.list.len() < 2 {
+            self.list.clear();
+        }
+        self.free.get_or_insert(LEVELS_FREE);
+        self.load();
+    }
+
+    /// Reads again what is kept; after "Erase my progress" that is nothing.
+    pub(crate) fn load(&mut self) {
+        self.follow_the_names();
+        let count = self.list.len().max(1);
+        self.kept = (0..count).map(|number| crate::remember::recall(&self.name_of(number)).map(|value| Kept::read(&value)).unwrap_or_default()).collect();
+        (self.said, self.reached) = (Vec::new(), Vec::new());
+    }
+
+    /// Every level is kept under a name of its own: two copies of the game do not write over each other.
+    pub(crate) fn name_of(&self, number: usize) -> String {
+        self.list.get(number).map_or_else(|| for_this_test("best results".into()), |level| kept_under(level.name))
+    }
+
+    /// The level of exactly this name.
+    pub(crate) fn called(&self, name: &str) -> Option<usize> {
+        let name = self.renamed.iter().find(|(before, _)| before == name).map_or(name, |(_, now)| now);
+        self.list.iter().position(|level| level.name == name)
+    }
+
+    fn known(&self) -> Vec<Known> {
+        self.list.iter().map(|level| (level.name.to_string(), mark(level))).collect()
+    }
+
+    /// Something is kept about a level: how all of them are called today is kept with it.
+    pub(crate) fn keep_the_names(&self) {
+        if !self.list.is_empty() {
+            crate::remember::remember(&names_name(), json!(self.known()));
+        }
+    }
+
+    /// The game is newer than what is kept, and some levels have other names now.
+    fn follow_the_names(&mut self) {
+        let kept = crate::remember::recall(&names_name()).unwrap_or_default();
+        let word = |row: &Value, place: usize| row[place].as_str().unwrap_or_default().to_string();
+        let before: Vec<Known> = kept.as_array().into_iter().flatten().map(|row| (word(row, 0), word(row, 1))).collect();
+        let now = self.known();
+        if before.is_empty() || now.is_empty() || before == now {
+            return;
+        }
+        // All of them are read before one is written: two may have changed their names with each other.
+        let moved: Vec<(&Known, &Known, Option<Value>)> = before.iter().zip(found_again(&before, &now))
+            .filter_map(|(old, place)| Some((old, &now[place?]))).filter(|(old, new)| old.0 != new.0)
+            .map(|(old, new)| (old, new, crate::remember::recall(&kept_under(&old.0)))).collect();
+        for (old, ..) in &moved {
+            crate::remember::forget(&kept_under(&old.0));
+        }
+        let mut place = crate::remember::recall(&crate::flow::place_name());
+        self.renamed = moved.iter().map(|(old, new, _)| (old.0.clone(), new.0.clone())).collect();
+        for (old, new, kept) in moved {
+            info!("DEX_LEVELS \"{}\" is called \"{}\" now", old.0, new.0);
+            if let Some(mut kept) = kept {
+                // Found by its place only, and built from something else: it is done, but its best result was reached in another one.
+                if old.1 != new.1 {
+                    kept["best"] = json!([]);
+                }
+                crate::remember::remember(&kept_under(&new.0), kept);
+            }
+            if let Some(place) = place.take_if(|place| place["level"] == old.0) {
+                let mut place = place;
+                place["level"] = new.0.clone().into();
+                crate::remember::remember(&crate::flow::place_name(), place);
+            }
+        }
+        self.keep_the_names();
+    }
+
+    pub(crate) fn count(&self) -> usize {
+        self.list.len()
+    }
+
+    pub(crate) fn get(&self, number: usize) -> Option<&DexLevel> {
+        self.list.get(number)
+    }
+
+    pub(crate) fn page(&self) -> &str {
+        &self.page
+    }
+
+    pub(crate) fn cards(&self) -> &[String] {
+        &self.cards
+    }
+
+    fn done(&self, number: usize) -> bool {
+        self.kept.get(number).is_some_and(|kept| kept.done)
+    }
+
+    pub(crate) fn any_done(&self) -> bool {
+        self.kept.iter().any(|kept| kept.done)
+    }
+
+    pub(crate) fn all_done(&self) -> bool {
+        !self.list.is_empty() && (0..self.list.len()).all(|number| self.done(number))
+    }
+
+    /// For a tester: everything but the last one is done.
+    pub(crate) fn only_the_last_waits(&mut self) {
+        let last = self.list.len().saturating_sub(1);
+        for number in 0..last {
+            self.kept[number].done = true;
+            crate::remember::remember(&self.name_of(number), self.kept[number].write());
+        }
+        self.keep_the_names();
+    }
+
+    /// "3 of 12 done"
+    pub(crate) fn how_many(&self) -> String {
+        let done = self.kept.iter().filter(|kept| kept.done).count();
+        filled(word("levels_done"), &[&done.to_string(), &self.list.len().to_string()])
+    }
+
+    /// The first one, every one that is done, and the one after each of these. What was open once stays open.
+    pub(crate) fn is_open(&self, number: usize) -> bool {
+        number == 0 || self.free == Some(true) || (number.saturating_sub(1)..self.list.len()).any(|before| self.done(before))
+    }
+
+    /// The first open one that is not done yet, from `after` on and then from the beginning; none when all are done.
+    fn waiting(&self, after: usize) -> Option<usize> {
+        let count = self.list.len();
+        (0..count).map(|step| (after + step) % count).find(|number| self.is_open(*number) && !self.done(*number))
+    }
+
+    /// Where the game goes on: from a level that is done to the next one that waits.
+    pub(crate) fn goes_on(&self, number: usize) -> usize {
+        if self.list.is_empty() || !self.done(number) { number } else { self.waiting(number).unwrap_or(number) }
+    }
+
+    /// What "Next" leads to: the one after this, and after the last one whatever still waits. None when all are done, or when
+    /// the next one is closed.
+    pub(crate) fn after(&self, number: usize) -> Option<usize> {
+        match number + 1 {
+            next if next < self.list.len() => Some(next).filter(|next| self.is_open(*next)),
+            _ => self.waiting(0),
+        }
+    }
+
+    /// What a grey "Next" says.
+    pub(crate) fn why_not(&self, number: usize) -> String {
+        let closed = number + 1 < self.list.len() && !self.is_open(number + 1);
+        if closed { self.opened_by(number + 1) } else { word("no_next").to_string() }
+    }
+
+    /// Where the game begins when it is opened. When everything is done, with the first one again.
+    pub(crate) fn begins(&self) -> usize {
+        self.waiting(0).unwrap_or(0)
+    }
+
+    /// The map of this name stands for the first level on it.
+    pub(crate) fn find(&self, name: &str) -> Option<usize> {
+        self.list.iter().position(|level| level.name == name).or_else(|| self.list.iter().position(|level| level.map == name))
+    }
+
+    // -- results --------------------------------------------------------------
+
+    pub(crate) fn new_round(&mut self) {
+        (self.said, self.reached) = (Vec::new(), Vec::new());
+    }
+
+    /// Game code says what was reached; said again in the same round, the last word counts. Answers whether it is the best so far.
+    pub(crate) fn hear(&mut self, number: usize, what: impl Display, value: impl Number, kind: DexBest) -> bool {
+        let (what, value) = (what.to_string(), value.exact());
+        // Nobody was there in no time at all, and a number without end is a mistake of the game.
+        if !value.is_finite() || value.abs() > 1e15 || kind == DexBest::Fastest && value <= 0.0 {
+            return false;
+        }
+        let best = Best { what, value: (value * 1000.0).round() / 1000.0, kind };
+        let new = self.is_new(number, &best);
+        self.said.retain(|said| said.what != best.what);
+        self.said.push(best);
+        new
+    }
+
+    fn before(&self, number: usize, what: &str) -> Option<&Best> {
+        self.kept.get(number).or(self.kept.first())?.best.iter().find(|best| best.what == what)
+    }
+
+    fn is_new(&self, number: usize, best: &Best) -> bool {
+        match self.before(number, &best.what) {
+            Some(before) => best.kind.beats(best.value, before.value),
+            // No points at all are no record.
+            None => best.kind != DexBest::Most || best.value > 0.0,
+        }
+    }
+
+    /// Has the game said something about a round that is over already?
+    pub(crate) fn has_news(&self) -> bool {
+        !self.said.is_empty()
+    }
+
+    /// The round has ended. What is better than before is kept, a level that is done opens the next one, and both are
+    /// written down at once: whoever turns the PC off now finds them again.
+    pub(crate) fn close(&mut self, number: usize, done: bool) {
+        for now in std::mem::take(&mut self.said) {
+            if now.kind.only_when_done() && !done || self.reached.iter().any(|reached| reached.now.what == now.what) {
+                continue;
+            }
+            let (new, before) = (self.is_new(number, &now), self.before(number, &now.what).cloned());
+            self.reached.push(Reached { now, before, new });
+        }
+        let place = if self.list.is_empty() { 0 } else { number };
+        let Some(kept) = self.kept.get_mut(place) else { return; };
+        let was = kept.clone();
+        kept.done |= done && !self.list.is_empty();
+        for reached in self.reached.iter().filter(|reached| reached.new) {
+            match kept.best.iter_mut().find(|best| best.what == reached.now.what) {
+                Some(best) => *best = reached.now.clone(),
+                None => kept.best.push(reached.now.clone()),
+            }
+        }
+        if *kept != was {
+            let now = kept.write();
+            crate::remember::remember(&self.name_of(place), now);
+            self.keep_the_names();
+            crate::remember::write_down();
+        }
+    }
+
+    /// What the page of the result says about it, as hud_levels.rs draws it: every new best, and then the best of what was not.
+    pub(crate) fn lines(&self) -> Vec<Value> {
+        let mut lines: Vec<Value> = self.reached.iter().filter(|reached| reached.new).take(2).map(|reached| {
+            let now = &reached.now;
+            let (text, before) = reached.before.as_ref().map_or((now.kind.text(now.value), String::new()), |before| now.kind.both(now.value, before.value));
+            // 12.51 and 12.52 points read the same.
+            let before = if before.is_empty() || before == text { String::new() } else { filled(word("before"), &[&before]) };
+            json!({ "sign": word("new_best"), "text": format!("{} {text}", now.what).trim(), "before": before })
+        }).collect();
+        let old: Vec<String> = self.reached.iter().filter(|reached| !reached.new).filter_map(|reached| reached.before.as_ref()).map(Best::text).collect();
+        if !old.is_empty() {
+            lines.push(json!({ "text": filled(word("best_is"), &[&old.join(", ")]) }));
+        }
+        lines
+    }
+
+    // -- the page ---------------------------------------------------------------
+
+    /// "Best: Time 1:21", for the title of a game without levels; "" before there is one.
+    pub(crate) fn best_of_all(&self) -> String {
+        let best = if self.list.is_empty() { self.best_of(0) } else { String::new() };
+        if best.is_empty() { best } else { filled(word("best_is"), &[&best]) }
+    }
+
+    fn best_of(&self, number: usize) -> String {
+        self.kept.get(number).map_or(String::new(), |kept| kept.best.iter().map(Best::text).collect::<Vec<_>>().join(", "))
+    }
+
+    fn opened_by(&self, number: usize) -> String {
+        let what = match LEVELS_DO { "solve" => "solve_first", "finish" => "finish_first", _ => "win_first" };
+        filled(word(what), &[self.list[number.saturating_sub(1)].name])
+    }
+
+    fn tiles(&self) -> Vec<Tile> {
+        let next = self.waiting(0);
+        self.list.iter().enumerate().map(|(number, level)| Tile {
+            name: level.name.into(), place: level.map.into(), about: level.about.into(), goal: level.goal.into(),
+            light: level.light.into(),
+            news: level.news.into(), strength: if LEVELS.is_empty() { 0 } else { level.strength },
+            open: self.is_open(number), done: self.done(number), next: next == Some(number),
+            best: self.best_of(number), opened_by: self.opened_by(number),
+        }).collect()
+    }
+
+    /// The light of this level in words, or that of its map. "" where no level says anything about it, and under a roof.
+    pub(crate) fn light(&self, number: usize) -> &'static str {
+        let Some(level) = self.list.get(number).filter(|_| self.list.iter().any(|level| !level.weather.is_empty())) else { return ""; };
+        match MAPS.iter().find(|map| map.name == level.map) {
+            Some(map) if !map.around.is_empty() => "",
+            Some(map) if level.weather.is_empty() => map.weather,
+            _ => level.weather,
+        }
+    }
+
+    /// Puts them on their page as they are now. `page` is the one hud.json has.
+    pub(crate) fn lay_out(&mut self, hud: &mut Hud, page: Option<&str>) {
+        if self.list.is_empty() {
+            return;
+        }
+        let page = if self.page.is_empty() { page.map(str::to_string) } else { Some(self.page.clone()) };
+        if let Some((page, cards)) = crate::hud_levels::dress(hud, page.as_deref(), &self.tiles()) {
+            (self.page, self.cards) = (page, cards);
+        }
+    }
+
+    /// For a tester: where one is, and on a page also what is open and what was reached.
+    pub(crate) fn tell(&self, state: &mut Map<String, Value>, number: usize, whole: bool) {
+        if !self.reached.is_empty() {
+            let rows = self.reached.iter().map(|reached| json!({ "what": reached.now.text(), "new_best": reached.new })).collect::<Vec<_>>();
+            state.insert("records".into(), rows.into());
+        }
+        let Some(level) = self.list.get(number) else { return; };
+        state.insert("level".into(), level.name.into());
+        state.insert("level_number".into(), (number + 1).into());
+        if whole {
+            state.insert("levels_done".into(), self.kept.iter().filter(|kept| kept.done).count().into());
+            let rows = self.list.iter().enumerate().map(|(number, level)| json!({
+                "name": level.name, "open": self.is_open(number), "done": self.done(number), "best": self.best_of(number),
+            })).collect::<Vec<_>>();
+            state.insert("levels".into(), rows.into());
+        }
+    }
+}
+
+/// Under this name stands what is kept about a level.
+fn kept_under(level: &str) -> String {
+    for_this_test(format!("level: {level}"))
+}
+
+/// And under this one how the levels were called then.
+fn names_name() -> String {
+    for_this_test(crate::remember::THE_LEVELS.into())
+}
+
+/// The tests of the host play beside each other in one memory.
+fn for_this_test(name: String) -> String {
+    #[cfg(test)]
+    let name = format!("{name} {:?}", std::thread::current().id());
+    name
+}
+
+/// land.rs: two levels on one map, one in the morning and one in a stormy night. What the plan says about the light of the
+/// level counts more than what it says about the map.
+pub(crate) fn light_up(commands: &mut Commands, map: &str) {
+    let map = map.to_string();
+    commands.queue(move |world: &mut World| {
+        let Some(level) = world.get_resource::<crate::flow::DexFlow>().map(|flow| flow.level()) else { return; };
+        if !level.weather.is_empty() && level.map == map {
+            world.insert_resource(crate::look::DexSky::named(level.weather));
+            world.insert_resource(crate::weather::DexWeather::named(level.weather));
+        }
+    });
+}
+
+/// flow.rs, before every round: a map that stands there for good, built once in Startup, has the light of its level too.
+pub(crate) fn light_the_round(world: &mut World, words: &str) {
+    if words.is_empty() {
+        return;
+    }
+    world.insert_resource(crate::look::DexSky::named(words));
+    world.insert_resource(crate::weather::DexWeather::named(words));
+    if let Some(mut air) = world.get_resource_mut::<crate::look::DexAir>() {
+        air.at_once = true;
+    }
+}
+
+/// "Erase my progress" empties the memory all tests share.
+#[cfg(test)]
+pub(crate) static ALONE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const LINES: [(&str, &str); 4] = [("First", "a"), ("Second", "b"), ("Third", "c"), ("Fourth", "d")];
+
+    fn levels(free: bool) -> Levels {
+        let mut levels = Levels { free: Some(free), ..default() };
+        levels.take(&LINES);
+        levels.begin(&[]);
+        levels
+    }
+
+    fn open(levels: &Levels) -> Vec<bool> {
+        (0..levels.count()).map(|number| levels.is_open(number)).collect()
+    }
+
+    #[test]
+    fn winning_opens_the_next_and_losing_closes_nothing() {
+        let _alone = ALONE.lock().unwrap_or_else(|broken| broken.into_inner());
+        let mut now = levels(false);
+        assert_eq!((open(&now), now.begins(), now.after(0)), (vec![true, false, false, false], 0, None));
+        assert!(now.why_not(0).contains("First") && now.why_not(0) != "First", "it says what opens it, in the word of this kind of game");
+        now.close(0, false);
+        assert_eq!(open(&now), [true, false, false, false]);
+        now.close(0, true);
+        now.close(0, false);
+        assert_eq!((open(&now), now.after(0), now.goes_on(0)), (vec![true, true, false, false], Some(1), 1));
+        // A round of the game's own choice opens what lies before it too: nobody stands behind a closed door.
+        now.close(2, true);
+        assert_eq!((open(&now), now.begins(), now.goes_on(2)), (vec![true; 4], 1, 3));
+        // The game is closed and opened again.
+        let mut again = levels(false);
+        assert_eq!((again.kept.clone(), again.begins()), (now.kept.clone(), 1));
+        again.close(1, true);
+        assert_eq!(again.after(3), Some(3), "what still waits comes after the last one");
+        again.close(3, true);
+        assert_eq!((again.after(3), again.why_not(3), again.begins(), again.goes_on(3)), (None, word("no_next").to_string(), 0, 3));
+        // After "Erase my progress" only the first one is open.
+        for number in 0..4 {
+            crate::remember::forget(&again.name_of(number));
+        }
+        again.load();
+        assert_eq!(open(&again), [true, false, false, false]);
+        assert_eq!(open(&levels(true)), [true; 4]);
+    }
+
+    /// The same player after an update of the game that has these levels.
+    fn updated(lines: &[(&'static str, &'static str)]) -> Levels {
+        let mut levels = Levels { free: Some(false), ..default() };
+        levels.take(lines);
+        levels.begin(&[]);
+        levels
+    }
+
+    fn done(levels: &Levels) -> Vec<&'static str> {
+        levels.list.iter().enumerate().filter(|(number, _)| levels.done(*number)).map(|(_, level)| level.name).collect()
+    }
+
+    #[test]
+    fn a_level_with_another_name_is_still_done() {
+        let _alone = ALONE.lock().unwrap_or_else(|broken| broken.into_inner());
+        let mut now = levels(false);
+        for number in 0..3 {
+            now.new_round();
+            now.hear(number, "Moves", 10 + number, DexBest::Fewest);
+            now.close(number, true);
+        }
+        let place = json!({ "line": "Day 5", "number": 2, "level": "Third" });
+        crate::remember::remember(&crate::flow::place_name(), place);
+        // One has a new name, one is new, and two have changed their places.
+        let now = updated(&[("First", "a"), ("Prologue", "x"), ("The last bridge", "c"), ("second!", "b"), ("Fourth", "d")]);
+        assert_eq!(done(&now), ["First", "The last bridge", "second!"]);
+        assert_eq!((now.best_of(2).as_str(), now.best_of(3).as_str(), now.begins()), ("Moves 12", "Moves 11", 1));
+        assert_eq!(crate::remember::recall(&crate::flow::place_name()).unwrap()["level"], "The last bridge", "and Continue leads to it");
+        assert!(crate::remember::recall(&kept_under("Third")).is_none(), "nothing is kept twice");
+        // The next update calls all of them something else and builds them anew: how far one is stays, a record in another level is none.
+        let now = updated(&[("I", "1"), ("II", "2"), ("III", "3"), ("IV", "4"), ("V", "5")]);
+        assert_eq!((done(&now), now.best_of(2).as_str()), (vec!["I", "III", "IV"], ""));
+        // One is taken out: what was behind it does not slide.
+        let now = updated(&[("I", "1"), ("II", "2"), ("IV", "4"), ("V", "5"), ("VI", "6")]);
+        assert_eq!(done(&now), ["I", "IV"]);
+        for number in 0..5 {
+            crate::remember::forget(&now.name_of(number));
+        }
+        crate::remember::forget(&names_name());
+        crate::remember::forget(&crate::flow::place_name());
+    }
+
+    #[test]
+    fn a_result_is_as_exact_as_it_has_to_be() {
+        let mut now = levels(true);
+        assert_eq!((DexBest::Fastest.text(13.04), DexBest::Fastest.text(83.0), DexBest::Fastest.text(725.31)), ("0:13.04".into(), "1:23".into(), "12:05".into()));
+        assert_eq!(DexBest::Longest.both(81.62, 81.2), ("1:21.62".into(), "1:21.20".into()));
+        assert_eq!(DexBest::Longest.both(82.62, 81.2), ("1:22".into(), "1:21".into()));
+        assert!(now.hear(0, "Points", 16_777_217_u32, DexBest::Most));
+        assert_eq!(now.said[0].text(), "Points 16777217");
+        assert!(!now.hear(0, "Time", 0.0, DexBest::Fastest) && !now.hear(0, "Points", f64::MAX, DexBest::Most), "that was no result");
+        assert_eq!(now.said.len(), 1);
+    }
+
+    #[test]
+    fn the_best_of_every_level_is_kept() {
+        let _alone = ALONE.lock().unwrap_or_else(|broken| broken.into_inner());
+        let mut now = levels(true);
+        assert!(now.hear(0, "Time", 95.0, DexBest::Fastest) && now.hear(0, "Points", 10, DexBest::Most));
+        now.close(0, true);
+        assert_eq!(now.best_of(0), "Time 1:35, Points 10");
+        assert_eq!(now.lines()[0]["text"], "Time 1:35");
+        assert_eq!((now.lines().len(), &now.lines()[0]["before"]), (2, &json!("")), "the first time there is no before");
+        // Slower, but more points; said in every frame, the last word counts.
+        now.new_round();
+        assert!(now.hear(0, "Time", 5.0, DexBest::Fastest), "as long as it is faster");
+        assert!(!now.hear(0, "Time", 96.0, DexBest::Fastest) && now.hear(0, "Points", 12, DexBest::Most));
+        now.close(0, true);
+        assert_eq!(now.best_of(0), "Time 1:35, Points 12");
+        let lines = now.lines();
+        assert_eq!((lines.len(), &lines[0]["text"], &lines[1]["sign"]), (2, &json!("Points 12"), &Value::Null));
+        assert!(lines[0]["before"].as_str().unwrap().ends_with("10") && lines[1]["text"].as_str().unwrap().ends_with("Time 1:35"));
+        // Who gives up after three seconds was not fast, but his points are his.
+        now.new_round();
+        now.hear(0, "Time", 3.0, DexBest::Fastest);
+        now.hear(0, "Points", 20, DexBest::Most);
+        now.close(0, false);
+        assert_eq!((now.best_of(0).as_str(), now.best_of(1).as_str()), ("Time 1:35, Points 20", ""));
+        assert_eq!(levels(true).best_of(0), "Time 1:35, Points 20", "after closing the game too");
+        // Holding out: longer is better, and nothing at all is no record.
+        now.new_round();
+        assert!(now.hear(1, "Held out", 81.5, DexBest::Longest) && !now.hear(1, "Coins", 0, DexBest::Most));
+        now.close(1, false);
+        assert_eq!((now.best_of(1).as_str(), now.lines().len()), ("Held out 1:21", 1));
+        assert!(!now.hear(1, "Held out", f32::NAN, DexBest::Longest));
+        assert_eq!((DexBest::Fewest.text(12.0), DexBest::Most.text(3.5), DexBest::Longest.text(3600.0)), ("12".into(), "3.5".into(), clock_text(3600.0)));
+    }
+
+    #[test]
+    fn a_game_with_nothing_to_go_through_keeps_its_best_too() {
+        let _alone = ALONE.lock().unwrap_or_else(|broken| broken.into_inner());
+        let endless = || {
+            let mut levels = Levels::default();
+            levels.take(&LINES[..1]);
+            levels.begin(&[]);
+            levels
+        };
+        let mut now = endless();
+        assert_eq!((now.count(), now.goes_on(6), now.is_open(0)), (0, 6, true));
+        // Day after day in one garden: the number of the round has nothing to do with it.
+        now.hear(5, "Coins", 40, DexBest::Most);
+        now.close(5, true);
+        now.new_round();
+        assert!(!now.hear(6, "Coins", 30, DexBest::Most) && now.hear(6, "Coins", 41, DexBest::Most));
+        assert_eq!(endless().best_of(0), "Coins 40");
+        let mut state = Map::new();
+        now.tell(&mut state, 6, true);
+        assert!(state.is_empty(), "nothing is told about levels where there are none");
+    }
+
+    #[test]
+    fn the_cards_of_a_page_are_levels_when_nobody_has_said_more() {
+        let _alone = ALONE.lock().unwrap_or_else(|broken| broken.into_inner());
+        if !LEVELS.is_empty() {
+            return;
+        }
+        let mut now = Levels::default();
+        now.begin(&[("Day 1".into(), false), ("Day 2".into(), true)]);
+        assert_eq!((now.count(), open(&now)), (2, vec![true, false]));
+        let mut now = Levels::default();
+        now.begin(&[("Harbour".into(), false), ("Bridge".into(), false)]);
+        assert_eq!(open(&now), [true, true], "none of them is closed there");
+        assert_eq!(now.get(1).map(|level| level.name), Some("Bridge"));
+    }
+}

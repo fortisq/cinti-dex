@@ -1,0 +1,1365 @@
+#include "DexGameMode.h"
+
+#include "DexEvidence.h"
+
+#include "Animation/AnimSequence.h"
+#include "Animation/AnimSingleNodeInstance.h"
+#include "Animation/AnimationAsset.h"
+#include "Camera/CameraActor.h"
+#include "Camera/CameraComponent.h"
+#include "Components/InputComponent.h"
+#include "Components/SkeletalMeshComponent.h"
+#include "Components/StaticMeshComponent.h"
+#include "Dom/JsonObject.h"
+#include "Engine/GameViewportClient.h"
+#include "Engine/SkeletalMesh.h"
+#include "Engine/StaticMesh.h"
+#include "Engine/World.h"
+#include "EngineUtils.h"
+#include "HttpPath.h"
+#include "HttpServerModule.h"
+#include "HttpServerResponse.h"
+#include "IHttpRouter.h"
+#include "Policies/CondensedJsonPrintPolicy.h"
+#include "Serialization/JsonReader.h"
+#include "Serialization/JsonWriter.h"
+#include "StaticMeshResources.h"
+#include "GameFramework/Actor.h"
+#include "GameFramework/PlayerController.h"
+#include "GameFramework/SpectatorPawn.h"
+#include "HAL/FileManager.h"
+#include "HAL/PlatformMisc.h"
+#include "Materials/Material.h"
+#include "Materials/MaterialInterface.h"
+#include "Misc/CommandLine.h"
+#include "Misc/FileHelper.h"
+#include "Misc/Parse.h"
+#include "Modules/ModuleManager.h"
+#include "Serialization/JsonSerializer.h"
+#include "TimerManager.h"
+#include "UnrealClient.h"
+
+namespace
+{
+    bool IsCustomMaterial(const UMaterialInterface* Material)
+    {
+        if (!Material)
+        {
+            return false;
+        }
+        const FString Name = Material->GetName();
+        return !Name.Contains(TEXT("DefaultMaterial"))
+            && !Name.Contains(TEXT("WorldGridMaterial"));
+    }
+
+    void DexDebugLog(const FString& Message)
+    {
+        const FString Path = FPlatformMisc::GetEnvironmentVariable(TEXT("DEX_BRIDGE_DEBUG"));
+        if (Path.IsEmpty())
+        {
+            return;
+        }
+        const FString Line = FString::Printf(TEXT("[%s] %s\n"),
+                                             *FDateTime::Now().ToString(), *Message);
+        FFileHelper::SaveStringToFile(Line, *Path,
+                                      FFileHelper::EEncodingOptions::AutoDetect,
+                                      &IFileManager::Get(), FILEWRITE_Append);
+    }
+}
+
+ADexGameMode::ADexGameMode()
+{
+    bScreenshotRequested = false;
+    PrimaryActorTick.bCanEverTick = true;
+    // A pawn with its own mesh would add an untextured engine surface to the
+    // smoke report; the authored level is framed by the staged DexCamera.
+    DefaultPawnClass = ASpectatorPawn::StaticClass();
+    PlayerControllerClass = ADexPlayerController::StaticClass();
+}
+
+void ADexGameMode::Tick(float DeltaSeconds)
+{
+    Super::Tick(DeltaSeconds);
+    if (!bGameplayEnabled)
+    {
+        return;
+    }
+
+    FString Action;
+    while (PendingPilotActions.Dequeue(Action))
+    {
+        ApplyPilotAction(Action);
+    }
+
+    UpdatePilotMovement(DeltaSeconds);
+    UpdateCombat(DeltaSeconds);
+    UpdateEnemy(DeltaSeconds);
+    UpdateAnimationState(DeltaSeconds);
+    UpdateCamera();
+
+    StatePublishAccumulator += DeltaSeconds;
+    if (StatePublishAccumulator >= 0.1f)
+    {
+        StatePublishAccumulator = 0.0f;
+        PublishPilotState();
+    }
+}
+
+void ADexGameMode::EndPlay(const EEndPlayReason::Type EndPlayReason)
+{
+    ShutdownPilotBridge();
+    Super::EndPlay(EndPlayReason);
+}
+
+void ADexGameMode::MoveForward(float Value)
+{
+    MoveForwardAxis = Value;
+}
+
+void ADexGameMode::MoveRight(float Value)
+{
+    MoveRightAxis = Value;
+}
+
+void ADexGameMode::Attack()
+{
+    bPilotAttack = true;
+}
+
+void ADexGameMode::Interact()
+{
+    bPilotInteract = true;
+}
+
+void ADexGameMode::BeginPlay()
+{
+    Super::BeginPlay();
+
+    FParse::Value(FCommandLine::Get(), TEXT("DexSmokeOut="), SmokeOut);
+    FParse::Value(FCommandLine::Get(), TEXT("DexScreenshotOut="), ScreenshotOut);
+
+    UE_LOG(LogTemp, Display, TEXT("DEX_UNREAL_BOOT"));
+
+    // Frame the authored level with the staged DEX camera so the screenshot
+    // and the visible window both show the imported composition.
+    bCameraFound = false;
+    FVector CameraLocation(ForceInit);
+    FRotator CameraRotation(ForceInit);
+    if (APlayerController* PlayerController = GetWorld() ? GetWorld()->GetFirstPlayerController() : nullptr)
+    {
+        for (TActorIterator<ACameraActor> It(GetWorld()); It; ++It)
+        {
+            UE_LOG(LogTemp, Display, TEXT("DEX_UNREAL_CAMERA candidate=%s tag_count=%d"),
+                *It->GetName(), It->Tags.Num());
+            if (It->ActorHasTag(FName(TEXT("DexCamera"))))
+            {
+                PlayerController->SetViewTarget(*It);
+                bCameraFound = true;
+                CameraLocation = It->GetActorLocation();
+                CameraRotation = It->GetActorRotation();
+                UE_LOG(LogTemp, Display, TEXT("DEX_UNREAL_VIEW DexCamera loc=%s rot=%s"),
+                    *CameraLocation.ToString(), *CameraRotation.ToString());
+                break;
+            }
+        }
+        if (!bCameraFound)
+        {
+            // Fallback: park the pawn on the authored vantage point.
+            if (APawn* Pawn = PlayerController->GetPawn())
+            {
+                Pawn->SetActorLocation(FVector(0.0, -2400.0, 1000.0));
+                PlayerController->SetControlRotation(FRotator(-22.0, 90.0, 0.0));
+            }
+            UE_LOG(LogTemp, Warning, TEXT("DEX_UNREAL_VIEW fallback-pawn"));
+        }
+    }
+
+    int32 StaticComponents = 0;
+    int32 SkeletalComponents = 0;
+    int32 Surfaces = 0;
+    int32 TexturedSurfaces = 0;
+    int32 MissingTextureSurfaces = 0;
+    int32 AnimatedRigs = 0;
+    TSet<const UObject*> SeenMeshes;
+    TArray<TSharedPtr<FJsonValue>> MissingActors;
+    TArray<TSharedPtr<FJsonValue>> RigDetails;
+    TArray<TSharedPtr<FJsonValue>> Warnings;
+
+    if (UWorld* World = GetWorld())
+    {
+        for (TActorIterator<AActor> It(World); It; ++It)
+        {
+            AActor* Actor = *It;
+            if (!Actor)
+            {
+                continue;
+            }
+
+            TArray<UStaticMeshComponent*> StaticComps;
+            Actor->GetComponents<UStaticMeshComponent>(StaticComps);
+            for (UStaticMeshComponent* Comp : StaticComps)
+            {
+                if (!Comp)
+                {
+                    continue;
+                }
+                UStaticMesh* Mesh = Comp->GetStaticMesh();
+                if (!Mesh)
+                {
+                    continue;
+                }
+                ++StaticComponents;
+                SeenMeshes.Add(Mesh);
+                const int32 MaterialCount = Mesh->GetStaticMaterials().Num();
+                Surfaces += MaterialCount;
+                int32 ComponentMissing = 0;
+                for (int32 Index = 0; Index < MaterialCount; ++Index)
+                {
+                    if (IsCustomMaterial(Comp->GetMaterial(Index)))
+                    {
+                        ++TexturedSurfaces;
+                    }
+                    else
+                    {
+                        ++MissingTextureSurfaces;
+                        ++ComponentMissing;
+                    }
+                }
+                if (ComponentMissing > 0)
+                {
+                    TSharedPtr<FJsonObject> Entry = MakeShared<FJsonObject>();
+                    Entry->SetStringField(TEXT("actor"), Actor->GetActorNameOrLabel());
+                    Entry->SetStringField(TEXT("mesh"), Mesh->GetName());
+                    Entry->SetNumberField(TEXT("surfaces"), MaterialCount);
+                    Entry->SetNumberField(TEXT("missing"), ComponentMissing);
+                    MissingActors.Add(MakeShared<FJsonValueObject>(Entry));
+                }
+                if (Mesh->GetName().Contains(TEXT("chr")))
+                {
+                    TSharedPtr<FJsonObject> MeshInfo = MakeShared<FJsonObject>();
+                    MeshInfo->SetStringField(TEXT("actor"), Actor->GetActorNameOrLabel());
+                    MeshInfo->SetStringField(TEXT("mesh"), Mesh->GetName());
+                    if (const FStaticMeshRenderData* RenderData = Mesh->GetRenderData())
+                    {
+                        if (RenderData->LODResources.Num() > 0)
+                        {
+                            const FStaticMeshVertexBuffer& Buffer =
+                                RenderData->LODResources[0].VertexBuffers.StaticMeshVertexBuffer;
+                            MeshInfo->SetNumberField(TEXT("tex_coords"),
+                                                     Buffer.GetNumTexCoords());
+                            if (Buffer.GetNumVertices() > 0)
+                            {
+                                MeshInfo->SetStringField(
+                                    TEXT("uv0_first"),
+                                    Buffer.GetVertexUV(0, 0).ToString());
+                                if (Buffer.GetNumTexCoords() > 1)
+                                {
+                                    MeshInfo->SetStringField(
+                                        TEXT("uv1_first"),
+                                        Buffer.GetVertexUV(0, 1).ToString());
+                                }
+                            }
+                        }
+                    }
+                    TArray<TSharedPtr<FJsonValue>> SlotNames;
+                    for (int32 Index = 0; Index < MaterialCount; ++Index)
+                    {
+                        UMaterialInterface* SlotMaterial = Comp->GetMaterial(Index);
+                        SlotNames.Add(MakeShared<FJsonValueString>(
+                            SlotMaterial ? SlotMaterial->GetName() : TEXT("none")));
+                    }
+                    MeshInfo->SetArrayField(TEXT("materials"), SlotNames);
+                    RigDetails.Add(MakeShared<FJsonValueObject>(MeshInfo));
+                }
+            }
+
+            TArray<USkeletalMeshComponent*> SkeletalComps;
+            Actor->GetComponents<USkeletalMeshComponent>(SkeletalComps);
+            for (USkeletalMeshComponent* Comp : SkeletalComps)
+            {
+                if (!Comp)
+                {
+                    continue;
+                }
+                USkeletalMesh* Mesh = Comp->GetSkeletalMeshAsset();
+                if (!Mesh)
+                {
+                    continue;
+                }
+                ++SkeletalComponents;
+                SeenMeshes.Add(Mesh);
+                const int32 MaterialCount = Mesh->GetMaterials().Num();
+                Surfaces += MaterialCount;
+                int32 ComponentMissing = 0;
+                for (int32 Index = 0; Index < MaterialCount; ++Index)
+                {
+                    if (IsCustomMaterial(Comp->GetMaterial(Index)))
+                    {
+                        ++TexturedSurfaces;
+                    }
+                    else
+                    {
+                        ++MissingTextureSurfaces;
+                        ++ComponentMissing;
+                    }
+                }
+                if (ComponentMissing > 0)
+                {
+                    TSharedPtr<FJsonObject> Entry = MakeShared<FJsonObject>();
+                    Entry->SetStringField(TEXT("actor"), Actor->GetActorNameOrLabel());
+                    Entry->SetStringField(TEXT("mesh"), Mesh->GetName());
+                    Entry->SetNumberField(TEXT("surfaces"), MaterialCount);
+                    Entry->SetNumberField(TEXT("missing"), ComponentMissing);
+                    MissingActors.Add(MakeShared<FJsonValueObject>(Entry));
+                }
+                if (Comp->GetAnimInstance() || Comp->GetSingleNodeInstance())
+                {
+                    ++AnimatedRigs;
+                }
+            }
+        }
+    }
+
+    SetupGameplay();
+
+    if (!ScreenshotOut.IsEmpty())
+    {
+        // Capture after the view target has been applied and a few frames have
+        // rendered; requesting it in BeginPlay can snapshot the pre-switch view.
+        GetWorldTimerManager().SetTimer(CaptureTimer, this,
+                                        &ADexGameMode::CaptureScreenshot,
+                                        1.5f, false);
+    }
+
+    TSharedPtr<FJsonObject> Root = MakeShared<FJsonObject>();
+    Root->SetStringField(TEXT("schema"), TEXT("cinti-dex.unreal-smoke/1"));
+    Root->SetStringField(TEXT("engine"), TEXT("unreal"));
+    Root->SetStringField(TEXT("product"), TEXT(DEX_PRODUCT));
+    Root->SetStringField(TEXT("layout"), TEXT(DEX_LAYOUT));
+    Root->SetStringField(TEXT("level"), TEXT(DEX_LEVEL));
+    Root->SetBoolField(TEXT("ok"), Surfaces > 0 && MissingTextureSurfaces == 0);
+    Root->SetNumberField(TEXT("imported_models"), DEX_IMPORTED_MODELS);
+    Root->SetNumberField(TEXT("imported_textures"), DEX_IMPORTED_TEXTURES);
+    Root->SetNumberField(TEXT("imported_animations"), DEX_IMPORTED_ANIMATIONS);
+    Root->SetNumberField(TEXT("imported_audio"), DEX_IMPORTED_AUDIO);
+    Root->SetNumberField(TEXT("imported_materials"), DEX_IMPORTED_MATERIALS);
+    Root->SetNumberField(TEXT("anchors"), DEX_ANCHORS);
+    Root->SetNumberField(TEXT("models"), DEX_IMPORTED_MODELS);
+    Root->SetNumberField(TEXT("unique_meshes"), SeenMeshes.Num());
+    Root->SetNumberField(TEXT("static_mesh_components"), StaticComponents);
+    Root->SetNumberField(TEXT("skeletal_mesh_components"), SkeletalComponents);
+    Root->SetNumberField(TEXT("surfaces"), Surfaces);
+    Root->SetNumberField(TEXT("textured_surfaces"), TexturedSurfaces);
+    Root->SetNumberField(TEXT("missing_texture_surfaces"), MissingTextureSurfaces);
+    Root->SetNumberField(TEXT("animation_clips"), DEX_IMPORTED_ANIMATIONS);
+    Root->SetNumberField(TEXT("retargeted_animations"), DEX_RETARGETED_ANIMATIONS);
+    Root->SetNumberField(TEXT("ik_rigs"), DEX_IK_RIGS);
+    Root->SetNumberField(TEXT("ik_retargeters"), DEX_IK_RETARGETERS);
+    Root->SetNumberField(TEXT("animated_rigs"), AnimatedRigs);
+    Root->SetBoolField(TEXT("camera_found"), bCameraFound);
+    Root->SetStringField(TEXT("camera_location"), CameraLocation.ToString());
+    Root->SetStringField(TEXT("camera_rotation"), CameraRotation.ToString());
+    Root->SetStringField(TEXT("screenshot_path"), ScreenshotOut);
+
+    if (MissingTextureSurfaces > 0)
+    {
+        Warnings.Add(MakeShared<FJsonValueString>(
+            FString::Printf(TEXT("%d surface(s) have no custom material"), MissingTextureSurfaces)));
+    }
+    if (StaticComponents + SkeletalComponents == 0)
+    {
+        Warnings.Add(MakeShared<FJsonValueString>(TEXT("no mesh components were spawned")));
+    }
+    Root->SetArrayField(TEXT("warnings"), Warnings);
+    Root->SetArrayField(TEXT("missing_actors"), MissingActors);
+    Root->SetArrayField(TEXT("rigs"), RigDetails);
+
+    if (!SmokeOut.IsEmpty())
+    {
+        FString Output;
+        const TSharedRef<TJsonWriter<>> Writer = TJsonWriterFactory<>::Create(&Output);
+        FJsonSerializer::Serialize(Root.ToSharedRef(), Writer);
+        FFileHelper::SaveStringToFile(Output, *SmokeOut);
+        UE_LOG(LogTemp, Display, TEXT("DEX_UNREAL_READY %s"), *SmokeOut);
+    }
+    else
+    {
+        UE_LOG(LogTemp, Display, TEXT("DEX_UNREAL_READY no-report-path"));
+    }
+
+    if (!ScreenshotOut.IsEmpty() || !SmokeOut.IsEmpty())
+    {
+        // Evidence runs exit on their own; an interactive launch (live playtest)
+        // stays open until the tester or the harness closes it.
+        GetWorldTimerManager().SetTimer(
+            FinishTimer, this, &ADexGameMode::FinishSmoke,
+            ScreenshotOut.IsEmpty() ? 1.0f : 4.0f, false);
+    }
+}
+
+void ADexGameMode::CaptureScreenshot()
+{
+    if (APlayerController* PlayerController = GetWorld() ? GetWorld()->GetFirstPlayerController() : nullptr)
+    {
+        for (TActorIterator<ACameraActor> It(GetWorld()); It; ++It)
+        {
+            if (It->ActorHasTag(FName(TEXT("DexCamera"))))
+            {
+                PlayerController->SetViewTarget(*It);
+                break;
+            }
+        }
+    }
+    UE_LOG(LogTemp, Display, TEXT("DEX_UNREAL_CAPTURE %s"), *ScreenshotOut);
+    bScreenshotRequested = true;
+    FScreenshotRequest::RequestScreenshot(ScreenshotOut, false, false);
+}
+
+void ADexGameMode::FinishSmoke()
+{
+    if (APlayerController* PlayerController = GetWorld() ? GetWorld()->GetFirstPlayerController() : nullptr)
+    {
+        FVector ViewLocation(ForceInit);
+        FRotator ViewRotation(ForceInit);
+        PlayerController->GetPlayerViewPoint(ViewLocation, ViewRotation);
+        AActor* Target = PlayerController->GetViewTarget();
+        UE_LOG(LogTemp, Display, TEXT("DEX_UNREAL_EXIT view_loc=%s view_rot=%s target=%s"),
+            *ViewLocation.ToString(), *ViewRotation.ToString(),
+            Target ? *Target->GetName() : TEXT("none"));
+    }
+    else
+    {
+        UE_LOG(LogTemp, Display, TEXT("DEX_UNREAL_EXIT no-player-controller"));
+    }
+    FPlatformMisc::RequestExit(false);
+}
+
+// -- interactive pilot ----------------------------------------------------
+
+static UAnimSequence* LoadDexSequence(const TCHAR* AssetPath)
+{
+    if (!AssetPath || !*AssetPath)
+    {
+        return nullptr;
+    }
+    UAnimSequence* Sequence = LoadObject<UAnimSequence>(nullptr, AssetPath);
+    if (!Sequence)
+    {
+        UE_LOG(LogTemp, Warning, TEXT("DEX_UNREAL_ANIM missing=%s"), AssetPath);
+    }
+    return Sequence;
+}
+
+static void PlayDexClip(AActor* Actor, UAnimSequence* Sequence, bool bLoop)
+{
+    if (!Actor || !Sequence)
+    {
+        return;
+    }
+    USkeletalMeshComponent* MeshComponent = Actor->FindComponentByClass<USkeletalMeshComponent>();
+    if (!MeshComponent)
+    {
+        return;
+    }
+    MeshComponent->SetAnimationMode(EAnimationMode::AnimationSingleNode);
+    MeshComponent->PlayAnimation(Sequence, bLoop);
+    UE_LOG(LogTemp, Display, TEXT("DEX_UNREAL_ANIM actor=%s clip=%s loop=%d seconds=%.2f"),
+           *Actor->GetActorNameOrLabel(), *Sequence->GetName(), bLoop ? 1 : 0,
+           Sequence->GetPlayLength());
+}
+
+static void SetDexPlayRate(AActor* Actor, float Rate)
+{
+    if (!Actor)
+    {
+        return;
+    }
+    USkeletalMeshComponent* MeshComponent = Actor->FindComponentByClass<USkeletalMeshComponent>();
+    if (!MeshComponent)
+    {
+        return;
+    }
+    if (UAnimSingleNodeInstance* Instance = MeshComponent->GetSingleNodeInstance())
+    {
+        Instance->SetPlayRate(FMath::Clamp(Rate, 0.55f, 1.65f));
+    }
+}
+
+void ADexGameMode::SetRun(bool bRun)
+{
+    bRunHeld = bRun;
+}
+
+void ADexGameMode::PlayPlayerState(UAnimSequence* Sequence, bool bLoop)
+{
+    if (!Sequence || CurrentPlayerAnim == Sequence)
+    {
+        return;
+    }
+    PlayDexClip(PlayerActor, Sequence, bLoop);
+    CurrentPlayerAnim = Sequence;
+}
+
+void ADexGameMode::PlayEnemyState(UAnimSequence* Sequence, bool bLoop)
+{
+    if (!Sequence || CurrentEnemyAnim == Sequence)
+    {
+        return;
+    }
+    PlayDexClip(EnemyActor, Sequence, bLoop);
+    CurrentEnemyAnim = Sequence;
+}
+
+void ADexGameMode::UpdateAnimationState(float DeltaSeconds)
+{
+    UWorld* World = GetWorld();
+    if (!World)
+    {
+        return;
+    }
+    const float Now = World->GetTimeSeconds();
+    const float SafeDelta = FMath::Max(DeltaSeconds, 0.001f);
+
+    if (PlayerActor)
+    {
+        const FVector Current = PlayerActor->GetActorLocation();
+        const float Speed = FVector::Dist2D(Current, LastPlayerLocation) / SafeDelta;
+        LastPlayerLocation = Current;
+        if (Now >= PlayerAttackUntil)
+        {
+            UAnimSequence* Desired = Speed > 260.0f ? PlayerRunAnim
+                : (Speed > 20.0f ? PlayerWalkAnim : PlayerIdleAnim);
+            PlayPlayerState(Desired, true);
+            if (Desired == PlayerRunAnim)
+            {
+                SetDexPlayRate(PlayerActor, Speed / 400.0f);
+            }
+            else if (Desired == PlayerWalkAnim)
+            {
+                SetDexPlayRate(PlayerActor, Speed / 220.0f);
+            }
+            else
+            {
+                SetDexPlayRate(PlayerActor, 1.0f);
+            }
+        }
+    }
+
+    if (EnemyActor && !bEnemyDead)
+    {
+        const FVector Current = EnemyActor->GetActorLocation();
+        const float Speed = FVector::Dist2D(Current, LastEnemyLocation) / SafeDelta;
+        LastEnemyLocation = Current;
+        if (Now >= EnemyAttackUntil)
+        {
+            PlayEnemyState(Speed > 20.0f ? EnemyWalkAnim : EnemyIdleAnim, true);
+        }
+    }
+}
+
+void ADexGameMode::SetupGameplay()
+{
+    DexDebugLog(TEXT("SetupGameplay begin"));
+    UWorld* World = GetWorld();
+    if (!World)
+    {
+        return;
+    }
+
+    auto FindByLabel = [World](const FString& Label) -> AActor*
+    {
+        for (TActorIterator<AActor> It(World); It; ++It)
+        {
+            if (It->GetActorNameOrLabel().Equals(Label, ESearchCase::IgnoreCase))
+            {
+                return *It;
+            }
+        }
+        return nullptr;
+    };
+
+    for (TActorIterator<AActor> It(World); It; ++It)
+    {
+        AActor* Actor = *It;
+        if (!Actor)
+        {
+            continue;
+        }
+        if (Actor->ActorHasTag(FName(TEXT("DexPlayer"))))
+        {
+            PlayerActor = Actor;
+        }
+        else if (Actor->ActorHasTag(FName(TEXT("DexEnemy"))))
+        {
+            EnemyActor = Actor;
+        }
+        else if (Actor->ActorHasTag(FName(TEXT("DexQuestBoard"))))
+        {
+            QuestBoardActor = Actor;
+        }
+        else if (Actor->ActorHasTag(FName(TEXT("DexCrate"))))
+        {
+            CrateActors.Add(Actor);
+        }
+        if (Actor->ActorHasTag(FName(TEXT("DexCamera"))))
+        {
+            CameraActor = Actor;
+        }
+    }
+
+    if (!PlayerActor)
+    {
+        PlayerActor = FindByLabel(TEXT("PlayerSpawn"));
+    }
+    if (!EnemyActor)
+    {
+        EnemyActor = FindByLabel(TEXT("EnemyGuard"));
+    }
+    if (!QuestBoardActor)
+    {
+        QuestBoardActor = FindByLabel(TEXT("QuestBoard"));
+    }
+    if (!CameraActor)
+    {
+        CameraActor = FindByLabel(TEXT("DexCamera"));
+    }
+    if (CrateActors.Num() == 0)
+    {
+        for (TActorIterator<AActor> It(World); It; ++It)
+        {
+            AActor* Actor = *It;
+            if (Actor && Actor->GetActorNameOrLabel().StartsWith(TEXT("SupplyCrate")))
+            {
+                CrateActors.Add(Actor);
+            }
+        }
+    }
+
+    // The editor-Python spawner gives some actors default labels; fall back to
+    // the imported mesh names so gameplay does not depend on editor metadata.
+    if (!PlayerActor || !EnemyActor || !QuestBoardActor || CrateActors.Num() == 0)
+    {
+        for (TActorIterator<AActor> It(World); It; ++It)
+        {
+            AActor* Actor = *It;
+            UStaticMeshComponent* MeshComponent =
+                Actor ? Actor->FindComponentByClass<UStaticMeshComponent>() : nullptr;
+            if (!MeshComponent || !MeshComponent->GetStaticMesh())
+            {
+                continue;
+            }
+            const FString MeshName = MeshComponent->GetStaticMesh()->GetName().ToLower();
+            if (!PlayerActor && MeshName.Contains(TEXT("soldier")))
+            {
+                PlayerActor = Actor;
+            }
+            else if (!EnemyActor && MeshName.Contains(TEXT("headsman")))
+            {
+                EnemyActor = Actor;
+            }
+            else if (!QuestBoardActor &&
+                     (MeshName.Contains(TEXT("quest_board")) || MeshName.Contains(TEXT("banner"))))
+            {
+                QuestBoardActor = Actor;
+            }
+            else if (MeshName.Contains(TEXT("crate")) && !CrateActors.Contains(Actor))
+            {
+                CrateActors.Add(Actor);
+            }
+        }
+    }
+
+    if (PlayerActor)
+    {
+        PlayerLocation = PlayerActor->GetActorLocation();
+        PlayerSpawnLocation = PlayerLocation;
+        PlayerRotation = PlayerActor->GetActorRotation();
+        if (USceneComponent* Root = PlayerActor->GetRootComponent())
+        {
+            Root->SetMobility(EComponentMobility::Movable);
+        }
+        bPilotReady = true;
+    }
+    if (APlayerController* PlayerController = GetWorld() ? GetWorld()->GetFirstPlayerController() : nullptr)
+    {
+        DexDebugLog(FString::Printf(TEXT("playercontroller class=%s"),
+                                    *PlayerController->GetClass()->GetName()));
+    }
+    if (EnemyActor)
+    {
+        if (USceneComponent* Root = EnemyActor->GetRootComponent())
+        {
+            Root->SetMobility(EComponentMobility::Movable);
+        }
+    }
+
+    PlayerIdleAnim = LoadDexSequence(TEXT(DEX_PLAYER_IDLE));
+    PlayerWalkAnim = LoadDexSequence(TEXT(DEX_PLAYER_WALK));
+    PlayerRunAnim = LoadDexSequence(TEXT(DEX_PLAYER_RUN));
+    PlayerAttackAnim = LoadDexSequence(TEXT(DEX_PLAYER_ATTACK));
+    EnemyIdleAnim = LoadDexSequence(TEXT(DEX_ENEMY_IDLE));
+    EnemyWalkAnim = LoadDexSequence(TEXT(DEX_ENEMY_WALK));
+    EnemyAttackAnim = LoadDexSequence(TEXT(DEX_ENEMY_ATTACK));
+    LastPlayerLocation = PlayerActor ? PlayerActor->GetActorLocation() : PlayerLocation;
+    LastEnemyLocation = EnemyActor ? EnemyActor->GetActorLocation() : FVector::ZeroVector;
+    PlayPlayerState(PlayerIdleAnim, true);
+    PlayEnemyState(EnemyIdleAnim, true);
+
+    const bool bEvidenceLaunch = !ScreenshotOut.IsEmpty() || !SmokeOut.IsEmpty();
+    bGameplayEnabled = !bEvidenceLaunch && PlayerActor != nullptr;
+    bFollowCamera = bGameplayEnabled;
+
+    UE_LOG(LogTemp, Display,
+        TEXT("DEX_UNREAL_GAMEPLAY player=%s enemy=%s crates=%d board=%s gameplay=%s"),
+        PlayerActor ? *PlayerActor->GetActorNameOrLabel() : TEXT("none"),
+        EnemyActor ? *EnemyActor->GetActorNameOrLabel() : TEXT("none"),
+        CrateActors.Num(),
+        QuestBoardActor ? *QuestBoardActor->GetActorNameOrLabel() : TEXT("none"),
+        bGameplayEnabled ? TEXT("true") : TEXT("false"));
+    DexDebugLog(FString::Printf(
+        TEXT("gameplay player=%s enemy=%s crates=%d board=%s enabled=%s smoke=%s screenshot=%s"),
+        PlayerActor ? *PlayerActor->GetActorNameOrLabel() : TEXT("none"),
+        EnemyActor ? *EnemyActor->GetActorNameOrLabel() : TEXT("none"),
+        CrateActors.Num(),
+        QuestBoardActor ? *QuestBoardActor->GetActorNameOrLabel() : TEXT("none"),
+        bGameplayEnabled ? TEXT("true") : TEXT("false"),
+        SmokeOut.IsEmpty() ? TEXT("false") : TEXT("true"),
+        ScreenshotOut.IsEmpty() ? TEXT("false") : TEXT("true")));
+
+    PublishPilotState();
+
+    if (!bGameplayEnabled)
+    {
+        DexDebugLog(TEXT("gameplay disabled; bridge not started"));
+        return;
+    }
+
+    FString PortText = FPlatformMisc::GetEnvironmentVariable(TEXT("DEX_BRIDGE_PORT"));
+    if (PortText.IsEmpty())
+    {
+        FParse::Value(FCommandLine::Get(), TEXT("dex-bridge="), PortText);
+    }
+    DexDebugLog(FString::Printf(TEXT("bridge port text='%s'"), *PortText));
+    if (PortText.IsEmpty())
+    {
+        DexDebugLog(TEXT("no bridge port; not starting"));
+        return;
+    }
+    const int32 Port = FCString::Atoi(*PortText);
+    if (Port <= 0 || Port > 65535)
+    {
+        UE_LOG(LogTemp, Error, TEXT("DEX_PILOT_BRIDGE invalid port '%s'"), *PortText);
+        return;
+    }
+    SetupPilotBridge(static_cast<uint32>(Port));
+}
+
+void ADexGameMode::SetupPilotBridge(uint32 Port)
+{
+    FModuleManager::Get().LoadModule(TEXT("HTTPServer"));
+    DexDebugLog(FString::Printf(TEXT("SetupPilotBridge port=%u available=%s"),
+                                Port, FHttpServerModule::IsAvailable() ? TEXT("true") : TEXT("false")));
+    if (!FHttpServerModule::IsAvailable())
+    {
+        UE_LOG(LogTemp, Error, TEXT("DEX_PILOT_BRIDGE HTTPServer module is unavailable"));
+        return;
+    }
+
+    FHttpServerModule& Module = FHttpServerModule::Get();
+    HttpRouter = Module.GetHttpRouter(Port, true);
+    DexDebugLog(FString::Printf(TEXT("http router valid=%s"),
+                                HttpRouter.IsValid() ? TEXT("true") : TEXT("false")));
+    if (!HttpRouter.IsValid())
+    {
+        UE_LOG(LogTemp, Error, TEXT("DEX_PILOT_BRIDGE could not bind 127.0.0.1:%u"), Port);
+        return;
+    }
+
+    StateRoute = HttpRouter->BindRoute(
+        FHttpPath(TEXT("/state")), EHttpServerRequestVerbs::VERB_GET,
+        FHttpRequestHandler::CreateUObject(this, &ADexGameMode::HandleStateRequest));
+    ActRoute = HttpRouter->BindRoute(
+        FHttpPath(TEXT("/act")), EHttpServerRequestVerbs::VERB_POST,
+        FHttpRequestHandler::CreateUObject(this, &ADexGameMode::HandleActRequest));
+    HealthRoute = HttpRouter->BindRoute(
+        FHttpPath(TEXT("/health")), EHttpServerRequestVerbs::VERB_GET,
+        FHttpRequestHandler::CreateUObject(this, &ADexGameMode::HandleHealthRequest));
+
+    if (!StateRoute.IsValid() || !ActRoute.IsValid() || !HealthRoute.IsValid())
+    {
+        UE_LOG(LogTemp, Error, TEXT("DEX_PILOT_BRIDGE route binding failed"));
+        DexDebugLog(TEXT("route binding failed"));
+        ShutdownPilotBridge();
+        return;
+    }
+
+    Module.StartAllListeners();
+    BridgePort = Port;
+    bBridgeReady = true;
+    DexDebugLog(FString::Printf(TEXT("bridge listening on 127.0.0.1:%u"), Port));
+    UE_LOG(LogTemp, Display, TEXT("DEX_PILOT_BRIDGE url=http://127.0.0.1:%u"), Port);
+}
+
+void ADexGameMode::ShutdownPilotBridge()
+{
+    if (HttpRouter.IsValid())
+    {
+        if (StateRoute.IsValid())
+        {
+            HttpRouter->UnbindRoute(StateRoute);
+        }
+        if (ActRoute.IsValid())
+        {
+            HttpRouter->UnbindRoute(ActRoute);
+        }
+        if (HealthRoute.IsValid())
+        {
+            HttpRouter->UnbindRoute(HealthRoute);
+        }
+    }
+    HttpRouter.Reset();
+    bBridgeReady = false;
+}
+
+FVector ADexGameMode::PilotApproachTarget(float& OutStopDistance) const
+{
+    OutStopDistance = 180.0f;
+    FVector Target = QuestBoardActor ? QuestBoardActor->GetActorLocation() : PlayerLocation;
+
+    if (Quest == 0)
+    {
+        float Best = TNumericLimits<float>::Max();
+        for (AActor* Crate : CrateActors)
+        {
+            if (!Crate || Crate->IsHidden())
+            {
+                continue;
+            }
+            const float Distance = FVector::Dist2D(PlayerLocation, Crate->GetActorLocation());
+            if (Distance < Best)
+            {
+                Best = Distance;
+                Target = Crate->GetActorLocation();
+            }
+        }
+        if (Best == TNumericLimits<float>::Max())
+        {
+            OutStopDistance = 280.0f;
+        }
+        return Target;
+    }
+    if (Quest == 1)
+    {
+        OutStopDistance = 280.0f;
+        return Target;
+    }
+    if (EnemyActor && !bEnemyDead)
+    {
+        OutStopDistance = 220.0f;
+        return EnemyActor->GetActorLocation();
+    }
+    OutStopDistance = 0.0f;
+    return PlayerLocation;
+}
+
+int32 ADexGameMode::CratesRemaining() const
+{
+    int32 Remaining = 0;
+    for (AActor* Crate : CrateActors)
+    {
+        if (Crate && !Crate->IsHidden())
+        {
+            ++Remaining;
+        }
+    }
+    return Remaining;
+}
+
+void ADexGameMode::ApplyPilotAction(const FString& InAction)
+{
+    if (!bGameplayEnabled || !PlayerActor || !GetWorld())
+    {
+        return;
+    }
+    const FString Action = InAction.TrimStartAndEnd().ToLower();
+    const float Now = GetWorld()->GetTimeSeconds();
+    PilotDirection = FVector::ZeroVector;
+    PilotDirectionUntil = 0.0f;
+    PilotGoalUntil = 0.0f;
+
+    if (Action == TEXT("approach"))
+    {
+        PilotGoal = PilotApproachTarget(PilotStopDistance);
+        PilotGoalUntil = Now + 4.0f;
+    }
+    else if (Action == TEXT("forward"))
+    {
+        PilotDirection = FVector(0.0f, 1.0f, 0.0f);
+        PilotDirectionUntil = Now + 0.8f;
+    }
+    else if (Action == TEXT("back"))
+    {
+        PilotDirection = FVector(0.0f, -1.0f, 0.0f);
+        PilotDirectionUntil = Now + 0.8f;
+    }
+    else if (Action == TEXT("left"))
+    {
+        PilotDirection = FVector(-1.0f, 0.0f, 0.0f);
+        PilotDirectionUntil = Now + 0.8f;
+    }
+    else if (Action == TEXT("right"))
+    {
+        PilotDirection = FVector(1.0f, 0.0f, 0.0f);
+        PilotDirectionUntil = Now + 0.8f;
+    }
+    else if (Action == TEXT("retreat"))
+    {
+        if (EnemyActor)
+        {
+            FVector Away = PlayerLocation - EnemyActor->GetActorLocation();
+            Away.Z = 0.0f;
+            PilotDirection = Away.GetSafeNormal();
+            PilotDirectionUntil = Now + 0.9f;
+        }
+    }
+    else if (Action == TEXT("attack"))
+    {
+        bPilotAttack = true;
+    }
+    else if (Action == TEXT("interact"))
+    {
+        bPilotInteract = true;
+    }
+    else if (Action == TEXT("walk"))
+    {
+        bWalkMode = true;
+    }
+    else if (Action == TEXT("run"))
+    {
+        bWalkMode = false;
+        bRunHeld = true;
+    }
+}
+
+void ADexGameMode::UpdatePilotMovement(float DeltaSeconds)
+{
+    FVector Move = FVector::ZeroVector;
+    if (FMath::Abs(MoveForwardAxis) > 0.01f)
+    {
+        Move += FVector(0.0f, 1.0f, 0.0f) * MoveForwardAxis;
+    }
+    if (FMath::Abs(MoveRightAxis) > 0.01f)
+    {
+        Move += FVector(1.0f, 0.0f, 0.0f) * MoveRightAxis;
+    }
+
+    const float Now = GetWorld() ? GetWorld()->GetTimeSeconds() : 0.0f;
+    FVector PilotMove = FVector::ZeroVector;
+    if (Now < PilotGoalUntil)
+    {
+        FVector Delta = PilotGoal - PlayerLocation;
+        Delta.Z = 0.0f;
+        if (Delta.Size() > FMath::Max(5.0f, PilotStopDistance))
+        {
+            PilotMove = Delta.GetSafeNormal();
+        }
+    }
+    if (Now < PilotDirectionUntil)
+    {
+        PilotMove += PilotDirection;
+    }
+    const bool bPilotDriven = !PilotMove.IsNearlyZero();
+    if (bPilotDriven)
+    {
+        Move += PilotMove.GetSafeNormal();
+    }
+    if (Move.IsNearlyZero())
+    {
+        return;
+    }
+
+    Move = Move.GetSafeNormal();
+    const float Speed = bPilotDriven
+        ? (bWalkMode ? 220.0f : 400.0f)
+        : (bRunHeld ? 450.0f : 220.0f);
+    PlayerLocation += Move * Speed * DeltaSeconds;
+    PlayerRotation.Yaw = FMath::RadiansToDegrees(FMath::Atan2(Move.X, -Move.Y));
+
+    PlayerActor->SetActorLocation(PlayerLocation, false, nullptr, ETeleportType::TeleportPhysics);
+    PlayerActor->SetActorRotation(PlayerRotation);
+}
+
+void ADexGameMode::UpdateCombat(float DeltaSeconds)
+{
+    AttackCooldown = FMath::Max(0.0f, AttackCooldown - DeltaSeconds);
+    if (bPilotAttack)
+    {
+        if (AttackCooldown <= 0.0f)
+        {
+            PerformAttack();
+        }
+        bPilotAttack = false;
+    }
+    if (bPilotInteract)
+    {
+        PerformInteract();
+        bPilotInteract = false;
+    }
+}
+
+void ADexGameMode::PerformAttack()
+{
+    if (!EnemyActor || bEnemyDead)
+    {
+        return;
+    }
+    AttackCooldown = 0.5f;
+    ++AttackCount;
+    if (PlayerAttackAnim)
+    {
+        CurrentPlayerAnim = nullptr;
+        PlayerAttackUntil = GetWorld()->GetTimeSeconds() + PlayerAttackAnim->GetPlayLength();
+        PlayPlayerState(PlayerAttackAnim, false);
+    }
+    else
+    {
+        PlayerAttackUntil = GetWorld()->GetTimeSeconds() + 0.4f;
+    }
+    if (FVector::Dist2D(PlayerLocation, EnemyActor->GetActorLocation()) < 320.0f)
+    {
+        EnemyHealth -= 20;
+        if (EnemyHealth <= 0)
+        {
+            EnemyHealth = 0;
+            bEnemyDead = true;
+            EnemyActor->SetActorHiddenInGame(true);
+            EnemyActor->SetActorEnableCollision(false);
+        }
+    }
+}
+
+void ADexGameMode::PerformInteract()
+{
+    for (AActor* Crate : CrateActors)
+    {
+        if (!Crate || Crate->IsHidden())
+        {
+            continue;
+        }
+        if (FVector::Dist2D(PlayerLocation, Crate->GetActorLocation()) < 240.0f)
+        {
+            Crate->SetActorHiddenInGame(true);
+            Crate->SetActorEnableCollision(false);
+            Quest = FMath::Max(Quest, 1);
+        }
+    }
+    if (Quest == 1 && QuestBoardActor &&
+        FVector::Dist2D(PlayerLocation, QuestBoardActor->GetActorLocation()) < 300.0f)
+    {
+        Quest = 2;
+    }
+}
+
+void ADexGameMode::UpdateEnemy(float DeltaSeconds)
+{
+    EnemyCooldown = FMath::Max(0.0f, EnemyCooldown - DeltaSeconds);
+    if (!EnemyActor || bEnemyDead)
+    {
+        return;
+    }
+
+    FVector EnemyLocation = EnemyActor->GetActorLocation();
+    const float Distance = FVector::Dist2D(PlayerLocation, EnemyLocation);
+    if (Distance < 800.0f && Distance > 180.0f)
+    {
+        FVector Direction = PlayerLocation - EnemyLocation;
+        Direction.Z = 0.0f;
+        Direction = Direction.GetSafeNormal();
+        EnemyLocation += Direction * 220.0f * DeltaSeconds;
+        EnemyActor->SetActorLocation(EnemyLocation, false, nullptr, ETeleportType::TeleportPhysics);
+        FRotator EnemyRotation = EnemyActor->GetActorRotation();
+        EnemyRotation.Yaw = FMath::RadiansToDegrees(FMath::Atan2(Direction.X, -Direction.Y));
+        EnemyActor->SetActorRotation(EnemyRotation);
+    }
+    if (Distance <= 190.0f && EnemyCooldown <= 0.0f)
+    {
+        EnemyCooldown = 1.2f;
+        if (EnemyAttackAnim)
+        {
+            CurrentEnemyAnim = nullptr;
+            EnemyAttackUntil = GetWorld()->GetTimeSeconds()
+                + EnemyAttackAnim->GetPlayLength();
+            PlayEnemyState(EnemyAttackAnim, false);
+        }
+        else
+        {
+            EnemyAttackUntil = GetWorld()->GetTimeSeconds() + 0.4f;
+        }
+        Health -= 10;
+        if (Health <= 0)
+        {
+            Health = 100;
+            PlayerLocation = PlayerSpawnLocation;
+            PlayerActor->SetActorLocation(PlayerLocation, false, nullptr, ETeleportType::TeleportPhysics);
+        }
+    }
+}
+
+void ADexGameMode::UpdateCamera()
+{
+    if (!bFollowCamera || !CameraActor)
+    {
+        return;
+    }
+    const FVector CameraLocation = PlayerLocation + FVector(0.0f, -750.0f, 420.0f);
+    const FVector Focus = PlayerLocation + FVector(0.0f, 0.0f, 115.0f);
+    CameraActor->SetActorLocation(CameraLocation, false, nullptr, ETeleportType::TeleportPhysics);
+    CameraActor->SetActorRotation((Focus - CameraLocation).Rotation());
+}
+
+void ADexGameMode::PublishPilotState()
+{
+    if (!PlayerActor)
+    {
+        return;
+    }
+
+    const int32 Remaining = CratesRemaining();
+    float ObjectiveDistance = 0.0f;
+    if (Quest == 0)
+    {
+        float Best = TNumericLimits<float>::Max();
+        for (AActor* Crate : CrateActors)
+        {
+            if (!Crate || Crate->IsHidden())
+            {
+                continue;
+            }
+            Best = FMath::Min(Best, FVector::Dist2D(PlayerLocation, Crate->GetActorLocation()));
+        }
+        if (Best == TNumericLimits<float>::Max() && QuestBoardActor)
+        {
+            Best = FVector::Dist2D(PlayerLocation, QuestBoardActor->GetActorLocation());
+        }
+        ObjectiveDistance = (Best == TNumericLimits<float>::Max()) ? 0.0f : Best;
+    }
+    else if (Quest == 1 && QuestBoardActor)
+    {
+        ObjectiveDistance = FVector::Dist2D(PlayerLocation, QuestBoardActor->GetActorLocation());
+    }
+
+    const bool bEnemyAlive = EnemyActor && !bEnemyDead;
+    const float EnemyDistance = bEnemyAlive
+        ? FVector::Dist2D(PlayerLocation, EnemyActor->GetActorLocation())
+        : -1.0f;
+
+    auto MakeActorJson = [](const FVector& Location, int32 InHealth, bool bVisible, bool bDead)
+    {
+        TSharedPtr<FJsonObject> Object = MakeShared<FJsonObject>();
+        // Report Unity/Godot-style metres: x=X, y=Z, z=Y.
+        Object->SetNumberField(TEXT("x"), Location.X / 100.0);
+        Object->SetNumberField(TEXT("y"), Location.Z / 100.0);
+        Object->SetNumberField(TEXT("z"), Location.Y / 100.0);
+        Object->SetNumberField(TEXT("health"), InHealth);
+        Object->SetBoolField(TEXT("visible"), bVisible);
+        Object->SetBoolField(TEXT("dead"), bDead);
+        return Object;
+    };
+
+    TSharedPtr<FJsonObject> Root = MakeShared<FJsonObject>();
+    Root->SetStringField(TEXT("game"), TEXT(DEX_PRODUCT));
+    Root->SetStringField(TEXT("objective"),
+        Quest == 0
+            ? FString::Printf(TEXT("Recover the supplies (%d crate(s) left), then report to the quest board"), Remaining)
+            : Quest == 1 ? TEXT("Report to the quest board") : TEXT("Quest complete"));
+    Root->SetNumberField(TEXT("quest"), Quest);
+    Root->SetNumberField(TEXT("crates_remaining"), Remaining);
+    Root->SetNumberField(TEXT("attacks"), AttackCount);
+    Root->SetObjectField(TEXT("player"),
+        MakeActorJson(PlayerLocation, Health, true, false));
+    Root->SetObjectField(TEXT("enemy"),
+        MakeActorJson(EnemyActor ? EnemyActor->GetActorLocation() : FVector::ZeroVector,
+                      FMath::Max(0, EnemyHealth), bEnemyAlive, bEnemyDead));
+    Root->SetNumberField(TEXT("distance_to_objective"), ObjectiveDistance / 100.0);
+    Root->SetNumberField(TEXT("distance_to_enemy"), EnemyDistance / 100.0);
+    Root->SetStringField(TEXT("player_animation"),
+        CurrentPlayerAnim ? CurrentPlayerAnim->GetName() : TEXT("none"));
+    Root->SetStringField(TEXT("enemy_animation"),
+        CurrentEnemyAnim ? CurrentEnemyAnim->GetName() : TEXT("none"));
+
+    TSharedPtr<FJsonObject> Actions = MakeShared<FJsonObject>();
+    Actions->SetStringField(TEXT("approach"),
+        Quest == 0 ? TEXT("move toward the nearest supply crate")
+                   : Quest == 1 ? TEXT("move toward the quest board")
+                                : bEnemyAlive ? TEXT("move toward the enemy")
+                                              : TEXT("no objective remains"));
+    Actions->SetStringField(TEXT("interact"),
+        Quest == 0 ? TEXT("pick up a supply crate when within 2.4 m")
+                   : Quest == 1 ? TEXT("report at the quest board when within 3 m")
+                                : TEXT("no interaction remains"));
+    Actions->SetStringField(TEXT("attack"),
+        bEnemyAlive ? TEXT("strike the enemy when within 3.2 m") : TEXT("no enemy remains"));
+    Actions->SetStringField(TEXT("retreat"),
+        bEnemyAlive ? TEXT("back away from the enemy") : TEXT("no enemy remains"));
+    Actions->SetStringField(TEXT("wait"), TEXT("hold position and observe"));
+    Root->SetObjectField(TEXT("actions"), Actions);
+
+    FString Output;
+    const TSharedRef<TJsonWriter<>> Writer = TJsonWriterFactory<>::Create(&Output);
+    if (FJsonSerializer::Serialize(Root.ToSharedRef(), Writer))
+    {
+        FScopeLock Lock(&StateLock);
+        BridgeStateJson = Output;
+    }
+}
+
+bool ADexGameMode::HandleStateRequest(const FHttpServerRequest& Request,
+                                      const FHttpResultCallback& OnComplete)
+{
+    FString Json;
+    {
+        FScopeLock Lock(&StateLock);
+        Json = BridgeStateJson;
+    }
+    if (Json.IsEmpty())
+    {
+        Json = TEXT("{\"ready\":false}");
+    }
+    OnComplete(FHttpServerResponse::Create(Json, TEXT("application/json")));
+    return true;
+}
+
+bool ADexGameMode::HandleActRequest(const FHttpServerRequest& Request,
+                                    const FHttpResultCallback& OnComplete)
+{
+    FString Body;
+    if (Request.Body.Num() > 0)
+    {
+        FUTF8ToTCHAR Converter(reinterpret_cast<const ANSICHAR*>(Request.Body.GetData()),
+                               Request.Body.Num());
+        Body = FString(Converter.Length(), Converter.Get());
+    }
+
+    TSharedPtr<FJsonObject> JsonObject;
+    const TSharedRef<TJsonReader<>> Reader = TJsonReaderFactory<>::Create(Body);
+    FString Action;
+    FString RequestId;
+    if (!FJsonSerializer::Deserialize(Reader, JsonObject) || !JsonObject.IsValid() ||
+        !JsonObject->TryGetStringField(TEXT("action"), Action))
+    {
+        OnComplete(FHttpServerResponse::Error(
+            EHttpServerResponseCodes::BadRequest, TEXT("invalid_request"),
+            TEXT("body must be JSON with an action field")));
+        return true;
+    }
+    JsonObject->TryGetStringField(TEXT("request_id"), RequestId);
+    Action = Action.TrimStartAndEnd().ToLower();
+    if (!IsPilotAction(Action))
+    {
+        OnComplete(FHttpServerResponse::Error(
+            EHttpServerResponseCodes::BadRequest, TEXT("unknown_action"),
+            FString::Printf(TEXT("unknown action: %s"), *Action)));
+        return true;
+    }
+
+    PendingPilotActions.Enqueue(Action);
+
+    TSharedPtr<FJsonObject> Reply = MakeShared<FJsonObject>();
+    Reply->SetBoolField(TEXT("ok"), true);
+    Reply->SetStringField(TEXT("action"), Action);
+    Reply->SetStringField(TEXT("request_id"), RequestId);
+    FString Output;
+    const TSharedRef<TJsonWriter<>> Writer = TJsonWriterFactory<>::Create(&Output);
+    FJsonSerializer::Serialize(Reply.ToSharedRef(), Writer);
+    OnComplete(FHttpServerResponse::Create(Output, TEXT("application/json")));
+    return true;
+}
+
+bool ADexGameMode::HandleHealthRequest(const FHttpServerRequest& Request,
+                                       const FHttpResultCallback& OnComplete)
+{
+    const FString Body = FString::Printf(
+        TEXT("{\"ok\":true,\"port\":%u,\"ready\":%s}"), BridgePort,
+        (bPilotReady.load() && bBridgeReady.load()) ? TEXT("true") : TEXT("false"));
+    OnComplete(FHttpServerResponse::Create(Body, TEXT("application/json")));
+    return true;
+}
+
+bool ADexGameMode::IsPilotAction(const FString& Action)
+{
+    return Action == TEXT("approach") || Action == TEXT("forward") ||
+           Action == TEXT("back") || Action == TEXT("left") ||
+           Action == TEXT("right") || Action == TEXT("attack") ||
+           Action == TEXT("interact") || Action == TEXT("retreat") ||
+           Action == TEXT("wait") || Action == TEXT("walk") ||
+           Action == TEXT("run");
+}
+
+// -- input ----------------------------------------------------------------
+
+void ADexPlayerController::SetupInputComponent()
+{
+    Super::SetupInputComponent();
+    DexDebugLog(TEXT("SetupInputComponent"));
+    if (!InputComponent)
+    {
+        DexDebugLog(TEXT("SetupInputComponent has no InputComponent"));
+        return;
+    }
+    InputComponent->BindAxis(TEXT("DexMoveForward"), this, &ADexPlayerController::MoveForward);
+    InputComponent->BindAxis(TEXT("DexMoveRight"), this, &ADexPlayerController::MoveRight);
+    InputComponent->BindAction(TEXT("DexAttack"), IE_Pressed, this, &ADexPlayerController::Attack);
+    InputComponent->BindAction(TEXT("DexInteract"), IE_Pressed, this, &ADexPlayerController::Interact);
+    InputComponent->BindAction(TEXT("DexRun"), IE_Pressed, this, &ADexPlayerController::StartRun);
+    InputComponent->BindAction(TEXT("DexRun"), IE_Released, this, &ADexPlayerController::StopRun);
+}
+
+void ADexPlayerController::MoveForward(float Value)
+{
+    DexDebugLog(FString::Printf(TEXT("MoveForward %.3f"), Value));
+    if (ADexGameMode* Mode = GetWorld() ? GetWorld()->GetAuthGameMode<ADexGameMode>() : nullptr)
+    {
+        Mode->MoveForward(Value);
+    }
+}
+
+void ADexPlayerController::MoveRight(float Value)
+{
+    if (ADexGameMode* Mode = GetWorld() ? GetWorld()->GetAuthGameMode<ADexGameMode>() : nullptr)
+    {
+        Mode->MoveRight(Value);
+    }
+}
+
+void ADexPlayerController::Attack()
+{
+    DexDebugLog(TEXT("Attack input"));
+    if (ADexGameMode* Mode = GetWorld() ? GetWorld()->GetAuthGameMode<ADexGameMode>() : nullptr)
+    {
+        Mode->Attack();
+    }
+}
+
+void ADexPlayerController::Interact()
+{
+    if (ADexGameMode* Mode = GetWorld() ? GetWorld()->GetAuthGameMode<ADexGameMode>() : nullptr)
+    {
+        Mode->Interact();
+    }
+}
+
+void ADexPlayerController::StartRun()
+{
+    if (ADexGameMode* Mode = GetWorld() ? GetWorld()->GetAuthGameMode<ADexGameMode>() : nullptr)
+    {
+        Mode->SetRun(true);
+    }
+}
+
+void ADexPlayerController::StopRun()
+{
+    if (ADexGameMode* Mode = GetWorld() ? GetWorld()->GetAuthGameMode<ADexGameMode>() : nullptr)
+    {
+        Mode->SetRun(false);
+    }
+}

@@ -1,0 +1,159 @@
+#pragma once
+
+#include "CoreMinimal.h"
+#include "Containers/Queue.h"
+#include "GameFramework/GameModeBase.h"
+#include "GameFramework/PlayerController.h"
+#include "HAL/CriticalSection.h"
+#include "HttpRequestHandler.h"
+#include "HttpResultCallback.h"
+#include "HttpRouteHandle.h"
+#include "HttpServerRequest.h"
+#include "Templates/SharedPointer.h"
+#include <atomic>
+#include "DexGameMode.generated.h"
+
+class IHttpRouter;
+class ADexPlayerController;
+class UAnimSequence;
+
+/**
+ * Boot-time evidence recorder and interactive pilot host.
+ *
+ * The packaged game writes a JSON smoke report that the Cinti DEX harness
+ * consumes for RG-015/RG-016. The report includes the imported asset counts
+ * compiled into the build plus the live component/material counts from the
+ * authored level, so a primitive or untextured build cannot pass silently.
+ *
+ * Interactive launches also enable a third-person supply quest and a
+ * loopback-only pilot bridge (GET /state, POST /act) for live playtests.
+ */
+UCLASS()
+class __MODULE_API__ ADexGameMode : public AGameModeBase
+{
+    GENERATED_BODY()
+
+public:
+    ADexGameMode();
+
+    virtual void Tick(float DeltaSeconds) override;
+    virtual void EndPlay(const EEndPlayReason::Type EndPlayReason) override;
+
+    void MoveForward(float Value);
+    void MoveRight(float Value);
+    void Attack();
+    void Interact();
+    void SetRun(bool bRun);
+
+protected:
+    virtual void BeginPlay() override;
+
+private:
+    void FinishSmoke();
+    void CaptureScreenshot();
+
+    void SetupGameplay();
+    void SetupPilotBridge(uint32 Port);
+    void ShutdownPilotBridge();
+    void PublishPilotState();
+    void ApplyPilotAction(const FString& Action);
+    void UpdatePilotMovement(float DeltaSeconds);
+    void UpdateCombat(float DeltaSeconds);
+    void UpdateEnemy(float DeltaSeconds);
+    void UpdateCamera();
+    void UpdateAnimationState(float DeltaSeconds);
+    void PlayPlayerState(UAnimSequence* Sequence, bool bLoop);
+    void PlayEnemyState(UAnimSequence* Sequence, bool bLoop);
+    void PerformAttack();
+    void PerformInteract();
+    FVector PilotApproachTarget(float& OutStopDistance) const;
+    int32 CratesRemaining() const;
+
+    bool HandleStateRequest(const FHttpServerRequest& Request,
+                            const FHttpResultCallback& OnComplete);
+    bool HandleActRequest(const FHttpServerRequest& Request,
+                          const FHttpResultCallback& OnComplete);
+    bool HandleHealthRequest(const FHttpServerRequest& Request,
+                             const FHttpResultCallback& OnComplete);
+    static bool IsPilotAction(const FString& Action);
+
+    FString SmokeOut;
+    FString ScreenshotOut;
+    bool bScreenshotRequested;
+    bool bCameraFound = false;
+    FTimerHandle FinishTimer;
+    FTimerHandle CaptureTimer;
+
+    // Gameplay
+    AActor* PlayerActor = nullptr;
+    AActor* EnemyActor = nullptr;
+    AActor* QuestBoardActor = nullptr;
+    AActor* CameraActor = nullptr;
+    TArray<AActor*> CrateActors;
+    FVector PlayerLocation = FVector::ZeroVector;
+    FVector PlayerSpawnLocation = FVector::ZeroVector;
+    FRotator PlayerRotation = FRotator::ZeroRotator;
+    int32 Health = 100;
+    int32 EnemyHealth = 60;
+    int32 Quest = 0;
+    int32 AttackCount = 0;
+    float AttackCooldown = 0.0f;
+    float EnemyCooldown = 0.0f;
+    float PilotDirectionUntil = 0.0f;
+    float PilotGoalUntil = 0.0f;
+    float PilotStopDistance = 0.0f;
+    float StatePublishAccumulator = 0.0f;
+    FVector PilotDirection = FVector::ZeroVector;
+    FVector PilotGoal = FVector::ZeroVector;
+    bool bPilotAttack = false;
+    bool bPilotInteract = false;
+    bool bGameplayEnabled = false;
+    bool bFollowCamera = true;
+    bool bEnemyDead = false;
+    float MoveForwardAxis = 0.0f;
+    float MoveRightAxis = 0.0f;
+    bool bRunHeld = false;
+    bool bWalkMode = false;
+    FVector LastPlayerLocation = FVector::ZeroVector;
+    FVector LastEnemyLocation = FVector::ZeroVector;
+    UAnimSequence* PlayerIdleAnim = nullptr;
+    UAnimSequence* PlayerWalkAnim = nullptr;
+    UAnimSequence* PlayerRunAnim = nullptr;
+    UAnimSequence* PlayerAttackAnim = nullptr;
+    UAnimSequence* EnemyIdleAnim = nullptr;
+    UAnimSequence* EnemyWalkAnim = nullptr;
+    UAnimSequence* EnemyAttackAnim = nullptr;
+    UAnimSequence* CurrentPlayerAnim = nullptr;
+    UAnimSequence* CurrentEnemyAnim = nullptr;
+    float PlayerAttackUntil = 0.0f;
+    float EnemyAttackUntil = 0.0f;
+
+    // Pilot bridge
+    TSharedPtr<IHttpRouter> HttpRouter;
+    FHttpRouteHandle StateRoute;
+    FHttpRouteHandle ActRoute;
+    FHttpRouteHandle HealthRoute;
+    FCriticalSection StateLock;
+    FString BridgeStateJson = TEXT("{\"ready\":false}");
+    TQueue<FString, EQueueMode::Mpsc> PendingPilotActions;
+    std::atomic<bool> bPilotReady{false};
+    std::atomic<bool> bBridgeReady{false};
+    uint32 BridgePort = 0;
+};
+
+UCLASS()
+class __MODULE_API__ ADexPlayerController : public APlayerController
+{
+    GENERATED_BODY()
+
+protected:
+    virtual void SetupInputComponent() override;
+
+private:
+    void MoveForward(float Value);
+    void MoveRight(float Value);
+    void Attack();
+    void Interact();
+    void StartRun();
+    void StopRun();
+};

@@ -1,0 +1,17 @@
+[package]
+name = "table_core"
+version = "0.1.3"
+edition = "2021"
+description = "The rules side of any game at a table: things at places, turns, legal moves, taking back, opponents, saving and a proof. Plain Rust."
+license = "MIT"
+
+[dependencies]
+
+[profile.dev]
+opt-level = 2
+
+[profile.test]
+opt-level = 3
+debug = 1
+
+[workspace]

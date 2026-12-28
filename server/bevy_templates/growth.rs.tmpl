@@ -1,0 +1,476 @@
+//! What grows and lies on the ground near the camera, so that a meadow is no carpet: tufts of
+//! grass, flowers, stones, clods of snow; and worn earth around houses, stalls and beds. It
+//! belongs to nobody, blocks nobody and comes by itself with `spawn_map` and `spawn_ground`.
+
+use bevy::asset::RenderAssetUsages;
+use bevy::light::NotShadowCaster;
+use bevy::mesh::{Indices, PrimitiveTopology};
+use bevy::prelude::*;
+use std::collections::BTreeMap;
+use std::f32::consts::TAU;
+
+use crate::actors::DexModelIndex;
+use crate::land::{dice, ground_height, noise, spawn_worn, Roads};
+use crate::life::{obstacle_of, Obstacle};
+use crate::look::DexAir;
+use crate::scene::{DexModel, MODELS};
+
+/// The ground is dressed in squares of this many metres, this far around what the camera sees.
+const CELL: f32 = 6.0;
+const REACH: f32 = 40.0;
+/// From higher up nobody sees a blade of grass.
+const TOO_HIGH: f32 = 60.0;
+const CELLS_A_FRAME: usize = 8;
+
+/// What a kind of ground wears.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Dress {
+    Bare,
+    Meadow,
+    /// Sand, earth: dry tufts and stones.
+    Dry,
+    Snow,
+    /// Old paving, the floor of a cave: small stones, a weed here and there.
+    Stony,
+    /// The ground of the sea.
+    Sea,
+}
+
+fn dress_of(air: &DexAir) -> Dress {
+    let has = |words: &[&str]| words.iter().any(|word| air.kind.contains(word));
+    if air.around == "under water" {
+        return Dress::Sea;
+    }
+    if air.around == "indoors" {
+        return if has(&["dirt", "mud", "gravel", "rock", "stone", "sand", "cave"]) { Dress::Stony } else { Dress::Bare };
+    }
+    if has(&["grass", "meadow", "forest", "moss", "field", "jungle", "clover"]) {
+        return if air.snow > 0.45 { Dress::Snow } else { Dress::Meadow };
+    }
+    if has(&["snow", "ice"]) {
+        return Dress::Snow;
+    }
+    if has(&["sand", "desert", "dirt", "mud", "gravel", "ash", "soil", "earth", "rock"]) {
+        return if air.snow > 0.45 { Dress::Snow } else { Dress::Dry };
+    }
+    if has(&["cobble", "stone", "ruin"]) { Dress::Stony } else { Dress::Bare }
+}
+
+/// One dressed square and what stood in it when it was made.
+struct Square {
+    entity: Entity,
+    stands: u32,
+}
+
+#[derive(Resource, Default)]
+struct Growth {
+    /// Which land it was made for.
+    made_for: Option<(f32, f32, &'static str, Dress)>,
+    squares: BTreeMap<(i32, i32), Square>,
+//[plain]
+    material: Handle<StandardMaterial>,
+//[real]
+    material: Handle<crate::look::steady::Little>,
+//[end]
+    things: Vec<Obstacle>,
+    look_after: f32,
+    /// The worn earth under each house.
+    worn: BTreeMap<Entity, Entity>,
+}
+
+pub fn plugin(app: &mut App) {
+    app.init_resource::<Growth>()
+        .add_systems(PostUpdate, (wear_ground, grow).chain().before(TransformSystems::Propagate));
+}
+
+/// Things that stand in worn earth: how many metres it reaches beyond them.
+fn wears(model: &DexModel) -> Option<f32> {
+//[plain]
+    let says = |words: &[&str]| words.iter().any(|word| model.role.contains(word) || model.look_of.contains(word));
+//[real]
+    // Whole words: a fence of barbed wire is no bed.
+    let says = |words: &[&str]| [model.role, model.look_of].iter()
+        .flat_map(|name| name.split(|letter: char| !letter.is_alphanumeric()))
+        .any(|part| words.iter().any(|word| part.strip_suffix('s').unwrap_or(part) == *word || part == *word));
+//[end]
+    if says(&["bed", "crop", "field", "garden", "vegetable"]) && model.height < 1.6 {
+        return Some(0.25);
+    }
+    if says(&["stall", "well", "trough", "campfire", "gate", "anvil", "forge", "tent"]) {
+        return Some(0.7);
+    }
+    (model.kind == "building" && model.height < 30.0 && !says(&["fence", "wall", "bridge", "dock", "road"])).then_some(1.1)
+}
+
+/// Lays earth around houses and stalls, and takes it away with them.
+fn wear_ground(
+    mut commands: Commands,
+    air: Res<DexAir>,
+    mut growth: ResMut<Growth>,
+    things: Query<(Entity, &Transform, &DexModelIndex), Without<ChildOf>>,
+    time: Res<Time>,
+    mut after: Local<f32>,
+    mut soft: Local<bool>,
+) {
+    let now = time.elapsed_secs();
+    let was_soft = std::mem::replace(&mut *soft, matches!(dress_of(&air), Dress::Meadow | Dress::Snow));
+    if now < *after && was_soft == *soft {
+        return;
+    }
+    *after = now + 0.4;
+    let gone: Vec<Entity> = growth.worn.keys().copied().filter(|thing| !*soft || !things.contains(*thing)).collect();
+    for thing in gone {
+        if let Some(earth) = growth.worn.remove(&thing) {
+            commands.entity(earth).try_despawn();
+        }
+    }
+    if !*soft || air.land <= 0.0 {
+        return;
+    }
+    for (thing, place, index) in &things {
+        let model = &MODELS[index.0];
+        let at = place.translation;
+        if growth.worn.contains_key(&thing) || at.y.abs() > 0.6 || at.xz().abs().max_element() > air.land {
+            continue;
+        }
+        let Some(gap) = wears(model) else { continue; };
+        let half = Vec2::new(model.width * place.scale.x.abs(), model.length * place.scale.z.abs()) / 2.0;
+        let ahead = place.rotation * Vec3::Z;
+        let earth = spawn_worn(&mut commands, at.xz(), half + gap * 0.4, ahead.x.atan2(ahead.z), gap);
+        growth.worn.insert(thing, earth);
+    }
+}
+
+fn grow(
+    mut commands: Commands,
+    air: Res<DexAir>,
+    roads: Res<Roads>,
+    time: Res<Time>,
+    mut growth: ResMut<Growth>,
+    mut meshes: ResMut<Assets<Mesh>>,
+//[plain]
+    mut materials: ResMut<Assets<StandardMaterial>>,
+//[real]
+    mut materials: ResMut<Assets<crate::look::steady::Little>>,
+//[end]
+    things: Query<(&GlobalTransform, &DexModelIndex)>,
+    cameras: Query<(&Camera, &GlobalTransform), With<Camera3d>>,
+) {
+    let growth = &mut *growth;
+    let dress = dress_of(&air);
+    let made_for = (air.land, air.hills, air.map, dress);
+    let fresh = growth.made_for != Some(made_for);
+    if fresh {
+        growth.made_for = Some(made_for);
+        growth.look_after = 0.0;
+        for square in std::mem::take(&mut growth.squares).into_values() {
+            commands.entity(square.entity).try_despawn();
+        }
+//[plain]
+        if growth.material == Handle::default() {
+            growth.material = materials.add(StandardMaterial {
+                base_color: Color::WHITE, perceptual_roughness: 1.0, reflectance: 0.06,
+                // Both sides are seen, and both are lit as the ground is.
+                double_sided: false, cull_mode: None, ..default()
+            });
+        }
+//[real]
+        growth.material = materials.add(crate::look::steady::little(StandardMaterial {
+            base_color: Color::WHITE, perceptual_roughness: 1.0, reflectance: 0.06, cull_mode: None, ..default()
+        }, faded(dress, &air).extend(1.0)));
+//[end]
+    }
+    if dress == Dress::Bare || air.land <= 0.0 {
+        return;
+    }
+    let Some((_, camera)) = cameras.iter().filter(|(camera, _)| camera.is_active).max_by_key(|(camera, _)| camera.order)
+    else { return; };
+    let (eye, way) = (camera.translation(), *camera.forward());
+    if eye.y > TOO_HIGH {
+        return;
+    }
+    let far = if way.y < -0.05 { (eye.y / -way.y).clamp(3.0, 45.0) } else { 22.0 };
+    let middle = (eye + way * far * 0.8).xz();
+
+    let now = time.elapsed_secs();
+    if now >= growth.look_after {
+        growth.look_after = now + 0.6;
+        growth.things.clear();
+        growth.things.extend(things.iter().filter(|(_, index)| MODELS[index.0].kind != "vehicle")
+            .filter_map(|(place, index)| obstacle_of(place, &MODELS[index.0])));
+    }
+    // Squares far behind go, the nearest missing ones come.
+    let centre = |square: (i32, i32)| Vec2::new(square.0 as f32 + 0.5, square.1 as f32 + 0.5) * CELL;
+    let left: Vec<(i32, i32)> = growth.squares.keys().copied()
+        .filter(|square| centre(*square).distance(middle) > REACH + CELL * 1.5).collect();
+    for square in left {
+        if let Some(square) = growth.squares.remove(&square) {
+            commands.entity(square.entity).try_despawn();
+        }
+    }
+    let (low, high) = (((middle - REACH) / CELL).floor().as_ivec2(), ((middle + REACH) / CELL).ceil().as_ivec2());
+    let mut wanted: Vec<(f32, (i32, i32), u32)> = Vec::new();
+    for x in low.x..high.x {
+        for z in low.y..high.y {
+            let away = centre((x, z)).distance(middle);
+            if away > REACH {
+                continue;
+            }
+            let stands = stands_in(&growth.things, centre((x, z)));
+            if growth.squares.get(&(x, z)).is_none_or(|square| square.stands != stands) {
+                wanted.push((away, (x, z), stands));
+            }
+        }
+    }
+    wanted.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.cmp(&b.1)));
+    // At the beginning of a map everything is there at once.
+    let most = if growth.squares.is_empty() { usize::MAX } else { CELLS_A_FRAME };
+    for (_, square, stands) in wanted.into_iter().take(most) {
+        if let Some(old) = growth.squares.remove(&square) {
+            commands.entity(old.entity).try_despawn();
+        }
+        let near: Vec<Obstacle> = growth.things.iter().copied()
+            .filter(|thing| thing.blocks(centre(square), centre(square), CELL)).collect();
+        let mesh = dressed(square, dress, &air, &roads, &near);
+        let mut entity = commands.spawn((Grown, Transform::default(), Visibility::default()));
+        if let Some(mesh) = mesh {
+            entity.insert((Mesh3d(meshes.add(mesh)), MeshMaterial3d(growth.material.clone()), NotShadowCaster));
+        }
+        growth.squares.insert(square, Square { entity: entity.id(), stands });
+    }
+}
+
+/// A number for what stands in and around a square: another one when something came or went.
+fn stands_in(things: &[Obstacle], centre: Vec2) -> u32 {
+    things.iter().filter(|thing| thing.blocks(centre, centre, CELL * 0.75))
+        .fold(1u32, |sum, thing| {
+            let (x, y) = ((thing.at.x * 8.0) as i32 as u32, (thing.at.y * 8.0) as i32 as u32);
+            sum.wrapping_add((x.wrapping_mul(0x9E37_79B1) ^ y.wrapping_mul(0x85EB_CA77)) | 1)
+        })
+}
+
+/// A square of grass is the host's own: it knows by itself when a map goes (flow.rs).
+#[derive(Component)]
+struct Grown;
+
+#[derive(Default)]
+struct Heap {
+    places: Vec<[f32; 3]>,
+    normals: Vec<[f32; 3]>,
+    colors: Vec<[f32; 4]>,
+    corners: Vec<u32>,
+}
+
+impl Heap {
+    fn triangle(&mut self, points: [Vec3; 3], normal: Vec3, colors: [Vec3; 3]) {
+        let first = self.places.len() as u32;
+        self.places.extend(points.map(|point| point.to_array()));
+        self.normals.extend([normal.to_array(); 3]);
+        self.colors.extend(colors.map(|color| [color.x, color.y, color.z, 1.0]));
+        self.corners.extend([first, first + 1, first + 2]);
+    }
+
+    /// A tuft: blades that lean outwards from one foot.
+    fn tuft(&mut self, at: Vec3, high: f32, blades: usize, foot: Vec3, tip: Vec3, seed: i32) {
+        let turn = dice(seed, 1) * TAU;
+        for blade in 0..blades {
+            let luck = |what: i32| dice(seed + blade as i32 * 13, what);
+            let angle = turn + (blade as f32 + luck(2) * 0.7) / blades as f32 * TAU;
+            let out = Vec3::new(angle.cos(), 0.0, angle.sin());
+            let side = Vec3::new(-out.z, 0.0, out.x) * high * (0.055 + 0.05 * luck(3));
+            let start = at + out * high * 0.10;
+            let end = at + out * high * (0.28 + 0.42 * luck(4)) + Vec3::Y * high * (0.62 + 0.38 * luck(5));
+            let light = 0.85 + 0.3 * luck(6);
+            // Lit like the ground it grows from, so it does not look like paper.
+            self.triangle([start - side, start + side, end], (Vec3::Y + out * 0.25).normalize(), [foot, foot, tip * light]);
+        }
+    }
+
+    /// A stone or a clod: a ring of corners around a flat top.
+    fn lump(&mut self, at: Vec3, wide: f32, high: f32, color: Vec3, side: f32, seed: i32) {
+        const CORNERS: usize = 6;
+        let ring = |up: f32, part: f32| -> [Vec3; CORNERS] {
+            std::array::from_fn(|corner| {
+                let angle = (corner as f32 + 0.5 * dice(seed, corner as i32)) / CORNERS as f32 * TAU;
+                let out = part * wide * (0.75 + 0.5 * dice(seed + 7, corner as i32));
+                at + Vec3::new(angle.cos() * out, up, angle.sin() * out)
+            })
+        };
+        let (foot, top) = (ring(-0.02, 0.5), ring(high, 0.30));
+        let peak = at + Vec3::Y * high * 1.12;
+        for corner in 0..CORNERS {
+            let next = (corner + 1) % CORNERS;
+            let normal = (foot[next] - foot[corner]).cross(top[corner] - foot[corner]).normalize_or(Vec3::Y);
+            let normal = if normal.dot(foot[corner] - at) < 0.0 { -normal } else { normal };
+            self.triangle([foot[corner], foot[next], top[corner]], normal, [color * side; 3]);
+            self.triangle([foot[next], top[next], top[corner]], normal, [color * (0.5 + side * 0.5); 3]);
+            self.triangle([top[corner], top[next], peak], Vec3::Y, [color; 3]);
+        }
+    }
+
+    fn flower(&mut self, at: Vec3, high: f32, color: Vec3, seed: i32) {
+        let lean = Vec3::new(dice(seed, 11) - 0.5, 0.0, dice(seed, 12) - 0.5) * high * 0.4;
+        let head = at + lean + Vec3::Y * high;
+        let side = Vec3::X * 0.012;
+        self.triangle([at - side, at + side, head], Vec3::Y, [Vec3::new(0.05, 0.13, 0.03); 3]);
+        let wide = 0.045 + 0.03 * dice(seed, 13);
+        for petal in 0..5 {
+            let angle = |step: f32| (petal as f32 + step) / 5.0 * TAU;
+            let out = |step: f32, far: f32| head + Vec3::new(angle(step).cos() * far, wide * 0.25, angle(step).sin() * far);
+            self.triangle([head, out(0.05, wide), out(0.85, wide)], Vec3::Y, [color * 0.6, color, color]);
+        }
+    }
+
+    fn mesh(self) -> Option<Mesh> {
+        (!self.corners.is_empty()).then(|| {
+            Mesh::new(PrimitiveTopology::TriangleList, RenderAssetUsages::RENDER_WORLD)
+                .with_inserted_attribute(Mesh::ATTRIBUTE_POSITION, self.places)
+                .with_inserted_attribute(Mesh::ATTRIBUTE_NORMAL, self.normals)
+                .with_inserted_attribute(Mesh::ATTRIBUTE_COLOR, self.colors)
+                .with_inserted_indices(Indices::U32(self.corners))
+        })
+    }
+}
+
+const FLOWERS: [Vec3; 5] = [Vec3::new(0.95, 0.93, 0.86), Vec3::new(0.95, 0.70, 0.08), Vec3::new(0.80, 0.10, 0.10),
+                            Vec3::new(0.34, 0.26, 0.85), Vec3::new(0.90, 0.40, 0.62)];
+
+//[real]
+/// The colour of this land from so high above that single blades are not seen any more.
+fn faded(dress: Dress, air: &DexAir) -> Vec3 {
+    let tone = air.tone.max(Vec3::splat(0.02));
+    match dress {
+        Dress::Meadow => {
+            let green = tone * Vec3::new(0.85, 1.12, 0.70) + Vec3::new(0.012, 0.035, 0.004);
+            green.lerp(Vec3::new(1.13, 1.02, 0.56) * green.dot(Vec3::new(0.25, 0.65, 0.10)), 0.6)
+        }
+        Dress::Snow => Vec3::new(0.40, 0.38, 0.34),
+        _ => tone,
+    }
+}
+
+//[end]
+/// Everything that grows and lies in one square; `None` when that is nothing.
+fn dressed(square: (i32, i32), dress: Dress, air: &DexAir, roads: &Roads, things: &[Obstacle]) -> Option<Mesh> {
+    let tone = air.tone.max(Vec3::splat(0.02));
+    let seed = square.0.wrapping_mul(7919) ^ square.1.wrapping_mul(104_729);
+    let corner = Vec2::new(square.0 as f32, square.1 as f32) * CELL;
+    // (tufts, how high, stones, clods of snow)
+    let (tufts, high, stones, clods) = match dress {
+        Dress::Bare => return None,
+        Dress::Meadow => (190, 0.30, 2, 0),
+        Dress::Dry => (9, 0.26, 7, 0),
+        Dress::Snow => (7, 0.24, 2, 6),
+        Dress::Stony => (4, 0.13, 8, 0),
+        Dress::Sea => (16, 0.55, 6, 0),
+    };
+//[real]
+    // The photographs have small stones and clods of their own.
+    let (stones, clods) = ((stones + 1) / 3, clods * 0);
+//[end]
+    let green = |bright: f32| match dress {
+        Dress::Meadow => (tone * Vec3::new(0.85, 1.12, 0.70) + Vec3::new(0.012, 0.035, 0.004)) * bright,
+        Dress::Sea => Vec3::new(0.03, 0.17, 0.10) * bright,
+        Dress::Snow => Vec3::new(0.24, 0.20, 0.12) * bright,
+        _ => (tone.lerp(Vec3::new(0.30, 0.26, 0.10), 0.55)) * bright,
+    };
+//[real]
+    // As dull as the meadow of the photographs: dry stems between the green ones.
+    let green = |bright: f32| {
+        if dress == Dress::Snow {
+            // Dead and grey, or it lies on the snow like confetti.
+            return Vec3::new(0.150, 0.132, 0.108) * bright.min(1.25);
+        }
+        let color = green(bright.min(1.25));
+        color.lerp(Vec3::new(1.13, 1.02, 0.56) * color.dot(Vec3::new(0.25, 0.65, 0.10)), 0.5)
+    };
+//[end]
+    // A stone is lighter than the earth it lies on.
+    let grey = tone.lerp(Vec3::splat(tone.element_sum() / 3.0), 0.75) * 0.8 + Vec3::new(0.17, 0.165, 0.15);
+//[real]
+    let grey = grey * 0.45;
+//[end]
+    let mut heap = Heap::default();
+    let free = |place: Vec2, gap: f32| !things.iter().any(|thing| thing.blocks(place, place, gap));
+    let to_road = |place: Vec2| roads.0.iter().map(|(_, road)| road.away(place, 9.0)).fold(9.0, f32::min);
+    let spot = |number: i32, what: i32| corner + Vec2::new(dice(seed + number * 5, what), dice(seed + number * 5, what + 1)) * CELL;
+    let on_ground = |place: Vec2| {
+        let flat = Vec3::new(place.x, 0.0, place.y);
+        flat.with_y(ground_height(flat, air))
+    };
+    for number in 0..tufts {
+        let place = spot(number, 20);
+        // Grass grows in patches, thicker and higher along the edge of a road.
+        let (patch, road) = (noise(place.x * 0.22 + 5.0, place.y * 0.22), to_road(place));
+        let edge = (0.1..1.3).contains(&road);
+        if road < 0.1 || !free(place, 0.12) || (!edge && dice(seed + number, 30) > ((patch - 0.34) * 2.6).max(0.07)) {
+            continue;
+        }
+        let grown = high * (0.55 + 0.75 * patch + if edge { 0.25 } else { 0.0 }) * (0.7 + 0.6 * dice(seed + number, 31));
+        let dry = dice(seed + number, 33) * 0.35;
+        let tip = green(1.55).lerp(Vec3::new(0.38, 0.36, 0.13), if dress == Dress::Meadow { dry } else { 0.0 });
+        let blades = if dress == Dress::Meadow { 5 } else { 6 };
+        heap.tuft(on_ground(place), grown, blades, green(0.62), tip, seed + number * 101);
+    }
+    if dress == Dress::Meadow {
+        // Flowers stand together, one colour here and another one there.
+        for number in 0..26 {
+            let place = spot(number, 40);
+            let bloom = noise(place.x * 0.11 - 31.0, place.y * 0.11 + 9.0);
+            if bloom < 0.58 || to_road(place) < 0.25 || !free(place, 0.3) {
+                continue;
+            }
+            let kind = (noise(place.x * 0.05, place.y * 0.05 + 77.0) * 7.0) as usize % FLOWERS.len();
+            heap.flower(on_ground(place), 0.16 + 0.14 * dice(seed + number, 44), FLOWERS[kind], seed + number * 37);
+        }
+    }
+    for number in 0..stones {
+        let place = spot(number, 50);
+        if to_road(place) < -0.4 || !free(place, 0.15) || dice(seed + number, 53) < 0.35 {
+            continue;
+        }
+        let wide = 0.07 + 0.24 * dice(seed + number, 54).powi(3) + 0.05 * dice(seed + number, 55);
+        let color = grey * (0.75 + 0.5 * dice(seed + number, 56));
+        heap.lump(on_ground(place), wide, wide * 0.42, color, 0.72, seed + number * 211);
+    }
+    for number in 0..clods {
+        let place = spot(number, 60);
+        if to_road(place) < 0.0 || !free(place, 0.3) || noise(place.x * 0.3, place.y * 0.3 + 4.0) < 0.38 {
+            continue;
+        }
+        let wide = 0.35 + 0.9 * dice(seed + number, 63);
+        heap.lump(on_ground(place), wide, wide * 0.11, Vec3::new(0.90, 0.93, 0.97), 0.95, seed + number * 307);
+    }
+    heap.mesh()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn air(kind: &'static str) -> DexAir {
+        DexAir { land: 60.0, kind, tone: Vec3::new(0.10, 0.16, 0.05), ..default() }
+    }
+
+    #[test]
+    fn a_meadow_has_grass_and_a_street_has_none() {
+        assert_eq!(dress_of(&air("grass")), Dress::Meadow);
+        assert_eq!(dress_of(&air("asphalt")), Dress::Bare);
+        assert_eq!(dress_of(&DexAir { snow: 0.8, ..air("grass") }), Dress::Snow);
+        assert_eq!(dress_of(&DexAir { around: "indoors", ..air("tiles") }), Dress::Bare);
+        let mesh = |dress| dressed((1, 2), dress, &air("grass"), &Roads::default(), &[]);
+        assert!(mesh(Dress::Bare).is_none());
+        let count = mesh(Dress::Meadow).unwrap().count_vertices();
+        assert!((300..4000).contains(&count), "{count}");
+        // The same square always looks the same.
+        assert_eq!(count, mesh(Dress::Meadow).unwrap().count_vertices());
+    }
+
+    #[test]
+    fn nothing_grows_through_a_house() {
+        let house = Obstacle::new(Vec2::new(9.0, 15.0), Vec2::splat(9.0), Vec2::X, Vec2::Y);
+        assert!(dressed((1, 2), Dress::Meadow, &air("grass"), &Roads::default(), &[house]).is_none());
+        let square = Vec2::new(9.0, 15.0);
+        assert_ne!(stands_in(&[house], square), stands_in(&[], square));
+    }
+}

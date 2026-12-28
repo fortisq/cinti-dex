@@ -1,0 +1,321 @@
+//! Room on the graphics card: asks how much there is, chooses the size of the pictures inside models
+//! by it, and knows what to do when it runs out all the same.
+//!
+//! Where the room went was counted: every picture lay on the card twice at the start, once as it came
+//! and once with its smaller copies, and all of them travelled there in one moment through memory of
+//! the card itself. Now a picture goes there once, when it is done, and a few at a time.
+
+use bevy::prelude::*;
+use bevy::image::{CompressedImageFormats, CompressedImageFormatSupport};
+use bevy::render::error_handler::{ErrorType, RenderErrorHandler, RenderErrorPolicy};
+use bevy::render::render_asset::{reset_render_asset_bytes_per_frame, RenderAssetBytesPerFrame, RenderAssetBytesPerFrameLimiter};
+use bevy::render::renderer::RenderAdapterInfo;
+use bevy::render::settings::{MemoryHints, RenderCreation, WgpuSettings};
+use bevy::render::{Render, RenderApp, RenderSystems};
+use std::env;
+use std::process::Command;
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, Ordering};
+
+use crate::look::SmallerPictures;
+use crate::program::tell;
+use crate::surfaces::MODEL_BYTES;
+use crate::words::word;
+
+const MB: u64 = 1 << 20;
+/// What a realistic game needs besides the pictures of its models: ground, films, shadows, shapes,
+/// the pictures it draws into, and a little for what comes later.
+const REST: u64 = 1900 * MB;
+/// More than this for the pictures of models is not seen, but costs time while the game loads.
+const MOST: u64 = 820 * MB;
+/// So much travels to the card in one frame.
+const IN_ONE_FRAME: usize = 96 << 20;
+/// The engine asks the driver for memory in blocks. Its usual ones begin at 128 MB and are half empty.
+const BLOCKS: std::ops::Range<u64> = 16 * MB..64 * MB;
+/// Smaller than this the pictures are no help any more.
+const LEAST: u32 = 256;
+/// Tells the next start how wide pictures may be. Also for tests.
+const WIDTH: &str = "DEX_PICTURES";
+
+static CHOSEN: AtomicU32 = AtomicU32::new(4096);
+static STARTED: AtomicBool = AtomicBool::new(false);
+static RAN_OUT: AtomicBool = AtomicBool::new(false);
+/// Frames until the last pictures have surely arrived; 0 = none is on its way.
+static ON_THE_WAY: AtomicU8 = AtomicU8::new(0);
+/// The engine draws a frame or two later than it thinks.
+const FRAMES: u8 = 4;
+
+/// How the pictures inside models go to the card.
+#[derive(Resource, Clone, Copy, Debug, PartialEq)]
+pub struct Pictures {
+    /// None is wider or higher.
+    pub most: u32,
+    /// The card can read pressed ones (press.rs).
+    pub pressed: bool,
+}
+
+/// How the engine opens the graphics card.
+pub fn opening() -> RenderCreation {
+    RenderCreation::Automatic(Box::new(WgpuSettings {
+        memory_hints: MemoryHints::Manual { suballocated_device_memory_block_size: BLOCKS },
+        ..default()
+    }))
+}
+
+pub fn plugin(app: &mut App) {
+    app.insert_resource(Pictures { most: LEAST, pressed: false })
+        .insert_resource(RenderAssetBytesPerFrame::new(IN_ONE_FRAME))
+        .insert_resource(RenderErrorHandler(give_up))
+        .add_systems(PreStartup, ask)
+        .add_systems(First, arrive);
+    if let Some(drawing) = app.get_sub_app_mut(RenderApp) {
+        // After that the engine has forgotten how much went.
+        drawing.add_systems(Render, watch.in_set(RenderSystems::Cleanup).before(reset_render_asset_bytes_per_frame));
+    }
+}
+
+/// New pictures are on their way to the card.
+pub fn sent() {
+    ON_THE_WAY.store(FRAMES, Ordering::Relaxed);
+}
+
+/// Whether as much went to the card in this frame as may: then the rest waits for the next one.
+fn watch(travel: Res<RenderAssetBytesPerFrameLimiter>) {
+    if travel.max_bytes.is_some_and(|most| travel.bytes_written.load(Ordering::Relaxed) >= most) {
+        sent();
+    }
+}
+
+/// What stood in the world before its picture had arrived has no shadow, or is not drawn at all,
+/// until its surface is touched once more (`renew`).
+fn arrive(mut news: MessageWriter<SmallerPictures>) {
+    let left = ON_THE_WAY.load(Ordering::Relaxed);
+    if left > 0 {
+        ON_THE_WAY.store(left - 1, Ordering::Relaxed);
+        if left == 1 {
+            news.write(SmallerPictures);
+        }
+    }
+}
+
+fn ask(mut pictures: ResMut<Pictures>, card: Option<Res<RenderAdapterInfo>>, formats: Option<Res<CompressedImageFormatSupport>>) {
+    pictures.pressed = formats.is_some_and(|formats| formats.0.contains(CompressedImageFormats::BC));
+    let free = card.and_then(|card| windows::free(card.vendor, card.device));
+    let told = env::var(WIDTH).ok().and_then(|text| text.parse().ok());
+    pictures.most = widest(free, pictures.pressed).min(told.unwrap_or(u32::MAX));
+    CHOSEN.store(pictures.most, Ordering::Relaxed);
+    info!("DEX_CARD free={} pictures={} pressed={}", free.map_or(-1, |free| (free / MB) as i64), pictures.most, pictures.pressed);
+}
+
+/// The widest pictures that fit. `free`: bytes on the card nobody uses, where it can be asked.
+fn widest(free: Option<u64>, pressed: bool) -> u32 {
+    // A card that says nothing is taken for a common one.
+    let room = free.map_or(MOST, |free| free.saturating_sub(REST).min(MOST));
+    let times = if pressed { 1 } else { 4 };
+    MODEL_BYTES.iter().find(|(_, bytes)| bytes * times <= room).map_or(LEAST, |(wide, _)| *wide)
+}
+
+/// The player sees the game now.
+pub fn begins() {
+    STARTED.store(true, Ordering::Relaxed);
+}
+
+/// The engine hears of every fault of the card. After one it cannot draw any more.
+fn give_up(error: &bevy::render::error_handler::RenderError, game: &mut World, _: &mut World) -> RenderErrorPolicy {
+    // Any other fault is one of the game: guard.rs writes it down and says so.
+    // When there is no room even for a small thing, the driver gives the whole card up and says so in words.
+    let full = matches!(error.ty, ErrorType::OutOfMemory) || error.description.to_lowercase().contains("out of memory");
+    assert!(full, "the graphics card, {:?}: {}", error.ty, error.description);
+    RAN_OUT.store(true, Ordering::Relaxed);
+    game.write_message(AppExit::error());
+    RenderErrorPolicy::StopRendering
+}
+
+/// Whether the game ended because the card was full. Then it begins again with smaller pictures, or
+/// says that there is no room. Called once, when its window is gone.
+pub fn was_full(nobody_plays: bool) -> bool {
+    if !RAN_OUT.swap(false, Ordering::Relaxed) {
+        return false;
+    }
+    let next = smaller(CHOSEN.load(Ordering::Relaxed));
+    // Under a test nothing starts by itself.
+    let Some(next) = next.filter(|_| !nobody_plays) else {
+        tell(word("card_full"), nobody_plays);
+        return true;
+    };
+    // While it loads nobody needs to know. In the middle of a game one is told why it stopped.
+    if STARTED.load(Ordering::Relaxed) {
+        tell(word("card_again"), nobody_plays);
+    }
+    let again = env::current_exe().and_then(|game| {
+        let mut again = Command::new(game);
+        Command::spawn(again.args(env::args_os().skip(1)).env(WIDTH, next.to_string()))
+    });
+    if again.is_err() {
+        tell(word("card_full"), nobody_plays);
+    }
+    true
+}
+
+fn smaller(most: u32) -> Option<u32> {
+    (most > LEAST).then_some((most / 2).max(LEAST))
+}
+
+#[cfg(windows)]
+mod windows {
+    use std::ffi::c_void;
+    use std::ptr::null_mut;
+
+    type Thing = *mut *const Calls;
+
+    /// What a factory, or one of its cards, can be asked: a list of functions. Only a few are used,
+    /// and they have the same place in every version of Windows since 10.
+    #[repr(C)]
+    struct Calls {
+        query: unsafe extern "system" fn(Thing, *const Name, *mut Thing) -> i32,
+        add: unsafe extern "system" fn(Thing) -> u32,
+        release: unsafe extern "system" fn(Thing) -> u32,
+        others: [*const c_void; 12],
+    }
+
+    #[repr(C)]
+    struct Name(u32, u16, u16, [u8; 8]);
+
+    const FACTORY: Name = Name(0x770A_AE78, 0xF26F, 0x4DBA, [0xA8, 0x29, 0x25, 0x3C, 0x83, 0xD1, 0xB3, 0x87]);
+    const CARD: Name = Name(0x6459_67A4, 0x1392, 0x4310, [0xA7, 0x98, 0x80, 0x53, 0xCE, 0x3E, 0x93, 0xFD]);
+    /// The places of three functions in those lists, counted behind the first three.
+    const CARDS_OF_FACTORY: usize = 12 - 3;
+    const ABOUT_CARD: usize = 10 - 3;
+    const MEMORY_OF_CARD: usize = 14 - 3;
+
+    #[repr(C)]
+    struct About {
+        name: [u16; 128],
+        vendor: u32,
+        device: u32,
+        more: [u32; 2],
+        memory: [usize; 3],
+        number: [u32; 2],
+        kind: u32,
+    }
+
+    /// Bytes: how many this program may use, how many it does.
+    #[repr(C)]
+    #[derive(Default)]
+    struct Memory {
+        budget: u64,
+        used: u64,
+        reserve: [u64; 2],
+    }
+
+    #[link(name = "dxgi")]
+    extern "system" {
+        fn CreateDXGIFactory1(name: *const Name, factory: *mut Thing) -> i32;
+    }
+
+    /// How many bytes Windows still gives this program on that card. What other programs hold is
+    /// taken off already.
+    pub fn free(vendor: u32, device: u32) -> Option<u64> {
+        type Cards = unsafe extern "system" fn(Thing, u32, *mut Thing) -> i32;
+        type Tell = unsafe extern "system" fn(Thing, *mut About) -> i32;
+        type Ask = unsafe extern "system" fn(Thing, u32, u32, *mut Memory) -> i32;
+        unsafe {
+            let mut factory: Thing = null_mut();
+            if CreateDXGIFactory1(&FACTORY, &mut factory) < 0 || factory.is_null() {
+                return None;
+            }
+            let cards: Cards = std::mem::transmute((**factory).others[CARDS_OF_FACTORY]);
+            let mut found = None;
+            for number in 0..16 {
+                let mut card: Thing = null_mut();
+                if cards(factory, number, &mut card) < 0 || card.is_null() {
+                    break;
+                }
+                let mut about: About = std::mem::zeroed();
+                let tell: Tell = std::mem::transmute((**card).others[ABOUT_CARD]);
+                let mut newer: Thing = null_mut();
+                if tell(card, &mut about) >= 0 && (about.vendor, about.device) == (vendor, device)
+                    && ((**card).query)(card, &CARD, &mut newer) >= 0 && !newer.is_null()
+                {
+                    let ask: Ask = std::mem::transmute((**newer).others[MEMORY_OF_CARD]);
+                    let mut memory = Memory::default();
+                    if ask(newer, 0, 0, &mut memory) >= 0 && memory.budget > 0 {
+                        found = Some(memory.budget.saturating_sub(memory.used));
+                    }
+                    ((**newer).release)(newer);
+                }
+                ((**card).release)(card);
+                if found.is_some() {
+                    break;
+                }
+            }
+            ((**factory).release)(factory);
+            found
+        }
+    }
+}
+
+#[cfg(not(windows))]
+mod windows {
+    pub fn free(_vendor: u32, _device: u32) -> Option<u64> {
+        None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_full_card_gets_smaller_pictures() {
+        let of = |free: u64| widest(Some(free * MB), true);
+        let steps: Vec<u32> = [16_000, 6000, 3000, 2600, 2400, 500].map(of).to_vec();
+        assert!(steps.windows(2).all(|pair| pair[0] >= pair[1]), "{steps:?}");
+        assert_eq!(*steps.last().unwrap(), LEAST);
+        assert_eq!(widest(None, true), steps[0], "a card that cannot be asked is a common one");
+        assert!(widest(Some(6000 * MB), false) <= of(6000));
+        for free in [6000, 2700] {
+            let need = MODEL_BYTES.iter().find(|(wide, _)| *wide == of(free)).unwrap().1;
+            assert!(of(free) == LEAST || need + REST <= free * MB);
+        }
+    }
+
+    #[test]
+    fn surfaces_are_renewed_once_when_all_pictures_have_arrived() {
+        let mut app = App::new();
+        app.add_message::<SmallerPictures>().add_systems(Update, arrive);
+        let mut said = || {
+            app.update();
+            app.world_mut().resource_mut::<Messages<SmallerPictures>>().drain().count()
+        };
+        assert_eq!(said(), 0);
+        sent();
+        assert_eq!((said(), said()), (0, 0));
+        sent();
+        let all: Vec<usize> = (0..FRAMES + 3).map(|_| said()).collect();
+        assert_eq!((all.iter().sum::<usize>(), all[FRAMES as usize - 1]), (1, 1));
+    }
+
+    #[test]
+    fn every_new_start_has_smaller_pictures_until_there_are_none() {
+        let mut most = 4096;
+        let mut starts = 0;
+        while let Some(next) = smaller(most) {
+            assert!(next < most);
+            (most, starts) = (next, starts + 1);
+        }
+        assert_eq!((most, starts), (LEAST, 4));
+    }
+
+    #[test]
+    fn a_full_card_is_told_once_and_starts_nothing_under_a_test() {
+        assert!(!was_full(true));
+        RAN_OUT.store(true, Ordering::Relaxed);
+        assert!(was_full(true) && !was_full(true));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn an_unknown_card_says_nothing() {
+        assert_eq!(windows::free(0, 0), None);
+    }
+}

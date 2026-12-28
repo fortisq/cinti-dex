@@ -1,0 +1,670 @@
+//! The ground of a realistic game: photographed surfaces that go over into each other, and the
+//! tracks of all who moved over them (tracks.rs). Only the surface is other than in land.rs; the
+//! shape of the land, the roads and all that game code calls stay the same.
+
+use bevy::image::{ImageAddressMode, ImageArrayLayout, ImageFilterMode, ImageLoaderSettings, ImageSampler,
+                  ImageSamplerDescriptor};
+use bevy::render::render_resource::{Extent3d, TextureDimension, TextureFormat};
+
+use super::*;
+use crate::surfaces::{DexSurface, ROAD_METRES, ROAD_ROUGH, ROAD_SOFT, SURFACES};
+use crate::tracks::{Tracks, TRACKS};
+
+/// The surface of the land and of all roads.
+#[derive(Asset, TypePath, AsBindGroup, Clone)]
+pub struct Ground {
+    #[uniform(100)]
+    pub values: GroundValues,
+    #[texture(101, dimension = "2d_array")]
+    #[sampler(102)]
+    color: Handle<Image>,
+    #[texture(103, dimension = "2d_array")]
+    shape: Handle<Image>,
+    #[texture(104)]
+    #[sampler(105)]
+    tracks: Handle<Image>,
+    #[texture(106)]
+    spots: Handle<Image>,
+}
+
+#[derive(ShaderType, Clone, Copy, PartialEq, Default)]
+pub struct GroundValues {
+    /// x = wet, y = snow, z = rain falls, w = 0 the ground, 1 a road, 2 worn earth
+    pub weather: Vec4,
+    /// x = width of a road, y = its kind (0 asphalt, 1 earth, 2 stone, 3 snow),
+    /// z = how bright the sky is that water shows, w = half the size of the picture of the tracks
+    pub form: Vec4,
+    /// Four surfaces: what lies there, what lies there in patches, the earth under it, rock.
+    layers: Vec4,
+    metres: Vec4,
+    rough: Vec4,
+    /// How deep a wheel goes in.
+    soft: Vec4,
+    /// w = 1: laid by people, with joints
+    tint: Vec4,
+    /// x = 1: it is snow
+    more: Vec4,
+}
+
+impl MaterialExtension for Ground {
+    fn fragment_shader() -> ShaderRef {
+        GROUND_SHADER.into()
+    }
+
+    fn enable_shadows() -> bool {
+        false
+    }
+
+    fn specialize(_: &MaterialExtensionPipeline, descriptor: &mut RenderPipelineDescriptor,
+                  _: &MeshVertexBufferLayoutRef, _: MaterialExtensionKey<Self>)
+                  -> Result<(), SpecializedMeshPipelineError> {
+        // A road has soft edges and lies on the ground. Its `depth_bias` only says that it is
+        // drawn before all smoke and marks; here it gets the small step it really needs.
+        if let Some(depth) = &mut descriptor.depth_stencil {
+            depth.bias.constant = if depth.depth_write_enabled == Some(false) { 40 } else { 0 };
+        }
+        Ok(())
+    }
+}
+
+/// Spots for all masks of the ground: x = four layers of them, y = only the big ones.
+pub const SPOTS: Handle<Image> = bevy::asset::uuid_handle!("5be3a1a2-6f64-4c8e-9d0e-3e0c0f6a7105");
+const SPOTS_WIDE: usize = 1024;
+/// Spots along each side; behind them the picture begins again.
+const SPOTS_MANY: usize = 64;
+
+/// The picture of the spots. It goes on without a seam where it begins again.
+pub fn spots() -> Image {
+    let mut sums = vec![0.0f32; SPOTS_WIDE * SPOTS_WIDE];
+    let mut first = Vec::new();
+    for layer in 0..4 {
+        let many = SPOTS_MANY << layer;
+        let seed = layer as f32 * 17.3 + 3.0;
+        let heights: Vec<f32> = (0..many * many).map(|number| {
+            let (x, y) = ((number % many) as f32 + seed, (number / many) as f32 + seed);
+            let mut mixed = Vec3::new(x * 0.1031, y * 0.1030, x * 0.0973).fract();
+            mixed += mixed.dot(mixed.yzx() + 33.33);
+            ((mixed.x + mixed.y) * mixed.z).fract()
+        }).collect();
+        let step = many as f32 / SPOTS_WIDE as f32;
+        let along: Vec<(usize, usize, f32)> = (0..SPOTS_WIDE).map(|pixel| {
+            let place = pixel as f32 * step;
+            let part = place.fract();
+            (place as usize, (place as usize + 1) % many, part * part * (3.0 - 2.0 * part))
+        }).collect();
+        for (row, line) in sums.chunks_exact_mut(SPOTS_WIDE).enumerate() {
+            let (top, low, down) = along[row];
+            for (sum, (left, right, part)) in line.iter_mut().zip(&along) {
+                let across = |row: usize| heights[row * many + left].lerp(heights[row * many + right], *part);
+                *sum += across(top).lerp(across(low), down) * 0.5f32.powi(layer) / 0.9375 * 0.5;
+            }
+        }
+        if layer == 0 {
+            first = sums.iter().map(|sum| sum * 0.9375 / 0.5).collect();
+        }
+    }
+    let bytes = sums.iter().zip(&first).flat_map(|(all, big)| [(all * 255.0 + 0.5) as u8, (big * 255.0 + 0.5) as u8]).collect();
+    let size = Extent3d { width: SPOTS_WIDE as u32, height: SPOTS_WIDE as u32, depth_or_array_layers: 1 };
+    Image::new(size, TextureDimension::D2, bytes, TextureFormat::Rg8Unorm, RenderAssetUsages::RENDER_WORLD)
+}
+
+/// A strip of photographs, one under the other, as one picture with many layers.
+fn load_layers(server: &AssetServer, name: &'static str, rows: u32, colors: bool) -> Handle<Image> {
+    server.load_builder()
+        .with_settings(move |settings: &mut ImageLoaderSettings| {
+            settings.is_srgb = colors;
+            settings.array_layout = Some(ImageArrayLayout::RowCount { rows });
+            settings.sampler = ImageSampler::Descriptor(ImageSamplerDescriptor {
+                address_mode_u: ImageAddressMode::Repeat, address_mode_v: ImageAddressMode::Repeat,
+                mag_filter: ImageFilterMode::Linear, min_filter: ImageFilterMode::Linear,
+                mipmap_filter: ImageFilterMode::Linear, anisotropy_clamp: 8, ..default()
+            });
+        })
+        .load(name)
+}
+
+fn surface_of(name: &str) -> &'static DexSurface {
+    SURFACES.iter().find(|surface| surface.ground == name).unwrap_or(&SURFACES[0])
+}
+
+/// Colour (linear) of the ground as a whole.
+pub fn tone_of(ground: &DexGroundPicture) -> Vec3 {
+    Color::srgb_from_array(surface_of(ground.name).tone).to_linear().to_vec3()
+}
+
+/// All photographs of the game, so that nobody sees a new map wait for its own.
+pub fn photographs(server: &AssetServer) -> Vec<UntypedHandle> {
+    let roads = ROAD_METRES.len() as u32;
+    let mut all = vec![load_layers(server, "dex_real_road_c.jpg", roads, true).untyped(),
+                       load_layers(server, "dex_real_road_d.jpg", roads, false).untyped()];
+    for surface in SURFACES {
+        all.push(load_layers(server, surface.color, 4, true).untyped());
+        all.push(load_layers(server, surface.shape, 4, false).untyped());
+    }
+    // Under a roof the walls still have the picture of the floor.
+    all.extend(GROUNDS.iter().map(|ground| server.load::<Image>(ground.texture).untyped()));
+    all
+}
+
+/// The photographs for a ground of the game.
+pub fn ground_of(world: &mut World, ground: Option<&'static DexGroundPicture>, half: f32) -> Ground {
+    let surface = surface_of(ground.map(|ground| ground.name).unwrap_or("ground"));
+    let server = world.resource::<AssetServer>().clone();
+    let color = load_layers(&server, surface.color, 4, true);
+    let shape = load_layers(&server, surface.shape, 4, false);
+    let mut assets = world.resource_mut::<DexAssets>();
+    assets.wait_for(color.clone().untyped());
+    assets.wait_for(shape.clone().untyped());
+    let values = GroundValues {
+        weather: Vec4::ZERO,
+        form: Vec4::new(1.0, 0.0, 1.0, Tracks::reach_of(half)),
+        layers: Vec4::new(0.0, 1.0, 2.0, 3.0),
+        metres: surface.metres.into(),
+        rough: surface.rough.into(),
+        soft: surface.soft.into(),
+        tint: Vec3::from(surface.tint).extend(if surface.built { 1.0 } else { 0.0 }),
+        more: Vec4::new(if surface.snow { 1.0 } else { 0.0 }, if surface.sand { 1.0 } else { 0.0 }, 0.0, 0.0),
+    };
+    Ground { values, color, shape, tracks: TRACKS, spots: SPOTS }
+}
+
+/// The mean colour of the earth among the pictures of the roads.
+const ROAD_EARTH: Vec3 = Vec3::new(0.140, 0.091, 0.048);
+
+/// The photographs for a road; `kind` "" is worn earth around a house.
+pub fn road_of(server: &AssetServer, assets: Option<&mut DexAssets>, air: &DexAir, kind: &str, width: f32) -> Ground {
+    let color = load_layers(server, "dex_real_road_c.jpg", ROAD_METRES.len() as u32, true);
+    let shape = load_layers(server, "dex_real_road_d.jpg", ROAD_METRES.len() as u32, false);
+    if let Some(assets) = assets {
+        assets.wait_for(color.clone().untyped());
+        assets.wait_for(shape.clone().untyped());
+    }
+    let (number, layers) = match kind {
+        "asphalt" => (0.0, [0, 1, 3, 3]),
+        "stone" => (2.0, [4, 4, 3, 3]),
+        "snow" => (3.0, [5, 5, 2, 3]),
+        _ => (1.0, [2, 3, 2, 3]),
+    };
+    let of = |list: &[f32]| Vec4::from_array(layers.map(|layer| list[layer]));
+    // A trodden way is the ground it runs over, only darker: pale in a desert, brown in a field.
+    // But no way is green: there its own brown earth shows.
+    let light = |color: Vec3| color.dot(Vec3::new(0.25, 0.65, 0.10));
+    let near = if air.tone.y > air.tone.x {
+        Vec3::splat((light(air.tone) / light(ROAD_EARTH)).clamp(0.75, 1.3))
+    } else {
+        (air.tone * 0.78 / ROAD_EARTH).clamp(Vec3::splat(0.5), Vec3::splat(3.2))
+    };
+    let own = Vec3::ONE.lerp(near, if number == 1.0 && !air.is_snowy() { 0.70 } else { 0.0 });
+    // Earth between fields of snow has snow on it, whatever the weather does.
+    let snow = if number == 1.0 && air.is_snowy() { 0.72 } else { 0.0 };
+    let values = GroundValues {
+        weather: Vec4::new(air.wet, air.snow, air.weather.rain, if kind.is_empty() { 2.0 } else { 1.0 }),
+        form: Vec4::new(width, number, 1.0, Tracks::reach_of(air.land)),
+        layers: Vec4::from_array(layers.map(|layer| layer as f32)),
+        metres: of(&ROAD_METRES),
+        rough: of(&ROAD_ROUGH),
+        soft: of(&ROAD_SOFT),
+        tint: own.extend(if kind == "stone" { 1.0 } else { 0.0 }),
+        more: Vec4::new(if kind == "snow" { 1.0 } else { 0.0 }, if number == 1.0 && matches!(air.kind, "sand" | "desert") { 0.5 } else { 0.0 },
+                        // Where grass grows the earth is moist, and water stands in the ruts of a way.
+                        if number == 1.0 && air.tone.y > air.tone.x && !air.is_snowy() { 1.0 } else { 0.0 }, snow),
+    };
+    Ground { values, color, shape, tracks: TRACKS, spots: SPOTS }
+}
+
+/// What lies around a house. On a field of snow that is the same snow, trodden and heaped up.
+pub fn yard_of(server: &AssetServer, air: &DexAir) -> Ground {
+    let mut yard = road_of(server, None, air, "", 4.0);
+    if let Some(field) = SURFACES.iter().find(|surface| surface.snow).filter(|_| matches!(air.kind, "snow" | "ice")) {
+        yard.color = load_layers(server, field.color, 4, true);
+        yard.shape = load_layers(server, field.shape, 4, false);
+        let values = &mut yard.values;
+        values.layers = Vec4::new(0.0, 1.0, 2.0, 3.0);
+        (values.metres, values.rough, values.soft) = (field.metres.into(), field.rough.into(), field.soft.into());
+        values.tint = Vec3::from(field.tint).extend(0.0);
+        values.more = Vec4::new(1.0, 0.0, 0.0, 0.0);
+    }
+    yard
+}
+
+/// Wind and shovels heap the snow up against walls: the shape of what lies around a house, as rings.
+/// (metres beyond the edge of the worn place, how high, how solid); `gap`: how far it reaches.
+pub fn bank(gap: f32) -> [(f32, f32, f32); 6] {
+    let wall = -gap * 0.4;
+    [(wall - 0.35, 0.34, 1.0), (wall + 0.05, 0.30, 1.0), (wall + 0.30, 0.15, 1.0), (wall + 0.62, 0.045, 0.9),
+     (gap * 0.45, 0.014, 0.55), (gap * 1.25, 0.012, 0.0)]
+}
+
+pub const GROUND_WESL: &str = r#"
+import bevy_pbr::render::{
+    forward_io::{VertexOutput, FragmentOutput},
+    mesh_view_bindings::{globals, lights, view},
+    pbr_fragment::pbr_input_from_standard_material,
+    pbr_functions::{apply_pbr_lighting, main_pass_post_lighting_processing},
+};
+
+struct Ground {
+    weather: vec4<f32>, form: vec4<f32>, layers: vec4<f32>, metres: vec4<f32>,
+    rough: vec4<f32>, soft: vec4<f32>, tint: vec4<f32>, more: vec4<f32>,
+}
+
+@group(constants::MATERIAL_BIND_GROUP) @binding(100) var<uniform> ground: Ground;
+@group(constants::MATERIAL_BIND_GROUP) @binding(101) var colors: texture_2d_array<f32>;
+@group(constants::MATERIAL_BIND_GROUP) @binding(102) var photo_sampler: sampler;
+@group(constants::MATERIAL_BIND_GROUP) @binding(103) var shapes: texture_2d_array<f32>;
+@group(constants::MATERIAL_BIND_GROUP) @binding(104) var tracks: texture_2d<f32>;
+@group(constants::MATERIAL_BIND_GROUP) @binding(105) var tracks_sampler: sampler;
+@group(constants::MATERIAL_BIND_GROUP) @binding(106) var spots: texture_2d<f32>;
+
+/// Smooth spots with smaller ones in them, 0 to 1. They lie ready in a picture: worked out anew in
+/// every pixel they took a sixth of the time that the whole ground needs.
+fn spotted(at: vec2<f32>) -> f32 {
+    return textureSampleLevel(spots, photo_sampler, at / 64.0, 0.0).x;
+}
+
+struct Soil { color: vec3<f32>, lean: vec2<f32>, high: f32, rough: f32, soft: f32 }
+
+/// One of the four photographs. It is laid in pieces that lie shifted against each other and go
+/// over where one of them is higher, so no pattern comes back.
+fn soil(slot: i32, at: vec2<f32>, dx: vec2<f32>, dy: vec2<f32>, spot: f32) -> Soil {
+    let layer = i32(ground.layers[slot] + 0.5);
+    let wide = ground.metres[slot];
+    let uv = at / wide;
+    let gx = dx / wide;
+    let gy = dy / wide;
+    var out: Soil;
+    out.rough = ground.rough[slot];
+    out.soft = ground.soft[slot];
+    if ground.tint.w > 0.5 && slot < 2 {
+        let shape = textureSampleGrad(shapes, photo_sampler, uv, layer, gx, gy).xyz;
+        out.color = textureSampleGrad(colors, photo_sampler, uv, layer, gx, gy).rgb;
+        out.lean = shape.xy * 2.0 - 1.0;
+        out.high = shape.z;
+        return out;
+    }
+    let place = spot * 9.0 + f32(slot) * 3.0;
+    let number = floor(place);
+    let one = uv + sin(vec2(3.0, 7.0) * number) * 3.7;
+    let two = uv + sin(vec2(3.0, 7.0) * (number + 1.0)) * 3.7;
+    let shape_one = textureSampleGrad(shapes, photo_sampler, one, layer, gx, gy).xyz;
+    let shape_two = textureSampleGrad(shapes, photo_sampler, two, layer, gx, gy).xyz;
+    let part = smoothstep(0.30, 0.70, fract(place) + (shape_two.z - shape_one.z) * 0.35);
+    let shape = mix(shape_one, shape_two, part);
+    out.color = mix(textureSampleGrad(colors, photo_sampler, one, layer, gx, gy).rgb,
+                    textureSampleGrad(colors, photo_sampler, two, layer, gx, gy).rgb, part);
+    out.lean = shape.xy * 2.0 - 1.0;
+    out.high = shape.z;
+    return out;
+}
+
+/// `over` lies on `under` as far as `much` says, first where it is higher.
+fn lay(under: Soil, over: Soil, much: f32) -> Soil {
+    let part = smoothstep(0.18, 0.82, much + (over.high - under.high) * 0.45 * (1.0 - abs(much * 2.0 - 1.0)));
+    var out: Soil;
+    out.color = mix(under.color, over.color, part);
+    out.lean = mix(under.lean, over.lean, part);
+    out.high = mix(under.high, over.high, part);
+    out.rough = mix(under.rough, over.rough, part);
+    out.soft = mix(under.soft, over.soft, part);
+    return out;
+}
+
+/// How raindrops tilt the water of a puddle.
+fn ripples(at: vec2<f32>, time: f32) -> vec2<f32> {
+    var tilt = vec2(0.0);
+    for (var layer = 0; layer < 2; layer += 1) {
+        let place = at * (1.7 + f32(layer) * 0.9) + f32(layer) * 5.3;
+        let cell = floor(place);
+        let clock = time * 0.9 + dice(cell) * 7.0;
+        let part = fract(clock);
+        let turn = floor(clock);
+        let spot = vec2(dice(cell + turn * 0.37), dice(cell - turn * 0.53)) * 0.5 + 0.25;
+        let away = fract(place) - spot;
+        let far = length(away);
+        let edge = abs(far - part * 0.5);
+        let wave = sin((far - part * 0.5) * 55.0) * (1.0 - smoothstep(0.0, 0.07, edge)) * (1.0 - part);
+        tilt += away / max(far, 0.001) * wave;
+    }
+    return tilt;
+}
+
+/// 1 in a hole that a shell has torn, 0 in a rut: only a shell digs deeper than one half (tracks.rs).
+fn torn_open(track: vec4<f32>) -> f32 {
+    return smoothstep(0.50, 0.66, track.r);
+}
+
+/// The height of the tracks at a place, in metres. The first half of the numbers is for ruts, a quarter
+/// of a metre deep at most; what is above it is for holes and their rims.
+fn relief(track: vec4<f32>) -> f32 {
+    let down = min(track.r, 0.5) * 0.52 + max(track.r - 0.5, 0.0) * 1.70;
+    let up = min(track.g, 0.5) * 0.26 + max(track.g - 0.5, 0.0) * 0.80;
+    return up - down;
+}
+
+@fragment
+fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> FragmentOutput {
+    var pbr = pbr_input_from_standard_material(in, is_front);
+    let at = in.world_position.xz;
+    // Every picture looks a little beside the last one, so the photographs may be finer than its pixels.
+    // (Half as fine as the sharpest: the other half cost another third of a millisecond.)
+    let finer = exp2(view.mip_bias * 0.5);
+    let dx = dpdx(at) * finer;
+    let dy = dpdy(at) * finer;
+    let pixel = max(length(dx), length(dy)) / finer;
+    let far = distance(in.world_position.xyz, view.world_position);
+    let is_road = ground.weather.w > 0.5 && ground.weather.w < 1.5;
+    let is_worn = ground.weather.w > 1.5;
+    let is_snow = ground.more.x > 0.5;
+    let is_sand = ground.more.y > 0.0;
+    let steep = 1.0 - clamp(in.world_normal.y, 0.0, 1.0);
+    var corner = vec4(1.0);
+@if(VERTEX_COLORS)
+    corner = in.color;
+    // Snow on a roof is the snow of the yard, but nobody has walked there (land.rs, `cap_mesh`).
+    let is_roof = is_worn && corner.g < 0.5;
+    if is_roof {
+        pbr.material.base_color = vec4(1.0);
+    }
+
+    // Slow masks: which surface lies where.
+    let spot = textureSampleLevel(spots, photo_sampler, (at * 0.17 + 5.0) / 64.0, 0.0).y;
+    let broad = spotted(at * 0.041 + 3.0);
+    let small = spotted(at * 0.45 + 31.0);
+    let bald = spotted(at * 0.075 + 70.0);
+
+    // What drove, walked and burst here.
+    let reach = ground.form.w;
+    var place = at / reach * 0.5 + 0.5;
+    var track = vec4(0.0);
+    var slope = vec2(0.0);
+    var shade = 0.0;
+    let inside = 1.0 - smoothstep(0.96, 1.0, max(abs(at.x), abs(at.y)) / reach);
+    if inside > 0.0 && !is_roof {
+        let tx = dx / reach * 0.5;
+        let ty = dy / reach * 0.5;
+        track = textureSampleGrad(tracks, tracks_sampler, place, tx, ty) * inside;
+        if max(track.g, track.b) > 0.02 {
+            // The picture has a point for every hand of ground. Its edges are finer than that.
+            let crumb = vec2(spotted(at * 2.3 + 11.0), spotted(at.yx * 2.3 + 47.0)) - 0.5;
+            place += crumb * 0.22 / reach * 0.5;
+            track = textureSampleGrad(tracks, tracks_sampler, place, tx, ty) * inside;
+        }
+        let reads = max(reach * 2.0 / 4096.0, pixel) * 1.0;
+        let beyond = reads / reach * 0.5;
+        let here = relief(track);
+        let beside = relief(textureSampleGrad(tracks, tracks_sampler, place + vec2(beyond, 0.0), tx, ty) * inside);
+        let behind = relief(textureSampleGrad(tracks, tracks_sampler, place + vec2(0.0, beyond), tx, ty) * inside);
+        slope = vec2(beside - here, behind - here) / reads;
+        // The edge of a rut throws its shadow into it.
+        let sun = lights.directional_lights[0].direction_to_light;
+        let flat = sun.xz / max(length(sun.xz), 0.001);
+        let low = clamp(length(sun.xz) / max(sun.y, 0.12), 0.0, 4.0);
+        let toward = place + flat * 0.17 / reach * 0.5;
+        let edge = relief(textureSampleGrad(tracks, tracks_sampler, toward, tx, ty) * inside);
+        shade = clamp((edge - here - 0.17 / max(low, 0.25) * 0.6) * 9.0, 0.0, 1.0);
+        // The wall of a crater throws one that reaches far over its bottom.
+        if max(track.r, track.g) > 0.42 {
+            for (var step = 1; step <= 3; step += 1) {
+                let away = 0.45 * f32(step * step) * 0.6 + 0.25;
+                let wall = relief(textureSampleGrad(tracks, tracks_sampler, place + flat * away / reach * 0.5, tx, ty) * inside);
+                shade = max(shade, clamp((wall - here - away / max(low, 0.6) * 0.7) * 4.0, 0.0, 1.0));
+            }
+        }
+    }
+    let hole = torn_open(track);
+    let bowl = smoothstep(0.55, 0.95, track.r);
+    let rim = smoothstep(0.42, 0.62, track.g);
+    let blown = max(hole, rim);
+    // How deep a rut is and how high its edge, 0 to 1.
+    track = vec4(min(track.rg * 2.0, vec2(1.0)), track.ba);
+
+    var top = soil(0, at, dx, dy, spot);
+    var swept = 0.0;
+    var edge_mask = 0.0;
+    var lines = 0.0;
+    if is_road {
+        let across = (in.uv.x - 0.5) * ground.form.x;
+        let along = in.uv.y * ground.form.x;
+        let half = ground.form.x * 0.5;
+        let kind = i32(ground.form.y + 0.5);
+        let beside = abs(across) / half;
+        edge_mask = smoothstep(0.70, 1.02, beside + (small - 0.5) * 0.55);
+        if kind == 0 {
+            let old = smoothstep(0.52, 0.66, broad + (small - 0.5) * 0.30);
+            if old > 0.01 {
+                top = lay(top, soil(1, at, dx, dy, spot), old);
+            }
+            // Paint that many wheels have worn away.
+            let soft = pixel * 0.7;
+            let middle = 1.0 - smoothstep(0.075, 0.085 + soft, abs(across));
+            let dash = step(fract(along / 7.0), 0.45);
+            let side = 1.0 - smoothstep(0.065, 0.075 + soft, abs(abs(across) - half * 0.90));
+            lines = max(middle * dash, side * step(5.0, ground.form.x)) * step(4.5, ground.form.x);
+            lines *= smoothstep(0.34, 0.60, small + top.high * 0.25) * clamp(0.16 / max(pixel, 0.01), 0.0, 1.0);
+            top.color = mix(top.color, vec3(0.42, 0.41, 0.38), lines * 0.80);
+        } else if kind == 1 {
+            let stony = smoothstep(0.50, 0.70, bald + (small - 0.5) * 0.4);
+            top = lay(top, soil(1, at, dx, dy, spot), max(stony, edge_mask * 0.7));
+        }
+        if kind != 1 && edge_mask > 0.01 {
+            top = lay(top, soil(2, at, dx, dy, spot), edge_mask);
+            swept = select(0.0, edge_mask, is_snow);
+        }
+    } else if is_worn && is_snow {
+        // Along the walls people have trodden the snow down to the earth, here and there.
+        let trodden = smoothstep(0.60, 0.80, spotted(at * 0.55 + 9.0) + (small - 0.5) * 0.45 + (corner.a - 0.6) * 0.22);
+        top = lay(top, soil(2, at, dx, dy, spot), trodden * select(0.72, 0.0, is_roof));
+    } else if !is_worn {
+        // Snow lies whole; only here and there the wind has laid the grass free.
+        let patches = smoothstep(select(0.38, 0.62, is_snow), select(0.68, 0.88, is_snow), broad + (small - 0.5) * 0.42);
+        if patches > 0.01 {
+            top = lay(top, soil(1, at, dx, dy, spot), patches);
+            swept = patches;
+        }
+        let rock = smoothstep(0.16, 0.42, steep + (small - 0.5) * 0.12);
+        if rock > 0.01 {
+            top = lay(top, soil(3, at, dx, dy, spot), rock);
+        }
+    }
+    // Bald places, and all that wheels, feet and shells have opened. Hard ground only gets dirty.
+    let soft = top.soft;
+    var open = 0.0;
+    if !is_road && !is_worn {
+        open = smoothstep(0.62, 0.72, bald + (small - 0.5) * 0.36) * select(select(0.85, 0.35, is_sand), 0.30, is_snow) * step(0.3, soft);
+    }
+    var broken = clamp(track.b * 1.15 + (small - 0.5) * 0.5 * track.b, 0.0, 1.0);
+    if is_snow {
+        // Chains press snow together, only a shell reaches the earth below it.
+        broken *= (1.0 - 0.72 * smoothstep(0.02, 0.25, track.r) * (1.0 - hole)) * mix(0.55, 1.0, blown);
+    }
+    let torn = max(open, broken * smoothstep(0.15, 0.85, soft + 0.12));
+    if torn > 0.01 {
+        top = lay(top, soil(2, at, dx, dy, spot), torn);
+    }
+    top.soft = max(top.soft, soft * 0.999);
+    let sinks = smoothstep(0.10, 0.90, soft);
+    var color = top.color;
+    if !is_road || ground.form.y == 1.0 {
+        color *= ground.tint.rgb;
+    }
+
+    if is_snow {
+        // Grass that looks out of the snow is dead grass.
+        let dead = smoothstep(0.0, 0.03, max(color.g - max(color.r * 0.98, color.b), 0.0));
+        let light = dot(color, vec3(0.3, 0.6, 0.1));
+        color = mix(color, vec3(0.98, 0.93, 0.84) * light, dead);
+        // Fresh snow is the brightest thing there is.
+        color *= mix(1.0, mix(1.50, 1.15, dead), smoothstep(0.25, 0.60, light));
+        // From above, dead stems and the snow between them are one dull place and not a thousand bright specks.
+        color = mix(color, vec3(0.50, 0.475, 0.435) * (0.72 + 0.56 * small), swept * select(mix(0.45, 0.80, smoothstep(0.004, 0.030, pixel)), 0.88, is_road));
+        // Frozen earth out of a hole is dark, and what is thrown over the snow mixes with it to grey.
+        let earth = vec3(0.070, 0.056, 0.045) * (0.55 + 0.95 * top.high);
+        color = mix(color, earth, 0.85 * torn * blown);
+        color = mix(color, vec3(0.20, 0.19, 0.185) * (0.6 + 0.8 * top.high), 0.60 * torn * (1.0 - blown));
+    } else {
+        // From above a meadow is duller than its blades: one sees dry stems and earth between them.
+        let light = dot(color, vec3(0.25, 0.65, 0.10));
+        // Dry grass is grass too; dry sand is not.
+        let green = smoothstep(select(-0.44, -0.26, is_sand), select(-0.10, 0.02, is_sand), (color.g - color.r) / max(light, 0.01));
+        let even = min(light, 0.082 + max(light - 0.082, 0.0) * 0.22);
+        // Its colour changes from step to step, not only from field to field.
+        let tufts = spotted(at * 1.15 + 47.0);
+        let blades = mix(spotted(at * 3.6 + 12.0), 0.5, smoothstep(0.10, 0.30, pixel));
+        color = mix(color, mix(vec3(0.92, 1.00, 0.55), vec3(1.16, 1.03, 0.68), tufts) * even, green * 0.86);
+        color *= mix(1.0, (0.62 + 0.70 * tufts) * (0.62 + 0.76 * blades), green * (1.0 - 0.6 * smoothstep(60.0, 220.0, far)));
+        if !is_sand && !is_road {
+            // The earth below grass is brown, not red.
+            color = mix(color, vec3(1.14, 0.97, 0.76) * light * 0.86, 0.60 * torn);
+        }
+        if ground.more.z > 0.0 {
+            // The earth of a way through wet grass is dark and brown, not orange.
+            color = mix(color, vec3(1.12, 0.97, 0.80) * dot(color, vec3(0.3, 0.6, 0.1)), 0.62) * (0.62 + 0.34 * small);
+        }
+    }
+    // The wind draws long waves into sand.
+    var waves = vec2(0.0);
+    if is_sand {
+        // Sand in the sun is light, but it is not snow: the fire above it has to be brighter by far.
+        let light = dot(color, vec3(0.3, 0.6, 0.1));
+        color = mix(color, vec3(1.40, 0.91, 0.55) * light, 0.55) * 0.56;
+        let blown = vec2(0.83, -0.56);
+        let swing = spotted(at * 0.11 + 17.0) * 13.0 + small * 1.6;
+        let phase = dot(at, blown) * 3.1 + swing;
+        let calm = smoothstep(0.30, 0.62, spotted(at * vec2(0.13, 0.16) + 90.0)) * (1.0 - torn) * (1.0 - smoothstep(0.3, 0.8, pixel));
+        waves = blown * cos(phase + 0.75 * sin(phase)) * 0.19 * calm * select(1.0, 0.0, ground.more.y < 0.8);
+        color *= 1.0 + 0.05 * sin(phase + 0.9) * calm;
+    }
+
+    // Slow light and dark over the whole land: a wide field is not painted in one go.
+    let slow = spotted(at * 0.021 + 40.0);
+    color *= mix(vec3(0.80, 0.80, 0.82), vec3(1.20, 1.18, 1.12), slow) * (0.86 + 0.28 * small);
+    // Far away the photograph is only its mean; a wider copy keeps it alive.
+    if far > 25.0 && ground.tint.w < 0.5 {
+        let wide = soil(0, vec2(at.x * 0.8 - at.y * 0.6, at.x * 0.6 + at.y * 0.8) * 0.17, dx * 0.17, dy * 0.17, broad);
+        color *= mix(1.0, 0.72 + 0.56 * wide.high, smoothstep(25.0, 80.0, far));
+    }
+
+    var white = 0.0;
+    let snow = max(ground.weather.y, ground.more.w);
+    if snow > 0.0 && !is_snow {
+        let edge = 1.02 - snow * 1.15;
+        white = smoothstep(edge, edge + 0.16, small * 0.45 + broad * 0.30 + 0.24 - steep * 0.5 - (top.high - 0.5) * 0.18);
+        // Grass under snow is brown and wet.
+        let dull = dot(color, vec3(0.3, 0.6, 0.1));
+        color = mix(color, vec3(1.05, 0.90, 0.66) * dull * 0.72, 0.92 * snow * (1.0 - 0.6 * f32(is_road)));
+        color *= 1.0 - 0.35 * broken * snow;
+        white *= select(0.97, 0.35 + 0.45 * small, is_road);
+        white *= 1.0 - broken * 0.9;
+        white = select(white, 1.0, is_roof);
+        color = mix(color, vec3(0.70, 0.73, 0.78) * (0.86 + 0.24 * spotted(at * vec2(0.9, 2.1))), white);
+    }
+
+    // Pressed earth is darker and smoother, thrown up earth is lighter; soot covers both.
+    let pressed = track.r * mix(0.25, 1.0, sinks);
+    // Dry sand hardly changes its colour; there it is the shadow that shows a rut.
+    if is_snow || white > 0.0 {
+        // Where chains and wheels went the snow is grey-brown slush, and it is splashed about beside them.
+        let slush = smoothstep(0.08, 0.60, track.b) * (1.0 - hole) * (0.62 + 0.55 * small) * max(f32(is_snow), white);
+        color = mix(color, vec3(0.128, 0.112, 0.098) * (0.70 + 0.6 * top.high), clamp(slush, 0.0, 1.0) * mix(0.42, 0.86, smoothstep(0.06, 0.32, track.r)));
+    }
+    color *= 1.0 - pressed * select(select(0.42, 0.20, is_sand), 0.22, is_snow) * (1.0 - hole);
+    color *= 1.0 - shade * mix(select(0.42, 0.24, is_snow), 0.62, max(hole, ground.more.z)) * mix(sinks, 1.0, hole);
+    // Little sky reaches the bottom of a crater; its rim is fresh dry earth.
+    color *= (1.0 - select(0.42, 0.30, is_snow) * bowl) * (1.0 + 0.30 * rim * (1.0 - f32(is_snow)));
+    if sinks < 0.5 {
+        // Mud and dust that wheels carried onto the hard surface.
+        color = mix(color, vec3(0.10, 0.085, 0.07), track.b * 0.38 * (0.5 + small) * (1.0 - sinks));
+    }
+    let burnt = clamp(track.a * (0.72 + 0.65 * small), 0.0, 0.96) * (1.0 - 0.45 * bowl);
+    color = mix(color, vec3(0.018, 0.016, 0.015) * (0.6 + top.high), burnt);
+
+    var ruts = slope * mix(mix(0.10, 1.0, sinks), 0.9, hole) * 1.5;
+    ruts /= max(length(ruts) / 0.95, 1.0);
+    let fine = mix(1.0, 0.35, white) * mix(1.35, 0.7, smoothstep(30.0, 140.0, far));
+    var normal = normalize(pbr.N + vec3(top.lean.x, 0.0, -top.lean.y) * fine - vec3(ruts.x, 0.0, ruts.y)
+                           - vec3(waves.x, 0.0, waves.y));
+    var rough = mix(top.rough, 0.80, white);
+
+    // Water: dark wet earth, puddles where it is low, and first of all in the ruts.
+    let wet = ground.weather.x * (1.0 - white);
+    let mud = ground.more.z * smoothstep(0.10, 0.42, pressed);
+    let damp = max(max(wet, mud * 0.9), pressed * smoothstep(0.55, 1.0, soft) * select(0.55, 0.20, is_snow) * smoothstep(0.42, 0.62, bald + 0.05));
+    if damp > 0.0 {
+        color *= mix(vec3(1.0), vec3(0.46, 0.46, 0.48), damp);
+        rough = mix(rough, 0.42, damp * 0.8);
+        let level = spotted(at * 0.13 + 7.0) + pressed * 0.30 * (1.0 - ground.more.z) - track.g * 0.25 - (top.high - 0.5) * 0.10;
+        let shore = 0.74 - wet * 0.13;
+        var pool = smoothstep(shore, shore + 0.05, level) * step(steep, 0.004) * select(1.0, 0.6, is_road) * smoothstep(0.0, 0.3, damp);
+        // In a muddy way it stands in the deepest part of the ruts, some metres long, then the bottom rises again.
+        let lies = spotted(at * 0.42 + 31.0) + (small - 0.5) * 0.22 - (top.high - 0.5) * 0.20;
+        let puddle = ground.more.z * smoothstep(0.90, 1.00, lies + min(pressed, 0.5) * 0.62);
+        pool = max(pool, puddle);
+        rough = mix(rough, 0.06, pool);
+        color *= mix(1.0, 0.38, pool);
+        let rings = ripples(at, globals.time) * ground.weather.z;
+        normal = normalize(mix(normal, vec3(0.0, 1.0, 0.0), pool) + vec3(rings.x, 0.0, rings.y) * 0.16 * pool);
+        pbr.material.reflectance = mix(pbr.material.reflectance, vec3(0.55 * ground.form.z), max(pool, damp * 0.35));
+        // Muddy water is never clear: it shows the sky as a dull grey.
+        color = mix(color, vec3(0.036, 0.036, 0.034) * ground.form.z, puddle * 0.60);
+    }
+    pbr.N = normal;
+    pbr.material.perceptual_roughness = rough;
+    pbr.material.base_color = vec4(pbr.material.base_color.rgb * color, pbr.material.base_color.a);
+@if(VERTEX_COLORS)
+    if ground.weather.w > 0.5 {
+        // The edge of a road is worn, not cut.
+        let worn = in.color.a + (small - 0.5) * 0.85 + (top.high - 0.5) * 0.35;
+        let trodden = ground.weather.w < 1.5 && ground.form.y == 1.0;
+        pbr.material.base_color.a = smoothstep(select(0.34, 0.26, trodden), select(0.62, 1.02, trodden), worn)
+            * smoothstep(0.0, 0.10, in.color.a);
+        if is_worn {
+            // Around a house it ends nowhere: there is less and less of it.
+            let ends = in.color.a + (spotted(at * 0.33 + 21.0) - 0.5) * 1.1 + (small - 0.5) * 0.6 + (top.high - 0.5) * 0.5;
+            pbr.material.base_color.a = smoothstep(0.12, 0.88, ends) * smoothstep(0.0, 0.30, in.color.a);
+        }
+        if is_roof {
+            // It slides off and melts in whole pieces, and more of it where the roof is steep.
+            let lies = in.color.a - steep * 0.35 + (spotted(at * 0.62 + 33.0) - 0.5) * 0.95 + (small - 0.5) * 0.34 + (top.high - 0.5) * 0.10;
+            pbr.material.base_color.a = smoothstep(0.47, 0.57, lies);
+        }
+        if trodden {
+            // Nobody drew a line: the way is wider here and narrower there, and grass creeps in.
+            let across = abs(in.uv.x - 0.5) * ground.form.x;
+            let half = ground.form.x * 0.5;
+            let room = min(half * 0.40, 1.1);
+            let wander = (spotted(at * 0.21 + 11.0) * 1.3 - 0.15) * room + (small - 0.5) * 0.9 + (top.high - 0.5) * 0.5;
+            let verge = smoothstep(-0.25, 0.55, half * 1.02 - across - wander);
+            // Between the ruts it was never driven down.
+            let between = (1.0 - smoothstep(0.10, 0.62, across + (small - 0.5) * 0.7)) * ground.more.z
+                * smoothstep(0.30, 0.55, spotted(at * 0.17 + 60.0)) * (1.0 - smoothstep(0.05, 0.25, track.r));
+            pbr.material.base_color.a *= max(verge, smoothstep(0.08, 0.30, track.r)) * (1.0 - 0.80 * between);
+        }
+    }
+    var out: FragmentOutput;
+    out.color = apply_pbr_lighting(pbr);
+    out.color = main_pass_post_lighting_processing(pbr, out.color);
+    return out;
+}
+"#;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_spots_have_no_seam_and_fill_their_range() {
+        let picture = spots();
+        let data = picture.data.unwrap();
+        let at = |x: usize, y: usize| data[(y * SPOTS_WIDE + x) * 2] as f32 / 255.0;
+        let (mut inside, mut seam) = (0.0f32, 0.0f32);
+        for line in 0..SPOTS_WIDE {
+            inside = inside.max((at(511, line) - at(512, line)).abs()).max((at(line, 511) - at(line, 512)).abs());
+            seam = seam.max((at(SPOTS_WIDE - 1, line) - at(0, line)).abs()).max((at(line, SPOTS_WIDE - 1) - at(line, 0)).abs());
+        }
+        assert!(seam < inside * 1.5 + 0.02, "{seam} {inside}");
+        let all: Vec<f32> = data.iter().step_by(2).map(|value| *value as f32 / 255.0).collect();
+        let mean = all.iter().sum::<f32>() / all.len() as f32;
+        let (low, high) = all.iter().fold((1.0f32, 0.0f32), |(low, high), value| (low.min(*value), high.max(*value)));
+        assert!((mean - 0.5).abs() < 0.03 && low < 0.15 && high > 0.85, "{mean} {low} {high}");
+    }
+}

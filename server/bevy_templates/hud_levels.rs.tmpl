@@ -1,0 +1,781 @@
+//! The page of levels: a card for every one of them, whether there are three or thirty. Which ones there are, which are open
+//! and what was reached in them comes from levels.rs; this file puts it on the page, draws it and lets the arrows walk on it.
+//!
+//! Up to four levels have large cards beside each other, up to twelve smaller ones in rows, and more are tiles with a
+//! number. Under them stands about the one the player is on: what happens, what is new, how hard it is, the best result,
+//! or what opens it. The page of the result says "New best!" with the line that is made here too.
+
+use bevy::prelude::*;
+use serde_json::{json, Value};
+use std::collections::BTreeSet;
+
+use crate::hud::{Hud, HudMap};
+use crate::hud_menu::{fitting, paint_item, Hands, Words};
+use crate::hud_paint::{boxed, inside, mix, paint_map, square, MapUp, Pen, Sheet, BODY, SMALL, STRONG};
+use crate::hud_skin::{solid, Draw, Strokes};
+use crate::hud_spec::{Anchor, Entry, Kind, Screen, Spec};
+use crate::words::word;
+
+/// The page when hud.json has none for it, and the layout of a screen that is drawn here.
+pub const LEVELS: &str = "levels";
+const TITLE: &str = "main_menu";
+/// More cards than this are tiles with a number.
+const MOST_CARDS: usize = 12;
+const TILES_IN_A_ROW: usize = 10;
+/// More rows of tiles than this roll.
+const ROWS_SEEN: usize = 4;
+const GAP: f32 = 20.0;
+const STRIP: f32 = 152.0;
+const BUTTON: Vec2 = Vec2::new(320.0, 64.0);
+/// How high the line about a best result is on the page of a result.
+pub(crate) const BEST_HIGH: f32 = 58.0;
+
+/// What the card of one level says.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Tile {
+    pub name: String,
+    /// Its map: where the picture comes from.
+    pub place: String,
+    pub about: String,
+    pub goal: String,
+    pub light: String,
+    pub news: String,
+    /// 1 to 5; 0 = nothing is said about it.
+    pub strength: u8,
+    pub open: bool,
+    pub done: bool,
+    /// The first open one that is not done yet.
+    pub next: bool,
+    /// "Time 1:21"; "" as long as there is none.
+    pub best: String,
+    /// What opens it: "Win Ruined City first".
+    pub opened_by: String,
+}
+
+fn same(a: &str, b: &str) -> bool {
+    !a.is_empty() && a.to_lowercase() == b.to_lowercase()
+}
+
+fn cards(screen: &Screen) -> impl Iterator<Item = &Entry> {
+    screen.items.iter().filter(|item| item.kind == Kind::Card)
+}
+
+/// Puts the levels on their page. `page` is the one hud.json has for it; without one the host makes it, with a button on the
+/// title. Answers the name of the page and the id of every card. Again and again it does no harm.
+pub fn dress(hud: &mut Hud, page: Option<&str>, tiles: &[Tile]) -> Option<(String, Vec<String>)> {
+    let spec = hud.spec.as_mut()?;
+    let name = page.unwrap_or(LEVELS).to_string();
+    let old = spec.screens.get(&name).cloned().unwrap_or_else(|| own_page(spec));
+    let was: Vec<&Entry> = cards(&old).collect();
+    let mut taken: BTreeSet<String> = BTreeSet::new();
+    let mut items = Vec::new();
+    for (number, tile) in tiles.iter().enumerate() {
+        let own = was.iter().find(|card| same(&card.word("title"), &tile.name)).or(was.get(number));
+        let mut id = own.map(|card| card.id.clone()).unwrap_or_else(|| format!("level_{}", number + 1));
+        let mut again = number + 1;
+        while taken.contains(&id) || spec.find(&id).is_some_and(|item| item.kind != Kind::Card) {
+            again += 1;
+            id = format!("level_{}_{again}", number + 1);
+        }
+        taken.insert(id.clone());
+        // The picture belongs to the place, whichever level it is.
+        let place = was.iter().find(|card| same(&card.word("place"), &tile.place) || same(&card.word("title"), &tile.place));
+        let picture = place.map(|card| card.value("map").clone()).filter(Value::is_object).unwrap_or(Value::Null);
+        let icon = place.or(own).map(|card| card.word("icon")).unwrap_or_default();
+        let line = if !tile.open { &tile.opened_by } else if !tile.best.is_empty() { &tile.best }
+                   else if !tile.about.is_empty() { &tile.about } else { &tile.goal };
+        items.extend(Entry::make(&json!({
+            "id": id, "type": "card", "title": tile.name, "line": line, "icon": icon, "map": picture, "locked": !tile.open,
+            "place": tile.place, "about": tile.about, "goal": tile.goal, "light": tile.light, "news": tile.news, "strength": tile.strength,
+            "done": tile.done, "next": tile.next, "best": tile.best,
+        })));
+    }
+    let ids: Vec<String> = items.iter().map(|item| item.id.clone()).collect();
+    // The cards come first: the place of a level is the place of its card.
+    items.extend(old.items.iter().filter(|item| item.kind != Kind::Card).cloned());
+    spec.put_page(&name, Screen { layout: LEVELS.into(), items, ..old });
+    if page.is_none() {
+        button_on_the_title(spec);
+    }
+    // What was said about a card before is not true any more.
+    for (id, tile) in ids.iter().zip(tiles) {
+        if let Some(state) = hud.states.get_mut(id) {
+            (state.title, state.note, state.text, state.locked) = (None, None, None, Some(!tile.open));
+        }
+    }
+    Some((name, ids))
+}
+
+/// For a picture of the planned page: hud.json has twelve cards of thirty, and the last one says how many more there are.
+pub(crate) fn fill(hud: &mut Hud) {
+    let Some(spec) = hud.spec.as_mut() else { return; };
+    let pages: Vec<(String, Screen)> = spec.screens.iter().filter(|(_, screen)| screen.layout == LEVELS)
+        .map(|(name, screen)| (name.clone(), screen.clone())).collect();
+    for (name, mut screen) in pages {
+        let count = cards(&screen).count();
+        let Some(place) = screen.items.iter().rposition(|item| item.kind == Kind::Card && item.number("more", 0.0) > 0.0) else { continue; };
+        let more = (screen.items[place].number("more", 0.0) as usize).min(60);
+        let locked = screen.items[place].flag("locked");
+        let made = (1..=more).filter_map(|number| Entry::make(&json!({
+            "id": format!("{name}_more_{number}"), "type": "card", "title": (count + number).to_string(), "locked": locked })));
+        screen.items.splice(place + 1..place + 1, made);
+        spec.put_page(&name, screen);
+    }
+}
+
+fn own_page(spec: &Spec) -> Screen {
+    let sign = |icon: &str| if spec.icons.iter().any(|known| known == icon) { icon.to_string() } else { String::new() };
+    let buttons = [json!({ "id": "play_level", "type": "button", "text": word("play"), "icon": sign("play"), "primary": true }),
+                   json!({ "id": "levels_back", "type": "button", "text": word("back"), "back": true })];
+    Screen::plain(word("choose_level"), LEVELS, buttons.iter().filter_map(Entry::make).collect())
+}
+
+/// After "Start".
+fn button_on_the_title(spec: &mut Spec) {
+    let Some(title) = spec.screens.get(TITLE) else { return; };
+    if title.items.iter().any(|item| item.id == "open_levels") {
+        return;
+    }
+    let icon = ["flag", "map", "star"].into_iter().find(|icon| spec.icons.iter().any(|known| known == icon)).unwrap_or_default();
+    let mut title = title.clone();
+    let place = title.items.iter().position(|item| item.flag("primary")).map_or(title.items.len().min(1), |place| place + 1);
+    if let Some(button) = Entry::make(&json!({ "id": "open_levels", "type": "button", "text": word("levels"), "icon": icon })) {
+        title.items.insert(place, button);
+        spec.put_page(TITLE, title);
+    }
+}
+
+/// Without levels there is nothing to choose and nothing that comes next: the page goes, and the buttons that lead to it or on.
+pub fn take_away(hud: &mut Hud, page: Option<&str>, leads_on: impl Fn(&Spec, &str, &Entry) -> bool) {
+    let Some(spec) = hud.spec.as_mut() else { return; };
+    let names: Vec<String> = spec.screens.keys().cloned().collect();
+    for name in names {
+        let screen = &spec.screens[&name];
+        let goes = |item: &Entry| page.is_some_and(|page| item.id == format!("open_{page}")) || leads_on(spec, &name, item);
+        if !screen.items.iter().any(goes) {
+            continue;
+        }
+        let mut screen = screen.clone();
+        let was_first = screen.items.iter().any(|item| goes(item) && item.flag("primary"));
+        screen.items.retain(|item| !goes(item));
+        if let Some(first) = screen.items.iter_mut().find(|item| was_first && item.kind == Kind::Button) {
+            let mut all = first.raw().clone();
+            all["primary"] = true.into();
+            if let Some(made) = Entry::make(&all) {
+                *first = made;
+            }
+        }
+        spec.put_page(&name, screen);
+    }
+    if let Some(page) = page {
+        spec.screens.remove(page);
+    }
+}
+
+/// The page of a round that was won gets a way on when it was drawn without one.
+pub fn lead_on(hud: &mut Hud, page: &str, is_next: impl Fn(&Spec, &str, &Entry) -> bool) {
+    let Some(spec) = hud.spec.as_mut() else { return; };
+    let Some(screen) = spec.screens.get(page).filter(|screen| !screen.items.iter().any(|item| is_next(spec, page, item))) else { return; };
+    let mut screen = screen.clone();
+    for item in screen.items.iter_mut().filter(|item| item.flag("primary")) {
+        let mut all = item.raw().clone();
+        all["primary"] = false.into();
+        if let Some(made) = Entry::make(&all) {
+            *item = made;
+        }
+    }
+    let icon = if spec.icons.iter().any(|known| known == "play") { "play" } else { "" };
+    let place = screen.items.iter().position(|item| item.kind == Kind::Button).unwrap_or(screen.items.len());
+    if let Some(button) = Entry::make(&json!({ "id": "next_level", "type": "button", "text": word("go_on"), "icon": icon, "primary": true })) {
+        screen.items.insert(place, button);
+        spec.put_page(page, screen);
+    }
+}
+
+/// The lines about best results on the page of a result, instead of those of the last round.
+pub fn put_best(hud: &mut Hud, page: &str, lines: &[Value]) {
+    let Some(spec) = hud.spec.as_mut() else { return; };
+    let Some(screen) = spec.screens.get(page) else { return; };
+    let is_ours = |item: &Entry| item.id.starts_with("best_result");
+    if lines.is_empty() && !screen.items.iter().any(is_ours) {
+        return;
+    }
+    let mut screen = screen.clone();
+    screen.items.retain(|item| !is_ours(item));
+    let place = screen.items.iter().position(|item| item.kind == Kind::Button).unwrap_or(screen.items.len());
+    let made = lines.iter().enumerate().filter_map(|(number, line)| {
+        let mut line = line.clone();
+        (line["id"], line["type"], line["best"]) = (format!("best_result_{number}").into(), "text".into(), true.into());
+        Entry::make(&line)
+    });
+    screen.items.splice(place..place, made);
+    spec.put_page(page, screen);
+}
+
+// ---------------------------------------------------------------------------
+// With keys and mouse
+// ---------------------------------------------------------------------------
+
+fn columns(count: usize) -> usize {
+    match count {
+        0..=4 => count.max(1),
+        5 | 6 => 3,
+        7..=MOST_CARDS => 4,
+        _ => TILES_IN_A_ROW,
+    }
+}
+
+fn rows_seen(count: usize) -> usize {
+    count.div_ceil(columns(count)).min(if count > MOST_CARDS { ROWS_SEEN } else { usize::MAX })
+}
+
+/// How many cards the open page has, when it is a page of levels.
+fn on_the_page(hud: &Hud) -> Option<usize> {
+    let screen = hud.spec.as_ref()?.screens.get(hud.open.as_ref()?)?;
+    (screen.layout == LEVELS).then(|| cards(screen).count()).filter(|count| *count > 0)
+}
+
+/// Rolls the page until this card can be seen.
+pub(crate) fn show(hud: &mut Hud, card: usize) {
+    let Some(count) = on_the_page(hud).filter(|count| card < *count) else { return; };
+    let (row, seen) = (card / columns(count), rows_seen(count));
+    hud.roll = hud.roll.clamp((row + 1).saturating_sub(seen), row);
+}
+
+/// The arrows go from card to card, to the closed ones too: one wants to read what opens them. The wheel rolls. Answers
+/// whether this is such a page, so that nothing else moves on it.
+pub(crate) fn walk(hud: &mut Hud, hands: &Hands) -> bool {
+    let Some(count) = on_the_page(hud) else { return false; };
+    let (columns, seen) = (columns(count), rows_seen(count));
+    let rows = count.div_ceil(columns);
+    if hands.wheel != 0 && rows > seen {
+        hud.roll = (hud.roll as i32 + hands.wheel).clamp(0, (rows - seen) as i32) as usize;
+        if hud.focus < count {
+            // What the keys are on stays in sight.
+            let row = (hud.focus / columns).clamp(hud.roll, hud.roll + seen - 1);
+            hud.focus = (row * columns + hud.focus % columns).min(count - 1);
+        }
+        return true;
+    }
+    // The buttons as they stand, from left to right.
+    let mut buttons: Vec<_> = hud.hots.iter().filter(|hot| !hot.locked).filter_map(|hot| Some((hot.rect.min.x, hot.place.filter(|place| *place >= count)?))).collect();
+    buttons.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let buttons: Vec<usize> = buttons.into_iter().map(|(_, place)| place).collect();
+    let at = hud.focus;
+    let chosen = || hud.spec.as_ref().and_then(|spec| spec.screens.get(hud.open.as_ref()?))
+        .and_then(|screen| cards(screen).position(|card| hud.chosen(&card.id) == "on"));
+    let to = if at < count {
+        match (hands.steer.x, hands.steer.y) {
+            (0, 0) => at,
+            (x, 0) => (at as i32 + x).clamp(0, count as i32 - 1) as usize,
+            (_, y) if y < 0 => if at >= columns { at - columns } else { at },
+            _ if at / columns + 1 < rows => (at + columns).min(count - 1),
+            // Below the last row stand the buttons, and the way on is the last of them.
+            _ => buttons.last().copied().unwrap_or(at),
+        }
+    } else {
+        let here = buttons.iter().position(|place| *place == at).unwrap_or(0) as i32;
+        match (hands.steer.x, hands.steer.y) {
+            (0, y) if y < 0 => chosen().unwrap_or(count - 1),
+            (0, _) => at,
+            (x, _) => buttons.get((here + x).clamp(0, buttons.len() as i32 - 1) as usize).copied().unwrap_or(at),
+        }
+    };
+    hud.focus = to;
+    if to < count && to != at {
+        show(hud, to);
+    }
+    true
+}
+
+// ---------------------------------------------------------------------------
+// How it looks
+// ---------------------------------------------------------------------------
+
+/// `text` with `{}` filled in, one after the other.
+pub(crate) fn filled(text: &str, parts: &[&str]) -> String {
+    parts.iter().fold(text.to_string(), |text, part| text.replacen("{}", part, 1))
+}
+
+pub(crate) fn levels_screen(sheet: &mut Sheet, hud: &Hud, name: &str, screen: &Screen, words: &Words) {
+    let all: Vec<&Entry> = cards(screen).collect();
+    let count = all.len();
+    let (columns, seen, small) = (columns(count), rows_seen(count), count > MOST_CARDS);
+    let rows = count.div_ceil(columns);
+    let room = 1680.0;
+    let side = (sheet.size.x - room) / 2.0;
+    let title = fitting(sheet, &words.title, 68.0, room * 0.7);
+    let head = if words.line.is_empty() { 118.0 } else { 160.0 };
+    // One picture for all of them says nothing: then the number is what one looks for.
+    let scene = |card: &Entry| (card.word("place"), card.word("icon"), card.value("map").clone());
+    let pictured = !small && all.iter().any(|card| scene(card) != scene(all[0]));
+    let free = sheet.size.y - 56.0 - head - STRIP - 28.0 - BUTTON.y - 24.0 - 84.0;
+    let most = if small { 128.0 } else if rows > 1 { 250.0 } else { 430.0 };
+    let high = ((free + GAP) / seen.max(1) as f32 - GAP).min(most);
+    let rolling = if rows > seen { 28.0 } else { 0.0 };
+    let wide = ((room - rolling + GAP) / columns as f32 - GAP).min(if small { 220.0 } else { 546.0 });
+    let middle = seen as f32 * (high + GAP) - GAP;
+    let whole = head + middle + 28.0 + STRIP + 24.0 + BUTTON.y;
+    let top = ((sheet.size.y - whole) * 0.42).max(56.0);
+    sheet.begin(name, "screen", Anchor::new(0, 0), boxed(side, top, room, whole));
+    sheet.write(side, top + 34.0, &words.title, Pen { color: words.color(sheet), ..title });
+    let accent = words.rule(sheet);
+    sheet.fill(boxed(side, top + 80.0, 96.0, 6.0), accent, 0.0);
+    if !words.line.is_empty() {
+        let pen = Pen::new(STRONG, sheet.on_world("text")).room(room);
+        sheet.write(side, top + 118.0, &words.line, pen);
+    }
+    let done = all.iter().filter(|card| card.flag("done")).count();
+    if done > 0 {
+        let text = filled(word("levels_done"), &[&done.to_string(), &count.to_string()]);
+        let pen = Pen::new(STRONG, sheet.on_world("text")).bold().right().room(room * 0.28);
+        sheet.write(side + room, top + 40.0, &text, pen);
+    }
+    let start = top + head;
+    // Where one line is too long for its card, all of them have room for two, so that the pictures stay in one row.
+    let inner = inside(sheet, boxed(side, start, wide, high)).width() - 8.0;
+    let long = !small && all.iter().any(|card| sheet.width(&card.word("line"), Pen::new(SMALL, Srgba::WHITE)) > inner);
+    let lines = if long || high > 300.0 { 2 } else { 1 };
+    let first = hud.roll.min(rows - seen);
+    for (number, card) in all.iter().enumerate().skip(first * columns).take(seen * columns) {
+        let at = Vec2::new((number % columns) as f32, (number / columns - first) as f32) * Vec2::new(wide + GAP, high + GAP);
+        let rect = boxed(side + at.x, start + at.y, wide, high);
+        let look = Look {
+            number: number + 1, focused: hud.focus == number, chosen: hud.chosen(&card.id) == "on", locked: hud.is_locked(card), pictured, lines,
+        };
+        sheet.begin(&card.id, "card", Anchor::new(0, 0), rect);
+        if small { tile(sheet, card, rect, look) } else { large(sheet, card, rect, look) }
+        sheet.hot(rect, &card.id, "", Kind::Card, look.locked, Some(number));
+    }
+    if rows > seen {
+        // How far one has rolled: a thin bar beside the rows.
+        let track = boxed(side + room - 8.0, start, 8.0, middle);
+        let part = seen as f32 / rows as f32;
+        let y = track.min.y + (1.0 - part) * middle * first as f32 / (rows - seen) as f32;
+        sheet.begin("levels_bar", "bar", Anchor::new(0, 0), track);
+        sheet.fill(track, sheet.trough(), 4.0);
+        sheet.fill(boxed(track.min.x, y, 8.0, part * middle), sheet.glowing("accent"), 4.0);
+    }
+    // About the one the keys or the mouse are on, or else the one that begins with "Play".
+    let about = all.get(hud.focus).copied().or_else(|| all.iter().find(|card| hud.chosen(&card.id) == "on").copied()).unwrap_or(all[0]);
+    let number = all.iter().position(|card| card.id == about.id).unwrap_or(0) + 1;
+    let strip = boxed(side, start + middle + 28.0, room, STRIP);
+    sheet.begin("level_about", "about", Anchor::new(0, 0), strip);
+    tell(sheet, about, strip, number, hud.is_locked(about));
+    let bottom = strip.max.y + 24.0;
+    let mut place = count;
+    let others: Vec<&Entry> = screen.items.iter().filter(|item| item.kind == Kind::Button).collect();
+    let button = ((room + 14.0) / others.len().max(1) as f32 - 14.0).min(BUTTON.x);
+    let mut x = side;
+    for item in others {
+        let on = item.flag("primary");
+        let rect = boxed(if on { side + room - button } else { x }, bottom, button, BUTTON.y);
+        x += if on { 0.0 } else { button + 14.0 };
+        let state = hud.states.get(&item.id).cloned().unwrap_or_default();
+        paint_item(sheet, hud, item, &state, rect, &mut place, false);
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Look {
+    number: usize,
+    focused: bool,
+    chosen: bool,
+    locked: bool,
+    pictured: bool,
+    lines: usize,
+}
+
+/// The ground of a card: the one the player is on has a bright rim, the chosen one a coloured rim.
+fn ground(sheet: &mut Sheet, rect: Rect, look: Look) {
+    let (panel, accent) = (sheet.color("panel"), sheet.color("accent"));
+    let (rim, ground) = match (look.focused, look.chosen, look.locked) {
+        (true, _, true) => (mix(sheet.color("line"), Srgba::WHITE, 0.5), panel),
+        (true, ..) => (mix(accent, Srgba::WHITE, 0.3), mix(panel, accent, 0.30)),
+        (false, true, _) => (accent, mix(panel, accent, 0.20)),
+        _ => (sheet.color("line"), panel),
+    };
+    sheet.coloured_plate(rect, ground, rim);
+    // A look that has pictures as frames shows no rim, and the one the keys are on has to be told from the chosen one.
+    if look.focused {
+        let bright = mix(accent, Srgba::WHITE, 0.55);
+        sheet.tile(rect.inflate(6.0), bright.with_alpha(0.0), bright, 4.0, 12.0);
+    }
+}
+
+pub(crate) fn tick(sheet: &mut Sheet, x: f32, y: f32, size: f32) {
+    let good = sheet.color("good");
+    let sign = square(x, y, size);
+    sheet.tile(sign, good, good, 0.0, 8.0);
+    let ink = sheet.readable_on(good);
+    let at = |x: f32, y: f32| Vec2::new(x, y) * size / 34.0;
+    for (from, to) in [(at(9.0, 17.0), at(15.0, 23.0)), (at(15.0, 23.0), at(25.0, 11.0))] {
+        sheet.strokes(sign, Strokes::new(Draw::Stroke, ink).p(from.x, from.y, to.x, to.y).q(size / 8.5, 0.0, 0.0, 0.0));
+    }
+}
+
+fn closed(sheet: &mut Sheet, x: f32, y: f32, size: f32) {
+    let panel = sheet.color("panel");
+    let sign = square(x, y, size);
+    sheet.tile(sign, panel.with_alpha(solid(0.94)), sheet.color("line"), 1.5, 8.0);
+    sheet.lock(sign.inflate(-size * 0.2), mix(panel, sheet.color("text"), 0.85));
+}
+
+fn next_pen(sheet: &Sheet) -> Pen {
+    Pen { caps: sheet.skin.caps, ..Pen::new(SMALL, sheet.readable_on(sheet.color("accent"))).bold() }
+}
+
+/// "Next" on the one that is waiting: a word, because a colour alone is not enough for everybody.
+fn next_sign(sheet: &mut Sheet, left: f32, top: f32) {
+    let accent = sheet.color("accent");
+    let pen = next_pen(sheet);
+    let rect = boxed(left, top, sheet.width(word("next_level"), pen) + 28.0, 32.0);
+    sheet.tile(rect, accent, accent, 0.0, 6.0);
+    let before = sheet.stand_on(Some((accent, 1.0)));
+    sheet.write(rect.min.x + 14.0, rect.center().y, word("next_level"), pen);
+    sheet.stand_on(before);
+}
+
+fn large(sheet: &mut Sheet, card: &Entry, rect: Rect, look: Look) {
+    ground(sheet, rect, look);
+    let inner = inside(sheet, rect).inflate(-4.0);
+    let (panel, accent, light) = (sheet.color("panel"), sheet.color("accent"), sheet.color("text"));
+    let line_high = sheet.real_size(SMALL) * 1.35;
+    let picture = Rect::new(inner.min.x, inner.min.y, inner.max.x, inner.max.y - 40.0 - look.lines as f32 * line_high);
+    let map = card.value("map");
+    if look.pictured && map.is_object() {
+        let cut = sheet.cut(12.0);
+        paint_map(sheet, &HudMap::sample(map), picture, false, MapUp::Turned(0.0, 0.0), [cut, 0.0, cut, 0.0], true);
+        if look.locked {
+            sheet.fill(picture, sheet.dark().with_alpha(0.62), 0.0);
+        }
+    } else {
+        let back = mix(panel, accent, if look.locked { 0.04 } else { 0.15 }).with_alpha(solid(0.85));
+        sheet.tile(picture, back, mix(panel, accent, if look.locked { 0.10 } else { 0.32 }), 1.5, 12.0);
+        let icon = card.word("icon");
+        let ink = if look.locked { mix(back, light, 0.35).with_alpha(1.0) } else { mix(accent, light, 0.35) };
+        if look.pictured && !icon.is_empty() {
+            sheet.icon(&icon, square(picture.center().x, picture.center().y, (picture.height() * 0.62).min(160.0)), ink);
+        } else {
+            let size = (picture.height() * 0.62).min(120.0);
+            // On a small card a long word for "Next" would run into the number.
+            let sign = if card.flag("next") && !look.locked { sheet.width(word("next_level"), next_pen(sheet)) + 36.0 + size * 0.7 } else { 0.0 };
+            let before = sheet.stand_on(Some((back.with_alpha(1.0), 1.0)));
+            let x = if picture.height() < 90.0 { picture.center().x.max(picture.min.x + sign) } else { picture.center().x };
+            sheet.write(x, picture.center().y, &look.number.to_string(), Pen::new(size, ink).bold().center());
+            sheet.stand_on(before);
+        }
+    }
+    if look.locked {
+        closed(sheet, picture.max.x - 30.0, picture.min.y + 30.0, 44.0);
+    } else if card.flag("done") {
+        tick(sheet, picture.max.x - 24.0, picture.min.y + 24.0, 34.0);
+    }
+    if card.flag("next") && !look.locked {
+        next_sign(sheet, picture.min.x + 8.0, picture.min.y + 8.0);
+    }
+    let faint = if look.locked { 0.62 } else { 1.0 };
+    let y = picture.max.y + 22.0;
+    sheet.write(inner.min.x, y, &card.word("title"), Pen::new(STRONG, light.with_alpha(faint)).bold().room(inner.width()));
+    // The best result is what one comes back for, so it is not as quiet as the rest.
+    let muted = sheet.color("muted");
+    let has_best = !look.locked && !card.word("best").is_empty();
+    let ink = if has_best { sheet.legible("accent") } else if look.focused || look.chosen { mix(muted, light, 0.8) } else { muted };
+    let ink = if has_best && (look.focused || look.chosen) { light } else { ink };
+    sheet.paragraph(inner.min.x, y + 16.0, &card.word("line"), Pen::new(SMALL, ink).room(inner.width()), look.lines);
+}
+
+/// One of many: its number, and a sign when it is done or closed.
+fn tile(sheet: &mut Sheet, card: &Entry, rect: Rect, look: Look) {
+    ground(sheet, rect, look);
+    let light = sheet.color("text");
+    let ink = if look.locked { light.with_alpha(0.42) } else { light };
+    let best = card.word("best");
+    // "Time 1:21" is too wide here; the figure alone says enough, and the line below has it whole.
+    let short = best.split(", ").next().unwrap_or("").rsplit(' ').next().unwrap_or("").to_string();
+    let below = !look.locked && !short.is_empty();
+    let y = rect.center().y - if below { 12.0 } else { 0.0 };
+    let pen = Pen::new(46.0, ink).bold().center().room(rect.width() - 40.0);
+    sheet.write(rect.center().x, y, &look.number.to_string(), pen);
+    if below {
+        let ink = if look.focused || look.chosen { light } else { sheet.legible("accent") };
+        sheet.write(rect.center().x, rect.max.y - 26.0, &short, Pen::new(SMALL, ink).center().room(rect.width() - 24.0));
+    }
+    if look.locked {
+        closed(sheet, rect.max.x - 24.0, rect.min.y + 24.0, 30.0);
+    } else if card.flag("done") {
+        tick(sheet, rect.max.x - 22.0, rect.min.y + 22.0, 24.0);
+    } else if card.flag("next") {
+        // No room for a word: a bar along the top, and the word stands in the line below the tiles.
+        let accent = sheet.color("accent");
+        sheet.fill(boxed(rect.min.x + 18.0, rect.min.y + 9.0, rect.width() - 36.0, 6.0), accent, 3.0);
+    }
+}
+
+/// What there is to say about one level.
+fn tell(sheet: &mut Sheet, card: &Entry, rect: Rect, number: usize, locked: bool) {
+    sheet.plate(rect, sheet.color("line"));
+    let inner = inside(sheet, rect).inflate(-6.0);
+    let (light, muted) = (sheet.color("text"), sheet.color("muted"));
+    let quiet = mix(muted, light, 0.35);
+    let (left, right) = (inner.min.x, inner.max.x);
+    let half = inner.width() * 0.64;
+    let y = inner.min.y + 14.0;
+    let used = sheet.write(left, y, &number.to_string(), Pen::new(30.0, sheet.legible("accent")).bold());
+    let mut x = left + used.max(34.0) + 16.0;
+    x += sheet.write(x, y, &card.word("title"), Pen::new(30.0, light).bold().room(half - used - 160.0)) + 18.0;
+    if card.flag("next") && !locked {
+        next_sign(sheet, x, y - 16.0);
+    }
+    let start = left + used.max(34.0) + 16.0;
+    let room = half - (start - left);
+    let step = sheet.real_size(BODY) * 1.45;
+    let mut y = y + 24.0;
+    if locked {
+        let line = sheet.real_size(BODY) * 1.35;
+        sheet.lock(square(start + 12.0, y + line * 0.5, 26.0), light);
+        sheet.paragraph(start + 34.0, y, &card.word("line"), Pen::new(BODY, light).room(room - 34.0), 2);
+    } else {
+        // The line of the card is the best result as soon as there is one, and that stands at the right.
+        let line = if card.word("best").is_empty() { card.word("line") } else { String::new() };
+        let what = [card.word("goal"), card.word("about"), line].into_iter().find(|what| !what.is_empty()).unwrap_or_default();
+        let news = card.word("news");
+        if !what.is_empty() {
+            y += sheet.paragraph(start, y, &what, Pen::new(BODY, quiet).room(room), if news.is_empty() { 2 } else { 1 });
+        }
+        if !news.is_empty() {
+            let text = filled(word("new_in_it"), &[&news]);
+            sheet.paragraph(start, y, &text, Pen::new(BODY, light).room(room), 1);
+        }
+    }
+    // At the right: how hard it is, its light, and the best result.
+    let mut y = inner.min.y + 14.0;
+    let pen = Pen::new(BODY, quiet).right().room(inner.width() - half - 24.0);
+    let strength = card.number("strength", 0.0).clamp(0.0, 5.0) as usize;
+    if strength > 0 {
+        let accent = sheet.color("accent");
+        let empty = mix(sheet.color("panel"), light, 0.22);
+        for place in 0..5 {
+            let ink = if place < strength { accent } else { empty };
+            sheet.fill(square(right - 9.0 - (4 - place) as f32 * 25.0, y, 18.0), ink, 3.0);
+        }
+        sheet.write(right - 5.0 * 25.0 - 8.0, y, word("how_hard"), pen.room(pen.room - 140.0));
+        y += step;
+    }
+    for text in [card.word("light"), card.word("best")] {
+        if text.is_empty() || locked && text == card.word("best") {
+            continue;
+        }
+        let best = text == card.word("best");
+        let text = if best { filled(word("best_is"), &[&text]) } else { text };
+        sheet.write(right, y, &text, if best { Pen { color: light, ..pen }.bold() } else { pen });
+        y += step;
+    }
+}
+
+/// "New best!  Time 1:21  (before 1:35)", or the best one so far, on the page of a result.
+pub(crate) fn best_line(sheet: &mut Sheet, item: &Entry, rect: Rect) {
+    let (bright, quiet) = (sheet.on_world("text"), mix(sheet.on_world("muted"), sheet.on_world("text"), 0.3));
+    let (sign, text, before) = (item.word("sign"), item.word("text"), item.word("before"));
+    let y = rect.center().y;
+    let plain = Pen::new(30.0, bright).bold();
+    let small = Pen::new(BODY, quiet);
+    if sign.is_empty() {
+        sheet.write(rect.center().x, y, &text, Pen::new(STRONG, quiet).center().room(rect.width()));
+        return;
+    }
+    let gold = sheet.glowing("accent");
+    let ink = sheet.readable_on(gold);
+    let loud = Pen { caps: sheet.skin.caps, spacing: sheet.skin.spacing * 0.7, ..Pen::new(26.0, ink).bold() };
+    let tag = sheet.width(&sign, loud) + 44.0;
+    let last = if before.is_empty() { 0.0 } else { sheet.width(&before, small) + 18.0 };
+    let words = sheet.width(&text, plain).min(rect.width() - tag - last - 22.0);
+    let mut x = rect.center().x - (tag + 22.0 + words + last) / 2.0;
+    let plate = boxed(x, y - 23.0, tag, 46.0);
+    sheet.tile(plate, gold, gold, 0.0, 10.0);
+    let behind = sheet.stand_on(Some((gold, 1.0)));
+    sheet.write(plate.center().x, y, &sign, loud.center());
+    sheet.stand_on(behind);
+    x += tag + 22.0;
+    x += sheet.write(x, y, &text, plain.room(words + 1.0)) + 18.0;
+    sheet.write(x, y + 2.0, &before, small);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::hud::HudClick;
+    use crate::hud_menu::control;
+    use crate::hud_skin::Skin;
+    use std::collections::BTreeMap;
+    use std::path::Path;
+
+    const PAGES: &str = r##"{"icons":["play","flag"],"screens":{"main_menu":{"title":"T","items":[
+        {"id":"start","type":"button","text":"Start","primary":true},{"id":"quit","type":"button","text":"Quit"}]},
+        "map_select":{"title":"Choose a map","layout":"wide","items":[
+            {"id":"map_1","type":"card","title":"Ruined City","icon":"city","map":{"size":[100,100]}},
+            {"id":"map_2","type":"card","title":"Frozen River","icon":"river","map":{"size":[100,100]}},
+            {"id":"play_map","type":"button","text":"Play","primary":true},{"id":"map_select_back","type":"button","text":"Back","back":true}]}}}"##;
+
+    fn tiles(count: usize, done: usize) -> Vec<Tile> {
+        (0..count).map(|number| Tile {
+            name: format!("Level {}", number + 1), place: ["Ruined City", "Frozen River"][number % 2].into(),
+            about: "Three streets between burnt houses, a well".into(), goal: "Hold the bridge until the morning comes".into(),
+            light: "Early morning, light fog".into(), news: "They come with trucks".into(), strength: 1 + (number * 5 / count) as u8,
+            open: number <= done, done: number < done, next: number == done,
+            best: if number < done { "Time 1:21".into() } else { String::new() }, opened_by: format!("Win Level {number} first"),
+        }).collect()
+    }
+
+    fn page(count: usize, done: usize, own: Option<&str>) -> (Hud, String, Vec<String>) {
+        let mut hud = Hud::default();
+        hud.begin(Spec::parse(PAGES).unwrap());
+        let (name, ids) = dress(&mut hud, own, &tiles(count, done)).unwrap();
+        for (number, id) in ids.iter().enumerate() {
+            hud.choose(id, if number == done { "on" } else { "off" });
+        }
+        hud.screen(&name);
+        show(&mut hud, done);
+        (hud, name, ids)
+    }
+
+    fn draw(hud: &mut Hud, size: Vec2) {
+        let skin = Skin::read(Path::new("nowhere"), &BTreeMap::new());
+        let sheet = crate::hud_draw::paint(hud, &skin, size, 1.0, &[], &[]);
+        let (hots, seen) = (sheet.hots.clone(), sheet.seen);
+        (hud.hots, hud.seen) = (hots, seen);
+    }
+
+    fn steer(hud: &mut Hud, x: i32, y: i32) -> Vec<HudClick> {
+        let clicks = control(hud, &Hands { steer: IVec2::new(x, y), ..default() });
+        draw(hud, Vec2::new(1920.0, 1080.0));
+        clicks
+    }
+
+    #[test]
+    fn a_page_has_the_cards_of_its_levels() {
+        // The page of hud.json keeps its ids, its buttons and its pictures; a second level in the same place has the same picture.
+        let (hud, name, ids) = page(3, 1, Some("map_select"));
+        assert_eq!((name.as_str(), ids.join(" ")), ("map_select", "map_1 map_2 level_3".to_string()));
+        let screen = &hud.spec.as_ref().unwrap().screens["map_select"];
+        assert_eq!((screen.title.as_str(), screen.layout.as_str(), screen.items.len()), ("Choose a map", LEVELS, 5));
+        let lines: Vec<String> = cards(screen).map(|card| card.word("line")).collect();
+        assert_eq!(lines, ["Time 1:21", "Three streets between burnt houses, a well", "Win Level 2 first"]);
+        assert!(cards(screen).all(|card| card.value("map").is_object()));
+        assert_eq!(cards(screen).map(|card| hud.is_locked(card)).collect::<Vec<_>>(), [false, false, true]);
+        assert!(!hud.has("open_levels"), "the title has its own way to the page");
+        // Again, with one more that is done: the same cards and no second button.
+        let mut hud = hud;
+        assert_eq!(dress(&mut hud, Some("map_select"), &tiles(3, 2)).unwrap().1, ids);
+        let screen = &hud.spec.as_ref().unwrap().screens["map_select"];
+        assert_eq!((screen.items.len(), cards(screen).filter(|card| hud.is_locked(card)).count()), (5, 0));
+        // Without a page the host makes one and a button on the title.
+        let (mut hud, name, ids) = page(30, 4, None);
+        assert_eq!((name.as_str(), ids.len(), ids[29].as_str()), (LEVELS, 30, "level_30"));
+        dress(&mut hud, Some(LEVELS), &tiles(30, 5));
+        let title: Vec<&str> = hud.spec.as_ref().unwrap().screens["main_menu"].items.iter().map(|item| item.id.as_str()).collect();
+        assert_eq!(title, ["start", "open_levels", "quit"]);
+        assert!(hud.has("play_level") && hud.has("levels_back"));
+    }
+
+    #[test]
+    fn three_twelve_and_thirty_have_room_on_every_window() {
+        for count in [2, 3, 4, 5, 6, 7, 9, 12, 13, 30, 40, 60] {
+            for size in [Vec2::new(1920.0, 1080.0), Vec2::new(1728.0, 1080.0), Vec2::new(2520.0, 1080.0)] {
+                for own in [None, Some("map_select")] {
+                    let (mut hud, ..) = page(count, count / 2, own);
+                    draw(&mut hud, size);
+                    let inside = Rect { min: Vec2::splat(-0.5), max: size + 0.5 };
+                    for item in &hud.seen.widgets {
+                        assert!(inside.contains(item.rect.min) && inside.contains(item.rect.max), "{count} {size}: {} leaves the picture: {:?}", item.id, item.rect);
+                    }
+                    let cut: Vec<_> = hud.seen.texts.iter().filter(|text| text.cut).collect();
+                    assert!(cut.is_empty(), "{count} {size}: {cut:?}");
+                    let hots: Vec<_> = hud.hots.iter().filter(|hot| hot.place.is_some()).collect();
+                    for (number, hot) in hots.iter().enumerate() {
+                        assert!(hot.rect.width() >= 120.0 && hot.rect.height() >= 60.0, "{count}: {hot:?}");
+                        for other in &hots[number + 1..] {
+                            assert!(hot.rect.intersect(other.rect).is_empty(), "{count} {size}: {} lies on {}", hot.id, other.id);
+                        }
+                    }
+                    assert_eq!(hots.len(), count.min(if count > MOST_CARDS { 40 } else { 12 }) + 2);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_arrows_reach_every_card_and_come_back_to_play() {
+        for count in [3, 12, 30, 60] {
+            let (mut hud, ..) = page(count, 1, None);
+            draw(&mut hud, Vec2::new(1920.0, 1080.0));
+            assert_eq!(hud.focus, count, "Enter plays the next one at once");
+            steer(&mut hud, 0, -1);
+            assert_eq!(hud.focus, 1, "up leads to the one that is chosen");
+            (0..count).for_each(|_| { steer(&mut hud, -1, 0); });
+            assert_eq!(hud.focus, 0);
+            for number in 0..count {
+                assert_eq!(hud.focus, number);
+                assert!(hud.hots.iter().any(|hot| hot.place == Some(number)), "{count}: the one the keys are on can be seen");
+                let clicks = control(&mut hud, &Hands { accept: true, ..default() });
+                assert_eq!(clicks.len(), usize::from(number <= 1), "a closed one does nothing");
+                steer(&mut hud, 1, 0);
+            }
+            assert_eq!(hud.focus, count - 1);
+            steer(&mut hud, 0, 1);
+            assert_eq!(hud.focus, count, "down from the last row is Play");
+            steer(&mut hud, -1, 0);
+            assert_eq!(hud.focus, count + 1, "and Back stands to the left of it");
+            steer(&mut hud, 1, 0);
+            assert_eq!(control(&mut hud, &Hands { accept: true, ..default() })[0].id, "play_level");
+        }
+        // The wheel rolls through sixty, and what the keys are on stays in sight.
+        let (mut hud, ..) = page(60, 1, None);
+        draw(&mut hud, Vec2::new(1920.0, 1080.0));
+        steer(&mut hud, 0, -1);
+        for _ in 0..9 {
+            control(&mut hud, &Hands { wheel: 1, ..default() });
+            draw(&mut hud, Vec2::new(1920.0, 1080.0));
+            assert!(hud.hots.iter().any(|hot| hot.place == Some(hud.focus)));
+        }
+        assert_eq!((hud.roll, hud.hots.iter().any(|hot| hot.id == "level_60")), (2, true));
+    }
+
+    #[test]
+    fn what_a_card_is_can_be_seen_without_colours() {
+        let (mut hud, ..) = page(3, 1, Some("map_select"));
+        draw(&mut hud, Vec2::new(1920.0, 1080.0));
+        let shown = |hud: &Hud, text: &str| hud.seen.texts.iter().any(|one| one.shown.to_lowercase().contains(&text.to_lowercase()));
+        assert!(shown(&hud, word("next_level")) && shown(&hud, "Win Level 2 first") && shown(&hud, "Time 1:21"));
+        assert!(shown(&hud, &filled(word("levels_done"), &["1", "3"])));
+        // The line below tells about the one the player is on, also what opens a closed one.
+        assert!(shown(&hud, "They come with trucks") && shown(&hud, word("how_hard")));
+        steer(&mut hud, 0, -1);
+        steer(&mut hud, 1, 0);
+        assert!(!shown(&hud, "They come with trucks"), "what waits behind a closed door is not told");
+    }
+
+    #[test]
+    fn a_best_result_stands_above_the_buttons() {
+        let mut hud = Hud::default();
+        hud.begin(Spec::parse(r#"{"screens":{"victory":{"title":"Won","layout":"result","items":[
+            {"id":"kills","type":"stat","text":"Kills","value":"12"},{"id":"again","type":"button","text":"Again","primary":true}]}}}"#).unwrap());
+        let lines = [json!({ "sign": word("new_best"), "text": "Time 1:21", "before": "before: 1:35" }), json!({ "text": "Best: Points 40" })];
+        put_best(&mut hud, "victory", &lines);
+        put_best(&mut hud, "victory", &lines);
+        lead_on(&mut hud, "victory", |_, _, item| item.id.starts_with("next"));
+        lead_on(&mut hud, "victory", |_, _, item| item.id.starts_with("next"));
+        let ids = |hud: &Hud| hud.spec.as_ref().unwrap().screens["victory"].items.iter().map(|item| item.id.clone()).collect::<Vec<_>>();
+        assert_eq!(ids(&hud), ["kills", "best_result_0", "best_result_1", "next_level", "again"]);
+        hud.screen("victory");
+        for size in [Vec2::new(1920.0, 1080.0), Vec2::new(1728.0, 1080.0)] {
+            draw(&mut hud, size);
+            assert!(hud.seen.texts.iter().all(|text| !text.cut), "{:?}", hud.seen.texts);
+            assert!(hud.seen.texts.iter().any(|text| text.shown == "Time 1:21"));
+            assert!(hud.seen.texts.iter().any(|text| text.shown == "before: 1:35"));
+        }
+        put_best(&mut hud, "victory", &[]);
+        assert_eq!(ids(&hud), ["kills", "next_level", "again"]);
+        assert!(!hud.spec.as_ref().unwrap().find("again").unwrap().flag("primary"));
+    }
+}

@@ -1,0 +1,360 @@
+//! Presses the pictures inside models into a quarter of their room; the graphics card reads them
+//! that way. Colours become BC7, bumps BC5: blocks of four by four points, 16 bytes each.
+//!
+//! A block of colours is a line between two of them and for every point how far along it is. That
+//! holds surfaces so well that nobody sees a difference, and the room it saves is spent on pictures
+//! twice as wide. Leaves have holes: their blocks get a second line for what is seen through.
+
+use bevy::prelude::*;
+use bevy::render::render_resource::TextureFormat;
+
+type Block = [[u8; 4]; 16];
+
+/// How far along the line each step of a point is, of 64.
+const FINE: [u32; 16] = [0, 4, 9, 13, 17, 21, 26, 30, 34, 38, 43, 47, 51, 55, 60, 64];
+const COARSE: [u32; 4] = [0, 21, 43, 64];
+/// From this difference on, what is seen through gets a line of its own.
+const HOLES: u8 = 40;
+
+/// Presses a picture with all its smaller copies. `bumps`: some surface uses it for its bumps, which
+/// need two values only. What does not fit into blocks stays as it is.
+pub fn press(image: &mut Image, bumps: bool) {
+    let picture = &image.texture_descriptor;
+    let (wide, high) = (picture.size.width as usize, picture.size.height as usize);
+    let (layers, levels) = (picture.size.depth_or_array_layers, picture.mip_level_count);
+    let Some(data) = &image.data else { return; };
+    let bumps = bumps && are_bumps(&data[..(wide * high * 4).min(data.len())]);
+    let format = match picture.format {
+        TextureFormat::Rgba8Unorm if bumps => TextureFormat::Bc5RgUnorm,
+        TextureFormat::Rgba8Unorm => TextureFormat::Bc7RgbaUnorm,
+        TextureFormat::Rgba8UnormSrgb => TextureFormat::Bc7RgbaUnormSrgb,
+        _ => return,
+    };
+    let whole: usize = (0..levels).map(|level| (wide >> level).max(1) * (high >> level).max(1) * 4).sum();
+    if wide % 4 != 0 || high % 4 != 0 || data.len() != whole * layers as usize {
+        return;
+    }
+    let mut pressed = Vec::with_capacity(data.len() / 4 + 64 * layers as usize);
+    let mut rest = &data[..];
+    for level in (0..layers).flat_map(|_| 0..levels) {
+        let (wide, high) = ((wide >> level).max(1), (high >> level).max(1));
+        let (now, next) = rest.split_at(wide * high * 4);
+        rest = next;
+        for y in (0..high).step_by(4) {
+            for x in (0..wide).step_by(4) {
+                let block: Block = std::array::from_fn(|at| {
+                    // The smallest copies are smaller than a block.
+                    let from = ((y + at / 4).min(high - 1) * wide + (x + at % 4).min(wide - 1)) * 4;
+                    [now[from], now[from + 1], now[from + 2], now[from + 3]]
+                });
+                if bumps {
+                    pressed.extend_from_slice(&values(&block.map(|point| point[0])).to_le_bytes());
+                    pressed.extend_from_slice(&values(&block.map(|point| point[1])).to_le_bytes());
+                } else {
+                    pressed.extend_from_slice(&colors(&block).to_le_bytes());
+                }
+            }
+        }
+    }
+    image.data = Some(pressed);
+    image.texture_descriptor.format = format;
+}
+
+/// Every point is an arrow one long that leans away from the surface.
+fn are_bumps(data: &[u8]) -> bool {
+    let (mut arrows, mut all) = (0, 0);
+    for point in data.chunks_exact(4).step_by(97) {
+        let arrow = Vec3::new(point[0] as f32, point[1] as f32, point[2] as f32) / 127.5 - 1.0;
+        all += 1;
+        arrows += (arrow.z > 0.0 && (arrow.length() - 1.0).abs() < 0.15) as u32;
+    }
+    all > 0 && arrows * 100 >= all * 96
+}
+
+/// One value for every point: two ends and six steps between them.
+fn values(points: &[u8; 16]) -> u64 {
+    let (low, high) = points.iter().fold((255, 0), |(low, high), value| (low.min(*value), high.max(*value)));
+    let mut bits = high as u64 | (low as u64) << 8;
+    if low == high {
+        return bits;
+    }
+    let step = 7.0 / (high - low) as f32;
+    for (at, value) in points.iter().enumerate() {
+        // Step 0 is the high end, step 7 the low one, and those two have the first numbers.
+        let step = ((high - value) as f32 * step + 0.5) as u64;
+        bits |= match step { 0 => 0, 7 => 1, step => step + 1 } << (16 + at * 3);
+    }
+    bits
+}
+
+fn colors(block: &Block) -> u128 {
+    let (low, high) = block.iter().fold((255, 0), |(low, high), point| (low.min(point[3]), high.max(point[3])));
+    if high - low > HOLES { two_lines(block, low, high) } else { one_line(block, low == 255) }
+}
+
+/// Writes a number of so many bits behind those that are there.
+struct Bits(u128, u32);
+
+impl Bits {
+    fn add(&mut self, value: u32, wide: u32) {
+        self.0 |= (value as u128) << self.1;
+        self.1 += wide;
+    }
+}
+
+/// The line that comes closest to all points: its two ends.
+fn line<const N: usize>(points: &[[f32; N]]) -> [[f32; N]; 2] {
+    let count = points.len().max(1) as f32;
+    let mut middle = [0.0; N];
+    for point in points {
+        (0..N).for_each(|at| middle[at] += point[at] / count);
+    }
+    let mut spread = [[0.0; N]; N];
+    for point in points {
+        let off: [f32; N] = std::array::from_fn(|at| point[at] - middle[at]);
+        for row in 0..N {
+            (0..N).for_each(|column| spread[row][column] += off[row] * off[column]);
+        }
+    }
+    let most = (0..N).max_by(|a, b| spread[*a][*a].total_cmp(&spread[*b][*b])).unwrap_or(0);
+    let mut way = spread[most];
+    for _ in 0..4 {
+        let next: [f32; N] = std::array::from_fn(|row| (0..N).map(|column| spread[row][column] * way[column]).sum());
+        let long = next.iter().fold(0.0f32, |long, value| long.max(value.abs()));
+        if long < 1e-6 {
+            return [middle; 2];
+        }
+        way = next.map(|value| value / long);
+    }
+    let long: f32 = way.iter().map(|value| value * value).sum();
+    let (mut from, mut to) = (f32::MAX, f32::MIN);
+    for point in points {
+        let along = (0..N).map(|at| (point[at] - middle[at]) * way[at]).sum::<f32>() / long;
+        (from, to) = (from.min(along), to.max(along));
+    }
+    [from, to].map(|along| std::array::from_fn(|at| (middle[at] + way[at] * along).clamp(0.0, 255.0)))
+}
+
+/// The step of every point on the line between two ends.
+fn steps<const N: usize>(points: &[[f32; N]; 16], ends: &[[f32; N]; 2], most: f32) -> [u32; 16] {
+    let way: [f32; N] = std::array::from_fn(|at| ends[1][at] - ends[0][at]);
+    let long: f32 = way.iter().map(|value| value * value).sum();
+    if long < 1e-3 {
+        return [0; 16];
+    }
+    points.map(|point| {
+        let along = (0..N).map(|at| (point[at] - ends[0][at]) * way[at]).sum::<f32>() / long;
+        (along * most + 0.5).clamp(0.0, most) as u32
+    })
+}
+
+/// The ends that fit best to the steps that were chosen.
+fn better<const N: usize>(points: &[[f32; N]; 16], steps: &[u32; 16], parts: &[u32]) -> Option<[[f32; N]; 2]> {
+    let (mut near, mut both, mut far) = (0.0, 0.0, 0.0);
+    let (mut first, mut last) = ([0.0; N], [0.0; N]);
+    for (point, step) in points.iter().zip(steps) {
+        let part = parts[*step as usize] as f32 / 64.0;
+        let rest = 1.0 - part;
+        near += rest * rest;
+        both += rest * part;
+        far += part * part;
+        for at in 0..N {
+            first[at] += rest * point[at];
+            last[at] += part * point[at];
+        }
+    }
+    let whole = near * far - both * both;
+    (whole > 0.05).then(|| [
+        std::array::from_fn(|at| ((first[at] * far - last[at] * both) / whole).clamp(0.0, 255.0)),
+        std::array::from_fn(|at| ((last[at] * near - first[at] * both) / whole).clamp(0.0, 255.0)),
+    ])
+}
+
+/// All four values on one line with sixteen steps (mode 6). `solid`: nothing is seen through.
+fn one_line(block: &Block, solid: bool) -> u128 {
+    let points = block.map(|point| point.map(|value| value as f32));
+    // Seven bits for each value, and an eighth one that all four of an end share.
+    let short = |end: [f32; 4]| {
+        let with = |last: u32| {
+            let kept = end.map(|value| ((value - last as f32) / 2.0 + 0.5).clamp(0.0, 127.0) as u32);
+            let off: f32 = (0..4).map(|at| ((kept[at] * 2 + last) as f32 - end[at]).powi(2)).sum();
+            (kept, last, off)
+        };
+        let (even, odd) = (with(0), with(1));
+        if solid || odd.2 <= even.2 { odd } else { even }
+    };
+    let full = |(kept, last, _): ([u32; 4], u32, f32)| kept.map(|value| (value * 2 + last) as f32);
+    let mut ends = line(&points).map(short);
+    let mut chosen = steps(&points, &ends.map(full), 15.0);
+    if let Some(new) = better(&points, &chosen, &FINE) {
+        ends = new.map(short);
+        chosen = steps(&points, &ends.map(full), 15.0);
+    }
+    // The first point has a bit less than the others and must lie in the first half.
+    if chosen[0] > 7 {
+        ends.swap(0, 1);
+        chosen = chosen.map(|step| 15 - step);
+    }
+    let mut bits = Bits(1 << 6, 7);
+    for at in 0..4 {
+        bits.add(ends[0].0[at], 7);
+        bits.add(ends[1].0[at], 7);
+    }
+    bits.add(ends[0].1, 1);
+    bits.add(ends[1].1, 1);
+    chosen.iter().enumerate().for_each(|(at, step)| bits.add(*step, if at == 0 { 3 } else { 4 }));
+    bits.0
+}
+
+/// The colour on one line, how solid it is on another, with four steps each (mode 5).
+fn two_lines(block: &Block, low: u8, high: u8) -> u128 {
+    let points = block.map(|point| [point[0] as f32, point[1] as f32, point[2] as f32]);
+    // What is not seen has no say in the colour.
+    let seen: Vec<[f32; 3]> = points.iter().zip(block).filter(|(_, point)| point[3] > 40).map(|(color, _)| *color).collect();
+    let short = |end: [f32; 3]| end.map(|value| (value * 127.0 / 255.0 + 0.5) as u32);
+    let full = |kept: [u32; 3]| kept.map(|value| (value << 1 | value >> 6) as f32);
+    let mut ends = line(&seen).map(short);
+    let mut chosen = steps(&points, &ends.map(full), 3.0);
+    let mut solid = steps(&block.map(|point| [point[3] as f32]), &[[low as f32], [high as f32]], 3.0);
+    let mut sides = [low as u32, high as u32];
+    if chosen[0] > 1 {
+        ends.swap(0, 1);
+        chosen = chosen.map(|step| 3 - step);
+    }
+    if solid[0] > 1 {
+        sides.swap(0, 1);
+        solid = solid.map(|step| 3 - step);
+    }
+    let mut bits = Bits(1 << 5, 8);
+    for at in 0..3 {
+        bits.add(ends[0][at], 7);
+        bits.add(ends[1][at], 7);
+    }
+    sides.iter().for_each(|side| bits.add(*side, 8));
+    for steps in [chosen, solid] {
+        steps.iter().enumerate().for_each(|(at, step)| bits.add(*step, if at == 0 { 1 } else { 2 }));
+    }
+    bits.0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bevy::asset::RenderAssetUsages;
+    use bevy::render::render_resource::{Extent3d, TextureDimension};
+
+    struct Reader(u128);
+
+    impl Reader {
+        fn take(&mut self, wide: u32) -> u32 {
+            let value = (self.0 & ((1u128 << wide) - 1)) as u32;
+            self.0 >>= wide;
+            value
+        }
+    }
+
+    /// What the graphics card makes of a block, after the description of the format.
+    fn unpacked(block: u128) -> Block {
+        let mix = |a: u32, b: u32, part: u32| ((a * (64 - part) + b * part + 32) >> 6) as u8;
+        let mut bits = Reader(block);
+        if block & 63 == 0 {
+            assert_eq!(bits.take(7), 64);
+            let mut ends = [[0; 2]; 4];
+            ends.iter_mut().flatten().for_each(|value| *value = bits.take(7));
+            let last = [bits.take(1), bits.take(1)];
+            let steps: [u32; 16] = std::array::from_fn(|at| bits.take(if at == 0 { 3 } else { 4 }));
+            return steps.map(|step| ends.map(|[a, b]| mix(a * 2 + last[0], b * 2 + last[1], FINE[step as usize])));
+        }
+        assert_eq!(bits.take(8), 32);
+        let mut ends = [[0; 2]; 4];
+        ends[..3].iter_mut().flatten().for_each(|value| *value = bits.take(7));
+        let ends = [ends[0], ends[1], ends[2]].map(|pair| pair.map(|value| value << 1 | value >> 6));
+        let solid = [bits.take(8), bits.take(8)];
+        let mut steps = || -> [u32; 16] { std::array::from_fn(|at| COARSE[bits.take(if at == 0 { 1 } else { 2 }) as usize]) };
+        let (color, through) = (steps(), steps());
+        std::array::from_fn(|at| {
+            let [red, green, blue] = ends.map(|[a, b]| mix(a, b, color[at]));
+            [red, green, blue, mix(solid[0], solid[1], through[at])]
+        })
+    }
+
+    fn unpacked_values(bits: u64) -> [u8; 16] {
+        let (high, low) = (bits & 255, bits >> 8 & 255);
+        std::array::from_fn(|at| match bits >> (16 + at * 3) & 7 {
+            0 => high as u8,
+            1 => low as u8,
+            step => ((high * (8 - step) + low * (step - 1)) / 7) as u8,
+        })
+    }
+
+    fn noise(at: usize) -> f32 {
+        ((at as f32 * 12.9898).sin() * 43_758.547).fract().abs()
+    }
+
+    #[test]
+    fn a_wall_looks_the_same_when_it_is_pressed() {
+        let mut off = 0.0;
+        for number in 0..200 {
+            // Plaster: light and dark of one colour, and a little of everything else.
+            let block: Block = std::array::from_fn(|at| {
+                let light = 90.0 + 70.0 * noise(number * 16 + at) + number as f32 * 0.3;
+                [light, light * 0.86 + 5.0 * noise(at + 7), light * 0.7 + 5.0 * noise(at + 31), 255.0].map(|value| value as u8)
+            });
+            let seen = unpacked(colors(&block));
+            for (point, seen) in block.iter().zip(seen) {
+                assert_eq!(seen[3], 255);
+                off += (0..3).map(|at| (point[at] as f32 - seen[at] as f32).powi(2)).sum::<f32>() / (3.0 * 16.0 * 200.0);
+            }
+        }
+        let quiet = 10.0 * (255.0f32 * 255.0 / off).log10();
+        assert!(quiet > 40.0, "{quiet} dB");
+    }
+
+    #[test]
+    fn one_colour_stays_that_colour_and_a_leaf_keeps_its_edge() {
+        for color in [[0, 0, 0, 255], [255, 255, 255, 255], [12, 200, 90, 255], [128, 127, 3, 255]] {
+            for point in unpacked(colors(&[color; 16])) {
+                assert!((0..4).all(|at| point[at].abs_diff(color[at]) <= 1), "{color:?} {point:?}");
+            }
+        }
+        let leaf: Block = std::array::from_fn(|at| if at % 4 < 2 { [70, 110 + at as u8, 30, 255] } else { [66, 100, 28, 0] });
+        for (point, seen) in leaf.iter().zip(unpacked(colors(&leaf))) {
+            assert!(seen[3] == point[3] && seen[1].abs_diff(point[1]) < 14, "{point:?} {seen:?}");
+        }
+    }
+
+    #[test]
+    fn bumps_keep_their_two_values() {
+        let points: [u8; 16] = std::array::from_fn(|at| 90 + (noise(at) * 70.0) as u8);
+        for (value, seen) in points.iter().zip(unpacked_values(values(&points))) {
+            assert!(value.abs_diff(seen) <= 6, "{value} {seen}");
+        }
+        assert_eq!(unpacked_values(values(&[77; 16])), [77; 16]);
+    }
+
+    #[test]
+    fn a_picture_shrinks_to_a_quarter_with_all_its_copies() {
+        let size = Extent3d { width: 16, height: 8, depth_or_array_layers: 2 };
+        let picture = |color: [u8; 4], format| {
+            let mut image = Image::new(size, TextureDimension::D2, color.repeat(16 * 8 * 2), format, RenderAssetUsages::default());
+            super::super::shrink(&mut image, false);
+            image
+        };
+        for (color, format, bumps, after) in [
+            ([90, 60, 30, 255], TextureFormat::Rgba8UnormSrgb, false, TextureFormat::Bc7RgbaUnormSrgb),
+            ([0, 200, 0, 255], TextureFormat::Rgba8Unorm, true, TextureFormat::Bc7RgbaUnorm),
+            ([128, 128, 255, 255], TextureFormat::Rgba8Unorm, true, TextureFormat::Bc5RgUnorm),
+        ] {
+            let mut image = picture(color, format);
+            press(&mut image, bumps);
+            assert_eq!((image.texture_descriptor.format, image.texture_descriptor.mip_level_count), (after, 5));
+            // 16x8, 8x4, 4x2, 2x1 and 1x1: 8 + 2 + 1 + 1 + 1 blocks in each of two layers.
+            assert_eq!(image.data.unwrap().len(), 13 * 16 * 2);
+        }
+        // A size that is no whole number of blocks is left alone.
+        let odd = Extent3d { width: 6, height: 4, depth_or_array_layers: 1 };
+        let mut image = Image::new(odd, TextureDimension::D2, vec![9; 96], TextureFormat::Rgba8Unorm, RenderAssetUsages::default());
+        press(&mut image, false);
+        assert_eq!(image.texture_descriptor.format, TextureFormat::Rgba8Unorm);
+    }
+}

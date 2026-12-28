@@ -1,0 +1,572 @@
+//! The demo quest: what a project shows until game code takes over (`DexInput.takeover`).
+
+use bevy::prelude::*;
+
+use crate::actors::{spawn_model, DexAssets, DexSwing};
+use crate::moves::DexAnimationPlayer;
+use crate::land::spawn_ground;
+use crate::look::DexCamera;
+use crate::scene::{DexActor, ANCHORS, GROUND_TINT, MODELS};
+use crate::{DexBridge, DexInput, DexPlaytest, PRODUCT};
+
+/// The state of the demo quest.
+#[derive(Resource, Default)]
+pub struct DexGame {
+    pub player: Option<Entity>,
+    pub enemy: Option<Entity>,
+    pub board: Option<Entity>,
+    pub crates: Vec<Entity>,
+    pub all_crates: Vec<Entity>,
+    pub health: i32,
+    pub enemy_health: i32,
+    pub quest: i32,
+    pub attacks: i32,
+    pub player_spawn: Vec3,
+    pub enemy_spawn: Vec3,
+    pub enemy_cooldown: f32,
+    pub player_dead: bool,
+    pub goal: Option<Vec3>,
+    pub goal_until: f32,
+    pub direction: Vec3,
+    pub direction_until: f32,
+    pub run: bool,
+    pub cooldown: f32,
+    pub attack_until: f32,
+    pub anim_state: usize,
+    pub player_anim: usize,
+    pub enemy_anim: usize,
+    pub ready: bool,
+    pub ready_at: f32,
+    pub last_publish: f32,
+    pub last_move_log: f32,
+}
+
+/// Belongs to the demo scene; goes away when game code takes over.
+#[derive(Component)]
+struct DexDemo;
+
+pub fn plugin(app: &mut App) {
+    app.init_resource::<DexGame>()
+        .add_systems(PostStartup, spawn_demo)
+        .add_systems(Update, (clear_demo, find_dex_actors, update_dex_gameplay, publish_dex_state)
+            .chain())
+        .add_systems(PostUpdate, demo_swings.before(bevy::app::AnimationSystems));
+}
+
+fn demo_rules(input: &DexInput) -> bool {
+    !input.takeover
+}
+
+fn spawn_demo(
+    mut commands: Commands,
+    input: Res<DexInput>,
+    mut meshes: ResMut<Assets<Mesh>>,
+    mut materials: ResMut<Assets<StandardMaterial>>,
+    mut cameras: Query<&mut Transform, With<DexCamera>>,
+) {
+    if !demo_rules(&input) {
+        return;
+    }
+    let ground = spawn_ground(&mut commands, 80.0, Color::srgb_from_array(GROUND_TINT));
+    commands.entity(ground).insert(DexDemo);
+    for anchor in ANCHORS {
+        let place = Transform::from_translation(Vec3::from(anchor.position))
+            .with_rotation(Quat::from_rotation_y(anchor.yaw.to_radians()))
+            .with_scale(Vec3::splat(anchor.scale));
+        if let Some(entity) = spawn_model(&mut commands, anchor.model, place) {
+            commands.entity(entity).insert((DexDemo, DexActor {
+                role: anchor.role.into(),
+                name: anchor.name.into(),
+            }));
+        }
+    }
+    if MODELS.is_empty() {
+        commands.spawn((
+            Mesh3d(meshes.add(Cuboid::new(1.5, 1.5, 1.5))),
+            MeshMaterial3d(materials.add(Color::srgb(0.75, 0.45, 0.25))),
+            Transform::from_xyz(0.0, 0.75, 0.0),
+            DexDemo,
+        ));
+    } else if ANCHORS.is_empty() {
+        let width = line_up(&mut commands);
+        for mut camera in &mut cameras {
+            *camera = Transform::from_xyz(width * 0.12, width * 0.34 + 2.0, width * 0.62 + 6.0)
+                .looking_at(Vec3::new(0.0, 1.0, -width * 0.12), Vec3::Y);
+        }
+    }
+}
+
+/// Without an authored scene the whole cast stands in rows, largest at the back.
+fn line_up(commands: &mut Commands) -> f32 {
+    let mut widest: f32 = 8.0;
+    let mut depth = 0.0;
+    for kinds in [["character", ""], ["vehicle", "prop"], ["building", "nature"]] {
+        let row: Vec<_> = MODELS.iter()
+            .filter(|model| kinds.contains(&model.kind) && model.used != "backdrop").collect();
+        let gap = 1.2;
+        let width: f32 = row.iter().map(|model| model.width.max(model.length) + gap).sum();
+        let deep = row.iter().map(|model| model.width.max(model.length)).fold(0.0, f32::max);
+        let mut x = -width / 2.0;
+        depth -= deep / 2.0;
+        for model in row {
+            let half = (model.width.max(model.length) + gap) / 2.0;
+            let place = Transform::from_xyz(x + half, 0.0, depth);
+            if let Some(entity) = spawn_model(commands, model.role, place) {
+                commands.entity(entity).insert(DexDemo);
+            }
+            x += half * 2.0;
+        }
+        depth -= deep / 2.0 + 1.5;
+        widest = widest.max(width);
+    }
+    widest.max(-depth)
+}
+
+/// Game code may take over later than at the start: then the demo scene leaves.
+fn clear_demo(
+    mut commands: Commands,
+    input: Res<DexInput>,
+    mut game: ResMut<DexGame>,
+    demo: Query<Entity, With<DexDemo>>,
+) {
+    if demo_rules(&input) || demo.is_empty() {
+        return;
+    }
+    for entity in &demo {
+        commands.entity(entity).despawn();
+    }
+    *game = DexGame { ready: game.ready, ready_at: game.ready_at, ..default() };
+}
+
+fn find_dex_actors(
+    time: Res<Time>,
+    assets: Res<DexAssets>,
+    input: Res<DexInput>,
+    mut game: ResMut<DexGame>,
+    actors: Query<(Entity, &DexActor)>,
+    transforms: Query<&Transform>,
+) {
+    if game.ready || !assets.ready {
+        return;
+    }
+    game.ready = true;
+    game.ready_at = time.elapsed_secs();
+    if !demo_rules(&input) {
+        return;
+    }
+    for (entity, actor) in &actors {
+        match actor.role.as_str() {
+            "player" => {
+                game.player = Some(entity);
+                if let Ok(transform) = transforms.get(entity) {
+                    game.player_spawn = transform.translation;
+                }
+            }
+            "enemy" => {
+                game.enemy = Some(entity);
+                if let Ok(transform) = transforms.get(entity) {
+                    game.enemy_spawn = transform.translation;
+                }
+            }
+            "banner" => game.board = Some(entity),
+            "crate" => {
+                game.crates.push(entity);
+                game.all_crates.push(entity);
+            }
+            _ => {}
+        }
+    }
+    if game.player.is_some() {
+        game.health = 100;
+        game.enemy_health = 60;
+        game.quest = 0;
+        game.player_dead = false;
+        info!("DEX_BEVY_GAMEPLAY ready enemy={:?} crates={}",
+              game.enemy, game.crates.len());
+    }
+}
+
+fn reset_dex_game(game: &mut DexGame, transforms: &mut Query<&mut Transform>,
+                  visibilities: &mut Query<&mut Visibility>) {
+    game.health = 100;
+    game.enemy_health = 60;
+    game.quest = 0;
+    game.attacks = 0;
+    game.player_dead = false;
+    game.goal = None;
+    game.goal_until = 0.0;
+    game.direction_until = 0.0;
+    game.attack_until = 0.0;
+    game.cooldown = 0.0;
+    game.enemy_cooldown = 0.0;
+    game.anim_state = 0;
+    game.crates = game.all_crates.clone();
+    if let Some(player) = game.player {
+        if let Ok(mut transform) = transforms.get_mut(player) {
+            transform.translation = game.player_spawn;
+        }
+    }
+    if let Some(enemy) = game.enemy {
+        if let Ok(mut transform) = transforms.get_mut(enemy) {
+            transform.translation = game.enemy_spawn;
+        }
+        if let Ok(mut visibility) = visibilities.get_mut(enemy) {
+            *visibility = Visibility::Visible;
+        }
+    }
+    for crate_entity in game.all_crates.clone() {
+        if let Ok(mut visibility) = visibilities.get_mut(crate_entity) {
+            *visibility = Visibility::Visible;
+        }
+    }
+    info!("DEX_RESTART health={} crates={}", game.health, game.crates.len());
+}
+
+fn dz_distance(a: Vec3, b: Vec3) -> f32 {
+    ((a.x - b.x).powi(2) + (a.z - b.z).powi(2)).sqrt()
+}
+
+fn action_target(game: &DexGame, transforms: &Query<&mut Transform>) -> Option<Vec3> {
+    if game.quest == 0 {
+        game.crates.iter()
+            .filter_map(|entity| transforms.get(*entity).ok())
+            .map(|transform| transform.translation)
+            .min_by(|a, b| dz_distance(*a, Vec3::ZERO)
+                .partial_cmp(&dz_distance(*b, Vec3::ZERO)).unwrap())
+    } else if game.quest == 1 {
+        game.board.and_then(|entity| transforms.get(entity).ok())
+            .map(|transform| transform.translation)
+    } else {
+        game.enemy.and_then(|entity| transforms.get(entity).ok())
+            .map(|transform| transform.translation)
+    }
+}
+
+pub fn update_dex_gameplay(
+    time: Res<Time>,
+    mut input: ResMut<DexInput>,
+    mut game: ResMut<DexGame>,
+    mut transforms: Query<&mut Transform>,
+    mut visibilities: Query<&mut Visibility>,
+) {
+    if !game.ready || !demo_rules(&input) {
+        return;
+    }
+    let Some(player) = game.player else { return; };
+    let Ok(player_transform) = transforms.get(player) else { return; };
+    let mut player_position = player_transform.translation;
+    let enemy_position = game.enemy
+        .and_then(|entity| transforms.get(entity).ok())
+        .map(|transform| transform.translation);
+    let now = time.elapsed_secs();
+
+    let actions = std::mem::take(&mut input.queue);
+    {
+        for action in actions {
+            if game.player_dead && action != "restart" {
+                continue;
+            }
+            match action.as_str() {
+                "restart" => {
+                    reset_dex_game(&mut *game, &mut transforms, &mut visibilities);
+                    return;
+                }
+                "approach" => {
+                    game.goal = action_target(&game, &transforms);
+                    game.goal_until = now + 6.0;
+                    info!("DEX_APPROACH pos={:?} goal={:?}", player_position, game.goal);
+                }
+                "forward" => {
+                    game.direction = Vec3::new(0.0, 0.0, -1.0);
+                    game.direction_until = now + 0.8;
+                }
+                "back" => {
+                    game.direction = Vec3::new(0.0, 0.0, 1.0);
+                    game.direction_until = now + 0.8;
+                }
+                "left" => {
+                    game.direction = Vec3::new(-1.0, 0.0, 0.0);
+                    game.direction_until = now + 0.8;
+                }
+                "right" => {
+                    game.direction = Vec3::new(1.0, 0.0, 0.0);
+                    game.direction_until = now + 0.8;
+                }
+                "retreat" => {
+                    if let Some(enemy) = enemy_position {
+                        let away = player_position - enemy;
+                        game.direction = Vec3::new(away.x, 0.0, away.z).normalize_or_zero();
+                        game.direction_until = now + 0.9;
+                    }
+                }
+                "attack" => {
+                    if game.cooldown <= 0.0 {
+                        game.cooldown = 0.5;
+                        game.attacks += 1;
+                        game.attack_until = now + 0.6;
+                        if let Some(enemy) = game.enemy {
+                            if let Some(enemy_pos) = enemy_position {
+                                if dz_distance(player_position, enemy_pos) < 3.2 {
+                                    game.enemy_health = (game.enemy_health - 20).max(0);
+                                    if game.enemy_health == 0 {
+                                        if let Ok(mut visibility) = visibilities.get_mut(enemy) {
+                                            *visibility = Visibility::Hidden;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                "interact" => {
+                    let mut picked = None;
+                    for crate_entity in game.crates.clone() {
+                        if let Ok(transform) = transforms.get(crate_entity) {
+                            if dz_distance(player_position, transform.translation) < 2.4 {
+                                picked = Some(crate_entity);
+                                break;
+                            }
+                        }
+                    }
+                    if let Some(crate_entity) = picked {
+                        game.crates.retain(|entity| *entity != crate_entity);
+                        if let Ok(mut visibility) = visibilities.get_mut(crate_entity) {
+                            *visibility = Visibility::Hidden;
+                        }
+                        game.quest = game.quest.max(1);
+                    }
+                    if game.quest == 1 {
+                        if let Some(board) = game.board {
+                            if let Ok(transform) = transforms.get(board) {
+                                if dz_distance(player_position, transform.translation) < 3.0 {
+                                    game.quest = 2;
+                                }
+                            }
+                        }
+                    }
+                }
+                "walk" => game.run = false,
+                "run" => game.run = true,
+                "wait" => {
+                    game.goal = None;
+                    game.goal_until = 0.0;
+                    game.direction_until = 0.0;
+                }
+                _ => {}
+            }
+        }
+    }
+
+    let speed = if game.run { 4.0 } else { 2.2 };
+    let mut moved = false;
+    if game.player_dead {
+        game.goal = None;
+        game.goal_until = 0.0;
+        game.direction_until = 0.0;
+        game.anim_state = 0;
+        return;
+    }
+    if now < game.goal_until {
+        if let Some(goal) = game.goal {
+            let delta = Vec3::new(goal.x - player_position.x, 0.0,
+                                  goal.z - player_position.z);
+            if delta.length() > 0.3 {
+                let step = delta.normalize_or_zero() * speed * time.delta_secs();
+                player_position += step;
+                moved = true;
+            }
+        }
+    }
+    if now < game.direction_until {
+        player_position += game.direction * speed * time.delta_secs();
+        moved = true;
+    }
+    player_position.x = player_position.x.clamp(-26.0, 26.0);
+    player_position.z = player_position.z.clamp(-26.0, 26.0);
+    if let Ok(mut transform) = transforms.get_mut(player) {
+        let step = player_position - transform.translation;
+        // Game code that takes over the controls also turns the player.
+        if moved && !input.playable && step.length() > 0.0001 {
+            transform.rotation = Quat::from_rotation_y(step.x.atan2(step.z));
+        }
+        transform.translation = player_position;
+    }
+    if moved && now - game.last_move_log > 1.0 {
+        game.last_move_log = now;
+        info!("DEX_MOVE pos={:?}", player_position);
+    }
+
+    if let Some(enemy) = game.enemy {
+        if game.enemy_health > 0 && game.quest >= 2 {
+            if let Ok(transform) = transforms.get(enemy) {
+                let enemy_position = transform.translation;
+                let distance = dz_distance(player_position, enemy_position);
+                if distance > 2.0 && distance < 8.0 {
+                    let delta = Vec3::new(player_position.x - enemy_position.x, 0.0,
+                                          player_position.z - enemy_position.z);
+                    if let Ok(mut transform) = transforms.get_mut(enemy) {
+                        transform.translation += delta.normalize_or_zero()
+                            * 1.6 * time.delta_secs();
+                        if !input.playable {
+                            transform.rotation = Quat::from_rotation_y(delta.x.atan2(delta.z));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if game.enemy_health > 0 && game.quest >= 2 && !game.player_dead && game.enemy_cooldown <= 0.0 {
+        if let Some(enemy) = game.enemy {
+            if let Ok(transform) = transforms.get(enemy) {
+                if dz_distance(player_position, transform.translation) < 2.4 {
+                    game.enemy_cooldown = 1.2;
+                    game.health = (game.health - 8).max(0);
+                    info!("DEX_ENEMY_HIT health={}", game.health);
+                    if game.health == 0 {
+                        game.player_dead = true;
+                        game.goal = None;
+                        game.goal_until = 0.0;
+                        game.direction_until = 0.0;
+                        info!("DEX_PLAYER_DOWN");
+                    }
+                }
+            }
+        }
+    }
+
+    game.cooldown = (game.cooldown - time.delta_secs()).max(0.0);
+    game.enemy_cooldown = (game.enemy_cooldown - time.delta_secs()).max(0.0);
+    game.anim_state = if game.player_dead {
+        0
+    } else if now < game.attack_until {
+        2
+    } else if moved {
+        1
+    } else {
+        0
+    };
+}
+
+fn publish_dex_state(
+    time: Res<Time>,
+    bridge: Res<DexBridge>,
+    input: Res<DexInput>,
+    playtest: Res<DexPlaytest>,
+    rigs: Query<&DexAnimationPlayer>,
+    mut game: ResMut<DexGame>,
+    transforms: Query<&Transform>,
+) {
+    let Some(bridge) = bridge.0.as_ref() else { return; };
+    if !demo_rules(&input) || !playtest.state.is_empty() {
+        return;
+    }
+    if !game.ready || time.elapsed_secs() - game.last_publish < 0.1 {
+        return;
+    }
+    game.last_publish = time.elapsed_secs();
+    let player = game.player.and_then(|entity| transforms.get(entity).ok())
+        .map(|transform| transform.translation).unwrap_or(Vec3::ZERO);
+    let enemy = game.enemy.and_then(|entity| transforms.get(entity).ok())
+        .map(|transform| transform.translation);
+    let objective = if game.player_dead {
+        "Restart the run"
+    } else {
+        match game.quest {
+            0 => "Recover the supplies, then report to the quest board",
+            1 => "Report to the quest board",
+            _ => if game.enemy_health > 0 {
+                "Defeat the guard"
+            } else {
+                "Quest complete"
+            },
+        }
+    };
+    let playing = |who: Option<Entity>| {
+        rigs.iter().find(|rig| Some(rig.actor) == who).and_then(|rig| rig.playing).unwrap_or(0)
+    };
+    game.player_anim = playing(game.player);
+    game.enemy_anim = playing(game.enemy);
+    let animation = animation_name(game.player_anim);
+    let enemy_animation = animation_name(game.enemy_anim);
+    let enemy_distance = enemy.map(|position| dz_distance(player, position))
+        .unwrap_or(-1.0);
+    let objective_position = if game.quest == 0 {
+        game.crates.iter()
+            .filter_map(|entity| transforms.get(*entity).ok())
+            .map(|transform| transform.translation)
+            .min_by(|a, b| dz_distance(*a, player)
+                .partial_cmp(&dz_distance(*b, player)).unwrap())
+    } else if game.quest == 1 {
+        game.board.and_then(|entity| transforms.get(entity).ok())
+            .map(|transform| transform.translation)
+    } else {
+        game.enemy.and_then(|entity| transforms.get(entity).ok())
+            .map(|transform| transform.translation)
+    };
+    let objective_distance = objective_position
+        .map(|position| dz_distance(player, position)).unwrap_or(0.0);
+    let spot = enemy.unwrap_or(Vec3::ZERO);
+    let body = serde_json::json!({
+        "ready": true,
+        "game": PRODUCT,
+        "objective": objective,
+        "quest": game.quest,
+        "crates_remaining": game.crates.len(),
+        "attacks": game.attacks,
+        "player": {
+            "x": rounded(player.x), "y": rounded(player.y), "z": rounded(player.z),
+            "health": game.health, "visible": true, "dead": game.player_dead,
+        },
+        "enemy": {
+            "x": rounded(spot.x), "y": rounded(spot.y), "z": rounded(spot.z),
+            "health": game.enemy_health,
+            "visible": game.enemy_health > 0, "dead": game.enemy_health == 0,
+        },
+        "distance_to_objective": rounded(objective_distance),
+        "distance_to_enemy": rounded(enemy_distance),
+        "player_animation": animation,
+        "enemy_animation": enemy_animation,
+        "actions": {
+            "approach": "move toward the objective",
+            "interact": "pick up or report",
+            "attack": "strike the guard",
+            "retreat": "back away from the guard",
+            "restart": "restart the run after defeat",
+            "wait": "hold position",
+        },
+    });
+    bridge.set_snapshot(body.to_string());
+}
+
+fn rounded(value: f32) -> f64 {
+    (f64::from(value) * 1000.0).round() / 1000.0
+}
+
+/// The demo rules count hits; the characters swing when a count goes up.
+fn demo_swings(
+    mut commands: Commands,
+    input: Res<DexInput>,
+    game: Res<DexGame>,
+    mut seen: Local<(i32, f32)>,
+) {
+    if demo_rules(&input) {
+        let swings = [(game.attacks > seen.0, game.player),
+                      (game.enemy_cooldown > seen.1, game.enemy)];
+        for (swings, actor) in swings {
+            if let (true, Some(actor)) = (swings, actor) {
+                commands.entity(actor).insert(DexSwing);
+            }
+        }
+    }
+    *seen = (game.attacks, game.enemy_cooldown);
+}
+
+fn animation_name(state: usize) -> &'static str {
+    match state {
+        1 => "walk",
+        2 => "attack",
+        3 => "run",
+        _ => "idle",
+    }
+}

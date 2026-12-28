@@ -1,0 +1,9 @@
+{
+  "name": "table",
+  "called": {"en": "a table to play at", "de": "ein Tisch zum Spielen"},
+  "what": "Any game at a table: board games, card games, dice, chips and pieces, alone, against the computer or two people at one PC. The game writes only its rules; seats, dealing, clicking and dragging, legal moves that light up, opponents in three strengths, taking back, the list of moves, saving and a proof of the rules come from here.",
+  "crate": "dex_table",
+  "crate_path": "crates/dex_table",
+  "licence": "Own work",
+  "look": "any"
+}

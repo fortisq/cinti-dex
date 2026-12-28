@@ -1,0 +1,346 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://cinti.dex/schemas/completeness-audit/1",
+  "title": "Cinti DEX Completeness Audit",
+  "description": "Green/amber/red gate report for a game blueprint. Generation is blocked until green, or until every blocking check passes and each amber gap is explicitly accepted by a named person. Canonical check IDs and evaluation rules are defined in docs/schemas/README.md.",
+  "$comment": "Structural schema only. Status consistency, gate arithmetic, unique check IDs, canonical check coverage, and expiry of accepted gaps are enforced by the semantic validator.",
+  "type": "object",
+  "additionalProperties": false,
+  "patternProperties": {
+    "^x-": true
+  },
+  "required": [
+    "schema",
+    "audit_id",
+    "project_id",
+    "blueprint_revision",
+    "generated_at",
+    "generated_by",
+    "ruleset_version",
+    "status",
+    "checks",
+    "summary",
+    "accepted_gaps",
+    "gate"
+  ],
+  "properties": {
+    "schema": {
+      "const": "cinti-dex.completeness-audit/1"
+    },
+    "audit_id": {
+      "type": "string",
+      "pattern": "^AUD-[A-Za-z0-9._-]+$"
+    },
+    "project_id": {
+      "type": "string",
+      "minLength": 1
+    },
+    "blueprint_revision": {
+      "type": "integer",
+      "minimum": 1
+    },
+    "blueprint_sha256": {
+      "type": "string",
+      "pattern": "^[a-f0-9]{64}$"
+    },
+    "generated_at": {
+      "type": "string",
+      "format": "date-time"
+    },
+    "generated_by": {
+      "type": "string",
+      "minLength": 1
+    },
+    "ruleset_version": {
+      "type": "string",
+      "minLength": 1,
+      "pattern": "^\\S+$"
+    },
+    "status": {
+      "enum": ["green", "amber", "red"]
+    },
+    "checks": {
+      "type": "array",
+      "minItems": 14,
+      "items": {
+        "$ref": "#/$defs/check"
+      }
+    },
+    "summary": {
+      "$ref": "#/$defs/summary"
+    },
+    "accepted_gaps": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/acceptedGap"
+      }
+    },
+    "gate": {
+      "$ref": "#/$defs/gate"
+    },
+    "notes": {
+      "type": "string"
+    }
+  },
+  "$defs": {
+    "category": {
+      "enum": [
+        "features",
+        "assets",
+        "licences",
+        "references",
+        "levels",
+        "server",
+        "milestones",
+        "providers",
+        "budgets",
+        "toolchain",
+        "custom_tools",
+        "tbd",
+        "release_gate",
+        "design",
+        "reports",
+        "assembly"
+      ]
+    },
+    "check": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "category", "title", "severity", "status", "subject"],
+      "properties": {
+        "id": {
+          "type": "string",
+          "pattern": "^AUD-[0-9]{3}$"
+        },
+        "category": {
+          "$ref": "#/$defs/category"
+        },
+        "title": {
+          "type": "string",
+          "minLength": 1
+        },
+        "severity": {
+          "enum": ["blocking", "advisory"]
+        },
+        "status": {
+          "enum": ["pass", "fail", "not_applicable", "accepted_gap"]
+        },
+        "subject": {
+          "$ref": "#/$defs/subject"
+        },
+        "message": {
+          "type": "string"
+        },
+        "remediation": {
+          "type": "string",
+          "minLength": 1
+        },
+        "evidence": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/evidence"
+          }
+        },
+        "accepted_gap": {
+          "$ref": "#/$defs/gapAcceptance"
+        }
+      },
+      "allOf": [
+        {
+          "if": {
+            "properties": { "status": { "const": "fail" } },
+            "required": ["status"]
+          },
+          "then": {
+            "required": ["remediation", "message"]
+          }
+        },
+        {
+          "if": {
+            "properties": { "status": { "const": "accepted_gap" } },
+            "required": ["status"]
+          },
+          "then": {
+            "required": ["accepted_gap"]
+          }
+        },
+        {
+          "if": {
+            "properties": { "status": { "const": "pass" } },
+            "required": ["status"]
+          },
+          "then": {
+            "required": ["evidence"]
+          }
+        }
+      ]
+    },
+    "subject": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["type"],
+      "properties": {
+        "type": {
+          "enum": [
+            "blueprint",
+            "feature",
+            "asset",
+            "level",
+            "milestone",
+            "provider",
+            "tool",
+            "release",
+            "report",
+            "other"
+          ]
+        },
+        "id": {
+          "type": "string"
+        }
+      }
+    },
+    "evidence": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["kind", "ref"],
+      "properties": {
+        "kind": {
+          "enum": ["file", "url", "record", "command", "note"]
+        },
+        "ref": {
+          "type": "string",
+          "minLength": 1
+        },
+        "note": {
+          "type": "string"
+        }
+      }
+    },
+    "gapAcceptance": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["accepted_by", "accepted_at", "rationale", "review_date"],
+      "properties": {
+        "accepted_by": {
+          "type": "string",
+          "minLength": 1
+        },
+        "accepted_at": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "rationale": {
+          "type": "string",
+          "minLength": 1
+        },
+        "review_date": {
+          "type": "string",
+          "format": "date"
+        }
+      }
+    },
+    "acceptedGap": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "check_ids",
+        "description",
+        "accepted_by",
+        "accepted_at",
+        "rationale",
+        "review_date",
+        "status"
+      ],
+      "properties": {
+        "id": {
+          "type": "string",
+          "pattern": "^AGAP-[0-9]{3}$"
+        },
+        "check_ids": {
+          "type": "array",
+          "minItems": 1,
+          "items": {
+            "type": "string",
+            "pattern": "^AUD-[0-9]{3}$"
+          }
+        },
+        "description": {
+          "type": "string",
+          "minLength": 1
+        },
+        "accepted_by": {
+          "type": "string",
+          "minLength": 1
+        },
+        "accepted_at": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "rationale": {
+          "type": "string",
+          "minLength": 1
+        },
+        "review_date": {
+          "type": "string",
+          "format": "date"
+        },
+        "status": {
+          "enum": ["active", "expired", "revoked"]
+        }
+      }
+    },
+    "summary": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "passed",
+        "failed",
+        "accepted",
+        "not_applicable",
+        "blocking_failures",
+        "advisory_failures"
+      ],
+      "properties": {
+        "passed": { "type": "integer", "minimum": 0 },
+        "failed": { "type": "integer", "minimum": 0 },
+        "accepted": { "type": "integer", "minimum": 0 },
+        "not_applicable": { "type": "integer", "minimum": 0 },
+        "blocking_failures": { "type": "integer", "minimum": 0 },
+        "advisory_failures": { "type": "integer", "minimum": 0 }
+      }
+    },
+    "gate": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "can_generate",
+        "can_publish_template",
+        "blocking_check_ids",
+        "accepted_gap_ids"
+      ],
+      "properties": {
+        "can_generate": {
+          "type": "boolean"
+        },
+        "can_publish_template": {
+          "type": "boolean"
+        },
+        "blocking_check_ids": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "pattern": "^AUD-[0-9]{3}$"
+          }
+        },
+        "accepted_gap_ids": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "pattern": "^AGAP-[0-9]{3}$"
+          }
+        }
+      }
+    }
+  }
+}

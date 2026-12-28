@@ -1,0 +1,1451 @@
+//! Near views for a film. In a room, at a table, in a corridor, a cave, on a small stage or in a level that is seen from
+//! the side there is no way for one wide flight: it would show the walls from behind and the end of the world. There the film
+//! is cut together from two or three calm views instead: first nearly what the player sees, then faces, the lamp, what
+//! lies on the table or stands on the shelf.
+//!
+//! A place for the camera is found as a person would find it: somewhere around what is worth seeing, where nothing is in
+//! the way, no wall comes too near and the picture shows no more of the bare nothing than the game itself does. That is
+//! asked of the world with rays of sight, against the real shapes and not against boxes around them. Who goes about is where
+//! the rehearsal saw him at that second: the camera goes along with him, and nobody else walks through the lens.
+
+use bevy::camera::primitives::Aabb;
+use bevy::ecs::system::SystemParam;
+use bevy::light::NotShadowCaster;
+use bevy::mesh::{skinning::SkinnedMesh, PrimitiveTopology, VertexAttributeValues};
+use bevy::prelude::*;
+use std::collections::HashMap;
+use std::f32::consts::{PI, TAU};
+
+use crate::actors::DexModelIndex;
+use crate::film::{along, there, Block, Crowd};
+use crate::look::DexAir;
+use crate::scene::{DexGround, MODELS};
+use crate::witness::BUILT;
+
+/// How high the picture of the film's own camera is: this angle.
+pub(crate) const LENS: f32 = 42.0 * PI / 180.0;
+const WIDE: f32 = 16.0 / 9.0;
+/// So many rays of sight are a picture.
+const GRID: (u32, u32) = (16, 9);
+/// So much more of the nothing than the game itself shows is allowed.
+const MORE_BARE: f32 = 0.03;
+/// A place that shows fewer metres than this from the lower to the upper edge of the picture is a small one.
+const SMALL: f32 = 7.0;
+/// And one in which everybody stands so close together.
+const CLOSE: f32 = 9.0;
+/// Seconds of one view, about.
+const VIEW_SECONDS: f32 = 4.3;
+/// So many things to look at are tried, and so many places for each.
+const STARS: usize = 14;
+const PLACES: usize = 10;
+/// So often in a second somebody asks who is near the camera.
+const STEP: f32 = 0.2;
+/// Larger than this, in metres from the middle, is the sky or the land and no roof.
+const A_ROOF: f32 = 60.0;
+/// So far below a head, in heights of the picture around it, the chest is; whoever sits at a table is seen down to there.
+const CHEST: f32 = 0.5;
+/// Whoever is seen from outside less than this is in a house, whatever the plan calls it.
+pub(crate) const HIDDEN: f32 = 0.2;
+/// More triangles than this nobody looks at: what is far away is left out then.
+const MOST_SIDES: usize = 3_000_000;
+
+/// How the game itself looks at its world.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub(crate) struct Look {
+    pub(crate) at: Vec3,
+    pub(crate) ahead: Vec3,
+    /// From the lower to the upper edge of the picture.
+    pub(crate) angle: f32,
+    /// The same in metres when things do not become smaller far away; otherwise 0.
+    pub(crate) flat: f32,
+}
+
+impl Look {
+    pub(crate) fn of(place: &GlobalTransform, lens: &Projection) -> Option<Look> {
+        let (angle, flat) = match lens {
+            Projection::Perspective(lens) => (lens.fov, 0.0),
+            Projection::Orthographic(lens) => (LENS, lens.area.height().max(0.1)),
+            _ => return None,
+        };
+        Some(Look { at: place.translation(), ahead: place.forward().as_vec3(), angle, flat })
+    }
+
+    /// Where a camera with depth shows the same, with something so many metres away: its place, the metres from there, its angle.
+    /// A lens without depth may stand anywhere on its line.
+    fn stands(&self, far: f32) -> (Vec3, f32, f32) {
+        if self.flat <= 0.0 {
+            return (self.at, far, self.angle);
+        }
+        let near = 0.9 * self.flat / (2.0 * (LENS / 2.0).tan());
+        (self.at + self.ahead * (far - near), near, LENS)
+    }
+
+    /// How far before the lens this place is, when it is in the picture.
+    fn shows(&self, at: Vec3) -> Option<f32> {
+        let (deep, half) = ((at - self.at).dot(self.ahead), if self.flat > 0.0 { self.flat / 2.0 } else { 0.0 });
+        let half = if self.flat > 0.0 { half } else { deep * (self.angle / 2.0).tan() };
+        let side = self.ahead.cross(up_for(self.ahead)).normalize_or(Vec3::X);
+        let beside = at - self.at;
+        (deep > 0.05 && beside.dot(side).abs() < half * WIDE && beside.dot(side.cross(self.ahead)).abs() < half).then_some(deep)
+    }
+
+    /// From the list of numbers a rehearsal wrote down.
+    pub(crate) fn read(row: &[f32]) -> Option<Look> {
+        let [x, y, z, east, up, south, angle, flat] = row[..] else { return None; };
+        let ahead = Vec3::new(east, up, south).try_normalize()?;
+        Some(Look { at: Vec3::new(x, y, z), ahead, angle: angle.clamp(0.1, 2.8), flat: flat.max(0.0) })
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The world as rays of sight meet it
+// ---------------------------------------------------------------------------
+
+/// One triangle. It is seen from its front only, or from both sides.
+#[derive(Clone, Copy)]
+struct Side {
+    a: Vec3,
+    ab: Vec3,
+    ac: Vec3,
+    both: bool,
+    what: u32,
+}
+
+/// Triangles that lie near each other, in a box. `count` 0: two such heaps instead, at `first` and behind it.
+struct Heap {
+    low: Vec3,
+    high: Vec3,
+    first: u32,
+    count: u32,
+}
+
+/// Which thing a ray meets; the ground has this number.
+const GROUND: u32 = 0;
+
+#[derive(Default)]
+pub(crate) struct Solid {
+    sides: Vec<Side>,
+    heaps: Vec<Heap>,
+    /// Behind this line, in metres from the middle of the world, the ground is no longer part of the place.
+    edge: f32,
+    /// Farther away than this is the sky, whatever it is painted on.
+    far: f32,
+    /// Under the open sky the sky is no nothing.
+    open: bool,
+}
+
+/// What is to be seen in a picture, as parts of it from 0 to 1.
+#[derive(Clone, Copy, Default, Debug)]
+pub(crate) struct Seen {
+    /// Nothing at all: behind the end of the built world.
+    pub(crate) bare: f32,
+    /// Bare floor.
+    floor: f32,
+    /// Something fills it that is much nearer than what it is about.
+    near: f32,
+    things: usize,
+}
+
+impl Solid {
+    fn new(sides: Vec<Side>, edge: f32, far: f32, open: bool) -> Self {
+        let mut all = Solid { sides, heaps: Vec::new(), edge, far, open };
+        if !all.sides.is_empty() {
+            all.heaps.push(Heap { low: Vec3::ZERO, high: Vec3::ZERO, first: 0, count: 0 });
+            all.sort(0, 0, all.sides.len());
+        }
+        all
+    }
+
+    fn sort(&mut self, heap: usize, first: usize, end: usize) {
+        let (mut low, mut high) = (Vec3::MAX, Vec3::MIN);
+        let (mut least, mut most) = (Vec3::MAX, Vec3::MIN);
+        for side in &self.sides[first..end] {
+            for corner in [side.a, side.a + side.ab, side.a + side.ac] {
+                (low, high) = (low.min(corner), high.max(corner));
+            }
+            let middle = side.a + (side.ab + side.ac) / 3.0;
+            (least, most) = (least.min(middle), most.max(middle));
+        }
+        (self.heaps[heap].low, self.heaps[heap].high) = (low, high);
+        let wide = most - least;
+        let axis = if wide.x >= wide.y && wide.x >= wide.z { 0 } else if wide.y >= wide.z { 1 } else { 2 };
+        if end - first <= 4 || wide[axis] <= 0.0 {
+            (self.heaps[heap].first, self.heaps[heap].count) = (first as u32, (end - first) as u32);
+            return;
+        }
+        let half = first + (end - first) / 2;
+        let middle = |side: &Side| side.a[axis] + (side.ab[axis] + side.ac[axis]) / 3.0;
+        self.sides[first..end].select_nth_unstable_by((end - first) / 2, |a, b| middle(a).total_cmp(&middle(b)));
+        let next = self.heaps.len();
+        for _ in 0..2 {
+            self.heaps.push(Heap { low, high, first: 0, count: 0 });
+        }
+        self.heaps[heap].first = next as u32;
+        self.sort(next, first, half);
+        self.sort(next + 1, half, end);
+    }
+
+    /// What this ray meets first, and after how many metres. Nothing: it leaves the built world.
+    fn meets(&self, from: Vec3, way: Vec3) -> Option<(f32, u32)> {
+        let one = way.map(|part| if part.abs() < 1e-9 { 1e9 } else { 1.0 / part });
+        let (mut best, mut what) = (self.far, None);
+        let mut stack = [0u32; 96];
+        let mut left = usize::from(!self.heaps.is_empty());
+        while left > 0 {
+            left -= 1;
+            let heap = &self.heaps[stack[left] as usize];
+            let (near, far) = ((heap.low - from) * one, (heap.high - from) * one);
+            let (enters, leaves) = (near.min(far).max_element(), near.max(far).min_element());
+            if enters > leaves + 1e-4 || leaves < 0.0 || enters > best {
+                continue;
+            }
+            if heap.count == 0 {
+                if left + 2 <= stack.len() {
+                    (stack[left], stack[left + 1]) = (heap.first, heap.first + 1);
+                    left += 2;
+                }
+                continue;
+            }
+            for side in &self.sides[heap.first as usize..(heap.first + heap.count) as usize] {
+                let across = way.cross(side.ac);
+                let facing = side.ab.dot(across);
+                if facing.abs() < 1e-12 || facing < 0.0 && !side.both {
+                    continue;
+                }
+                let to = from - side.a;
+                let u = to.dot(across) / facing;
+                let over = to.cross(side.ab);
+                let v = way.dot(over) / facing;
+                let after = side.ac.dot(over) / facing;
+                if u < 0.0 || v < 0.0 || u + v > 1.0 || after <= 1e-4 || after >= best {
+                    continue;
+                }
+                if side.what == GROUND && (from + way * after).xz().abs().max_element() > self.edge {
+                    continue;
+                }
+                (best, what) = (after, Some(side.what));
+            }
+        }
+        what.map(|what| (best, what))
+    }
+
+    /// Is there nothing between these two, seen from either of them?
+    fn clear(&self, from: Vec3, to: Vec3) -> bool {
+        let far = from.distance(to);
+        let Some(way) = (to - from).try_normalize() else { return true; };
+        self.meets(from, way).is_none_or(|(after, _)| after >= far) && self.meets(to, -way).is_none_or(|(after, _)| after >= far)
+    }
+
+    /// Does nothing come nearer than so many metres?
+    fn free(&self, at: Vec3, room: f32) -> bool {
+        (0..14).all(|number| {
+            let way = match number {
+                0..6 => [Vec3::X, Vec3::NEG_X, Vec3::Y, Vec3::NEG_Y, Vec3::Z, Vec3::NEG_Z][number],
+                _ => Vec3::new(if number & 1 == 0 { 1.0 } else { -1.0 }, if number & 2 == 0 { 1.0 } else { -1.0 },
+                               if number & 4 == 0 { 1.0 } else { -1.0 }).normalize(),
+            };
+            self.clear(at, at + way * room)
+        })
+    }
+
+    /// How much of these is to be seen by somebody who stands outside, 0 to 1. Under a roof and between walls it is next to nothing. That is
+    /// asked from outside: a wall that is only there for those within hides nobody.
+    pub(crate) fn seen_from_outside(&self, heads: &[Vec3]) -> f32 {
+        const FAR: f32 = 20.0;
+        let ways: Vec<Vec3> = [0.35f32, 0.65, 1.0].iter().flat_map(|rise| (0..8).map(move |option| {
+            let heading = option as f32 / 8.0 * TAU + rise;
+            Vec3::new(heading.sin() * rise.cos(), rise.sin(), heading.cos() * rise.cos())
+        })).collect();
+        let open = heads.iter().flat_map(|head| ways.iter().map(move |way| (*head, *way)))
+            .filter(|(head, way)| self.meets(*head + *way * FAR, -*way).is_none_or(|(after, _)| after > FAR - 0.3)).count();
+        if heads.is_empty() { 1.0 } else { open as f32 / (heads.len() * ways.len()) as f32 }
+    }
+
+    /// `about`: how far away the things are the picture is about.
+    pub(crate) fn picture(&self, eye: &Transform, angle: f32, about: f32) -> Seen {
+        let (mut seen, mut things, half) = (Seen::default(), Vec::new(), (angle / 2.0).tan());
+        let (mut bare, mut floor, mut near) = (0u32, 0u32, 0u32);
+        for row in 0..GRID.1 {
+            for column in 0..GRID.0 {
+                let place = Vec2::new((column as f32 + 0.5) / GRID.0 as f32 * 2.0 - 1.0, 1.0 - (row as f32 + 0.5) / GRID.1 as f32 * 2.0);
+                let way = (eye.rotation * Vec3::new(place.x * half * WIDE, place.y * half, -1.0)).normalize();
+                match self.meets(eye.translation, way) {
+                    None => bare += u32::from(!self.open || way.y < -0.05),
+                    Some((after, what)) => {
+                        near += u32::from(after < 0.35 * about && what != GROUND);
+                        floor += u32::from(what == GROUND);
+                        if what != GROUND && !things.contains(&what) {
+                            things.push(what);
+                        }
+                    }
+                }
+            }
+        }
+        let all = (GRID.0 * GRID.1) as f32;
+        (seen.bare, seen.floor, seen.near, seen.things) = (bare as f32 / all, floor as f32 / all, near as f32 / all, things.len());
+        seen
+    }
+}
+
+/// The six sides of a box on the ground, turned around its middle.
+#[cfg(test)]
+fn box_sides(block: &Block, what: u32, out: &mut Vec<Side>) {
+    let turn = Quat::from_rotation_y(block.turn);
+    for axis in [Vec3::X, Vec3::Y, Vec3::Z] {
+        for sign in [1.0, -1.0] {
+            let (out_of_it, one) = (axis * sign, if axis.y.abs() > 0.5 { Vec3::X } else { Vec3::Y });
+            let (one, other) = (one, out_of_it.cross(one));
+            let corner = |a: f32, b: f32| block.middle + turn * ((out_of_it + one * a + other * b) * block.half);
+            let (a, b, c, d) = (corner(-1.0, -1.0), corner(1.0, -1.0), corner(1.0, 1.0), corner(-1.0, 1.0));
+            out.push(Side { a, ab: b - a, ac: c - a, both: false, what });
+            out.push(Side { a, ab: c - a, ac: d - a, both: false, what });
+        }
+    }
+}
+
+/// Everything a camera of the film has to know about the place.
+#[derive(SystemParam)]
+#[allow(clippy::type_complexity)]
+pub(crate) struct Place<'w, 's> {
+    air: Res<'w, DexAir>,
+    meshes: Res<'w, Assets<Mesh>>,
+    paints: Res<'w, Assets<StandardMaterial>>,
+    shapes: Query<'w, 's, (Entity, &'static Mesh3d, &'static GlobalTransform, &'static InheritedVisibility, Option<&'static Aabb>,
+                           Option<&'static MeshMaterial3d<StandardMaterial>>, Has<NotShadowCaster>, Has<SkinnedMesh>)>,
+    grounds: Query<'w, 's, (), With<DexGround>>,
+    parents: Query<'w, 's, &'static ChildOf>,
+    models: Query<'w, 's, (Entity, &'static DexModelIndex, &'static GlobalTransform, &'static InheritedVisibility)>,
+    lamps: Query<'w, 's, (&'static GlobalTransform, &'static InheritedVisibility, Option<&'static PointLight>, Option<&'static SpotLight>, Entity),
+                 Or<(With<PointLight>, With<SpotLight>)>>,
+    bones: Query<'w, 's, (Entity, &'static Name, &'static GlobalTransform)>,
+}
+
+impl Place<'_, '_> {
+    /// The model or the ground this is a part of, otherwise itself.
+    fn whole(&self, part: Entity) -> (Entity, bool) {
+        let mut at = part;
+        loop {
+            if self.grounds.contains(at) {
+                return (at, true);
+            }
+            if self.models.contains(at) {
+                return (at, false);
+            }
+            let Ok(parent) = self.parents.get(at) else { return (part, false); };
+            at = parent.parent();
+        }
+    }
+
+    /// Has most of these something above it? Only then it is worth asking with rays whether they are in a house.
+    pub(crate) fn roofed(&self, heads: &[Vec3]) -> bool {
+        let mut under = vec![false; heads.len()];
+        for (_, _, place, visible, bounds, ..) in &self.shapes {
+            let Some(bounds) = bounds.filter(|_| visible.get()) else { continue; };
+            let (middle, half) = in_the_world(bounds, place);
+            if half.min_element() > A_ROOF {
+                continue;
+            }
+            for (under, head) in under.iter_mut().zip(heads).filter(|(under, _)| !**under) {
+                let away = (*head - middle).abs();
+                *under = away.x < half.x && away.z < half.z && middle.y + half.y > head.y + 0.3;
+            }
+        }
+        !heads.is_empty() && under.iter().filter(|under| **under).count() * 10 >= heads.len() * 7
+    }
+
+    /// All shapes that are drawn, as triangles in the world. Who goes about is none of them: where he is, `crowd` says.
+    pub(crate) fn solid(&self, around: Vec3, reach: f32, crowd: &Crowd) -> Solid {
+        let (mut sides, mut numbers) = (Vec::new(), HashMap::new());
+        let indoors = self.air.around == "indoors";
+        let built = movers_built(crowd);
+        let goes = |whole: Entity| self.models.get(whole).is_ok_and(|(_, index, ..)| goes_about(index.0));
+        let mut shapes: Vec<_> = self.shapes.iter().filter(|(.., visible, _, _, _, skinned)| visible.get() && !skinned).map(|shape| {
+            let near = shape.4.map_or(0.0, |bounds| (shape.2.transform_point(bounds.center.into()).distance(around)
+                - shape.2.affine().transform_vector3(bounds.half_extents.into()).length()).max(0.0));
+            (near, shape)
+        }).collect();
+        shapes.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.0.cmp(&b.1.0)));
+        for (near, (entity, mesh, place, _, bounds, paint, no_shadow, _)) in shapes {
+            let (whole, ground) = self.whole(entity);
+            if goes(whole) || near > reach.max(1.0) * 40.0 || sides.len() > MOST_SIDES && !ground {
+                continue;
+            }
+            let room = bounds.map(|bounds| in_the_world(bounds, place));
+            if !ground && whole == entity && room.is_some_and(|(middle, half)| part_of(&built, middle, half)) {
+                continue;
+            }
+            let paint = paint.and_then(|paint| self.paints.get(&paint.0));
+            // What throws no shadow is light, rain, a mark or grass, except the ground of the host and its walls, and a wall or a
+            // ceiling of the game that shall let the light in.
+            if no_shadow && !ground && !(paint.is_some_and(|paint| paint.alpha_mode == AlphaMode::Opaque)
+                && room.is_some_and(|(_, half)| half.max_element() > 0.8 && half.min_element() < A_ROOF)) {
+                continue;
+            }
+            if paint.is_some_and(|paint| matches!(paint.alpha_mode, AlphaMode::Blend | AlphaMode::Add | AlphaMode::Premultiplied | AlphaMode::Multiply)) {
+                continue;                       // one sees through it
+            }
+            let Some(mesh) = self.meshes.get(&mesh.0) else { continue; };
+            if mesh.primitive_topology() != PrimitiveTopology::TriangleList {
+                continue;
+            }
+            let Ok(VertexAttributeValues::Float32x3(corners)) = mesh.try_attribute(Mesh::ATTRIBUTE_POSITION) else { continue; };
+            // The walls of the host are a part of the land and yet no floor.
+            let what = if ground && whole == entity { GROUND } else { let next = numbers.len() as u32 + 1; *numbers.entry(whole).or_insert(next) };
+            let both = paint.is_some_and(|paint| paint.cull_mode.is_none());
+            let shape = place.affine();
+            let turned = shape.matrix3.determinant() < 0.0;
+            let mut add = |one: usize, two: usize, three: usize| {
+                let (Some(a), Some(b), Some(c)) = (corners.get(one), corners.get(two), corners.get(three)) else { return; };
+                let [a, b, c] = [a, b, c].map(|corner| shape.transform_point3(Vec3::from(*corner)));
+                let (b, c) = if turned { (c, b) } else { (b, c) };
+                sides.push(Side { a, ab: b - a, ac: c - a, both, what });
+            };
+            match mesh.try_indices_option() {
+                Ok(Some(order)) => {
+                    let order: Vec<usize> = order.iter().collect();
+                    order.chunks_exact(3).for_each(|three| add(three[0], three[1], three[2]));
+                }
+                _ => (0..corners.len() / 3).for_each(|three| add(three * 3, three * 3 + 1, three * 3 + 2)),
+            }
+        }
+        // The end of a room is its walls, or whatever a game has built behind them.
+        let built = self.models.iter().map(|(_, _, place, _)| place.translation().xz().abs().max_element() + 2.0).fold(0.0, f32::max);
+        let edge = if indoors && self.air.land > 0.0 { (self.air.land + 0.8).max(built) } else { f32::INFINITY };
+        Solid::new(sides, edge, (reach * 40.0).max(200.0), self.air.land > 0.0 && !indoors)
+    }
+
+    /// What is worth a look, the best first. `asked`: `show` is what a look at the film before wished for.
+    fn stars(&self, stage: &Stage, wish: Option<(Vec3, f32)>, show: &[String], asked: bool) -> Vec<Star> {
+        // Metres the game's picture shows from its lower to its upper edge.
+        let (high, middle) = (stage.habit.high, stage.habit.middle);
+        let mut all: Vec<Star> = Vec::new();
+        if let Some((at, size)) = wish {
+            all.push(Star { at, size, worth: 2.2, shows: "what the game says is worth seeing".into(), kind: Kind::Middle, faces: None, body: None });
+        }
+        let role = |index: usize| if MODELS[index].look_of.is_empty() { MODELS[index].role } else { MODELS[index].look_of };
+        let wanted = |role: &str| show.iter().any(|one| !one.is_empty() && (role.contains(one.as_str()) || one.contains(role)));
+        for (entity, index, place, visible) in &self.models {
+            let model = &MODELS[index.0];
+            let block = body(index.0, place);
+            let large = 2.0 * block.half.max_element();
+            if !visible.get() || model.used == "life" || large > 4.0 * high || block.middle.distance(middle) > 6.0 * high || self.whole_is_ground(entity) {
+                continue;
+            }
+            // The plan may name a lamp or a table, and still a face is more to see; what a look at the film asked for counts in full.
+            let more = if !wanted(role(index.0)) { 0.0 } else if asked || goes_about(index.0) { 1.3 } else { 0.6 };
+            if model.kind == "character" {
+                let tall = 2.0 * block.half.y;
+                let faces = Quat::from_rotation_y(block.turn) * Vec3::Z;
+                let (at, size) = if stage.habit.side { whole_with_the_level(&block, high) } else {
+                    (self.head(entity).unwrap_or(block.middle + Vec3::Y * block.half.y * 0.84) + Vec3::Y * tall * 0.03, tall * 0.42)
+                };
+                all.push(Star { at, size, worth: 2.0 + more, shows: role(index.0).into(), kind: Kind::Face, faces: Some(faces), body: Some(block) });
+            } else {
+                let worth = if model.kind == "vehicle" { 1.8 } else { 0.7 };
+                all.push(Star { at: block.middle, size: large.max(0.12 * high), worth: worth + more, shows: role(index.0).into(), kind: Kind::Thing, faces: None,
+                                body: goes_about(index.0).then_some(block) });
+            }
+        }
+        // A ship or a car the game has built itself, and it goes somewhere.
+        let built = movers_built(stage.crowd);
+        for block in &built {
+            let large = 2.0 * block.half.max_element();
+            let gone = walk(stage.crowd, block).iter().map(|(_, now)| now.middle.distance(block.middle)).fold(0.0, f32::max);
+            let known = all.iter().any(|star| star.body.as_ref().is_some_and(|body| body.gap(block.middle) < 0.3));
+            if !known && large < 4.0 * high && gone > 0.3 * large && block.middle.distance(middle) < 6.0 * high {
+                all.push(Star { at: block.middle, size: large.max(0.12 * high), worth: 1.7, shows: "what goes about".into(), kind: Kind::Thing, faces: None, body: Some(block.clone()) });
+            }
+        }
+        // What the game has built itself and is small beside the whole: cups, cards, books. Where many are, there is something to see.
+        let mut small: Vec<(Entity, Vec3, f32)> = self.shapes.iter().filter_map(|(entity, _, place, visible, bounds, _, no_shadow, skinned)| {
+            let bounds = bounds.filter(|_| visible.get() && !no_shadow && !skinned)?;
+            let large = 2.0 * place.affine().transform_vector3(bounds.half_extents.into()).length();
+            let at = place.transform_point(bounds.center.into());
+            let (whole, ground) = self.whole(entity);
+            let (at_all, half) = in_the_world(bounds, place);
+            (!ground && whole == entity && large > 0.01 * high && large < 0.45 * high && at.distance(middle) < 3.0 * high && !part_of(&built, at_all, half))
+                .then_some((entity, at, large))
+        }).collect();
+        // A lamp is a thing with a light in it: there is nothing to see of a light alone.
+        for (place, visible, ..) in self.lamps.iter().filter(|(place, ..)| place.translation().distance(middle) < 3.0 * high) {
+            let near = |one: &(Entity, Vec3, f32)| one.1.distance(place.translation()) - 0.5 * one.2;
+            if let Some((_, at, large)) = small.iter().filter(|one| visible.get() && near(*one) < 0.05 * high).min_by(|a, b| near(*a).total_cmp(&near(*b))) {
+                all.push(Star { at: *at, size: (1.6 * large).max(0.16 * high), worth: 1.1, shows: "the lamp".into(), kind: Kind::Lamp, faces: None, body: None });
+            }
+        }
+        small.sort_by_key(|one| one.0);
+        small.truncate(1500);
+        small = whole_things(small);
+        while let Some((many, at)) = small.iter().step_by(1 + small.len() / 300).map(|(_, at, _)| {
+            (small.iter().filter(|(_, other, _)| other.distance(*at) < 0.15 * high).count(), *at)
+        }).max_by_key(|(many, _)| *many).filter(|(many, _)| *many >= 2) {
+            let near: Vec<Vec3> = small.iter().filter(|(_, other, _)| other.distance(at) < 0.15 * high).map(|(_, at, _)| *at).collect();
+            let heart = near.iter().sum::<Vec3>() / near.len() as f32;
+            all.push(Star { at: heart, size: 0.24 * high, worth: 0.8 + 0.12 * (many.min(8)) as f32, shows: "small things".into(), kind: Kind::Thing, faces: None, body: None });
+            small.retain(|(_, other, _)| other.distance(at) >= 0.3 * high);
+            if all.len() > 40 {
+                break;
+            }
+        }
+        // Where there is little else a single thing is something to see too: a bed, a crate, a boat.
+        if all.len() < 3 {
+            small.sort_by(|a, b| b.2.total_cmp(&a.2));
+            all.extend(small.iter().take(8).map(|(_, at, large)| Star { at: *at, size: (1.3 * large).max(0.16 * high), worth: 0.6, shows: "a thing".into(), kind: Kind::Thing, faces: None, body: None }));
+        }
+        // Under a roof only what stands in the light is worth a look.
+        if self.air.around == "indoors" || stage.closed {
+            // Whoever goes away takes his lamp along: a crate he passes is dark soon after.
+            let gone: Vec<Entity> = self.models.iter().filter(|(_, index, place, _)| {
+                let block = body(index.0, place);
+                goes_about(index.0) && walk(stage.crowd, &block).iter().any(|(_, now)| now.middle.distance(block.middle) > 0.5 * high)
+            }).map(|(entity, ..)| entity).collect();
+            let light: Vec<f32> = all.iter().map(|star| self.light_at(star.at, if star.body.is_none() { &gone } else { &[] })).collect();
+            let most = light.iter().copied().fold(0.0, f32::max);
+            for (star, light) in all.iter_mut().zip(light).filter(|_| most > 0.0) {
+                // A crate where no lamp reaches is a black picture.
+                star.worth += (light / most).sqrt().min(0.8) - if light > 0.004 * most { 0.4 } else { 2.0 };
+            }
+        }
+        // What lies where the game itself looks counts for more than what stands in a corner.
+        for star in &mut all {
+            star.worth += 0.4 - 0.4 * (star.at.distance(middle) / high.max(0.1)).min(2.0);
+        }
+        all.sort_by(|a, b| b.worth.total_cmp(&a.worth).then(a.at.distance(middle).total_cmp(&b.at.distance(middle))));
+        let mut stars: Vec<Star> = Vec::new();
+        for star in all {
+            // Of six who look alike three are enough.
+            let alike = stars.iter().filter(|one| one.shows == star.shows).count();
+            if stars.iter().all(|one| one.at.distance(star.at) > 0.5 * star.size.min(one.size)) && alike < 3 {
+                stars.push(star);
+            }
+        }
+        stars.truncate(STARS);
+        stars
+    }
+
+    /// How much light the lamps give there, whichever way they shine, without those that are carried away.
+    fn light_at(&self, at: Vec3, gone: &[Entity]) -> f32 {
+        self.lamps.iter().filter(|(_, visible, .., lamp)| visible.get() && !gone.contains(&self.whole(*lamp).0)).map(|(place, _, point, spot, _)| {
+            let (strong, range) = point.map(|lamp| (lamp.intensity, lamp.range)).or(spot.map(|lamp| (lamp.intensity, lamp.range))).unwrap_or_default();
+            let far = place.translation().distance(at);
+            if far < range { strong / far.max(0.7).powi(2) } else { 0.0 }
+        }).sum()
+    }
+
+    fn whole_is_ground(&self, part: Entity) -> bool {
+        self.parents.get(part).is_ok_and(|parent| self.whole(parent.parent()).1)
+    }
+
+    /// Where the head of this one really is, also when he sits.
+    fn head(&self, who: Entity) -> Option<Vec3> {
+        self.bones.iter().find(|(bone, name, _)| {
+            let name = name.as_str().to_lowercase();
+            name.ends_with("head") && name.len() < 24 && self.whole(*bone).0 == who
+        }).map(|(.., place)| place.translation())
+    }
+}
+
+/// A shade, its rim and its cord are one lamp: what sticks in something larger is no thing of its own.
+fn whole_things<T: Copy>(mut all: Vec<(T, Vec3, f32)>) -> Vec<(T, Vec3, f32)> {
+    all.sort_by(|a, b| b.2.total_cmp(&a.2));
+    let mut whole: Vec<(T, Vec3, f32)> = Vec::new();
+    for one in all {
+        if whole.iter().all(|other| other.1.distance(one.1) > 0.45 * other.2) {
+            whole.push(one);
+        }
+    }
+    whole
+}
+
+/// Who runs and jumps along a level is shown whole and with the steps around him: a face alone in the sky is no picture of such a game.
+fn whole_with_the_level(body: &Block, high: f32) -> (Vec3, f32) {
+    (body.middle, (2.6 * body.half.y).max(0.22 * high))
+}
+
+/// Does it go about by itself?
+fn goes_about(index: usize) -> bool {
+    matches!(MODELS[index].kind, "character" | "vehicle")
+}
+
+/// The box around a shape, with its sides along the axes of the world: middle, half its size.
+fn in_the_world(bounds: &Aabb, place: &GlobalTransform) -> (Vec3, Vec3) {
+    let (shape, half) = (place.affine(), Vec3::from(bounds.half_extents));
+    let sides = [Vec3::X * half.x, Vec3::Y * half.y, Vec3::Z * half.z].map(|side| shape.transform_vector3(side).abs());
+    (shape.transform_point3(bounds.center.into()), sides[0] + sides[1] + sides[2])
+}
+
+/// Those the game has built itself and that go about, where they are as the shot begins.
+fn movers_built(crowd: &Crowd) -> Vec<Block> {
+    there(crowd, 0.0).into_iter().filter(|block| block.who >= BUILT).collect()
+}
+
+/// Is this shape a piece of one of them?
+fn part_of(built: &[Block], middle: Vec3, half: Vec3) -> bool {
+    built.iter().any(|block| block.gap(middle) < 0.05 && (block.half * 1.2 - half).min_element() > -0.05)
+}
+
+/// What a model takes of the room.
+fn body(index: usize, place: &GlobalTransform) -> Block {
+    let model = &MODELS[index];
+    let (scale, turn, at) = place.to_scale_rotation_translation();
+    let half = Vec3::new(model.width, model.height, model.length) * scale.abs() / 2.0;
+    let ahead = turn * Vec3::Z;
+    Block { middle: at + Vec3::Y * half.y, half, turn: ahead.x.atan2(ahead.z), who: 0 }
+}
+
+// ---------------------------------------------------------------------------
+// Which views
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Kind {
+    Face,
+    Lamp,
+    Thing,
+    /// What the game itself is about: the board, the table, a wish of the game.
+    Middle,
+}
+
+/// Something worth a view of its own; `size` metres of it shall fill half of the picture.
+#[derive(Clone, Debug)]
+struct Star {
+    at: Vec3,
+    size: f32,
+    worth: f32,
+    shows: String,
+    kind: Kind,
+    /// Where a face looks to.
+    faces: Option<Vec3>,
+    /// Who goes about by himself, and what he takes of the room as the film begins.
+    body: Option<Block>,
+}
+
+impl Star {
+    /// The same after it has gone so far.
+    fn after(&self, gone: Vec3) -> Star {
+        Star { at: self.at + gone, ..self.clone() }
+    }
+}
+
+/// Where this one is during the shot: the rehearsal has a number for everybody. Without numbers it is in every picture of the crowd
+/// the one of exactly his size who is nearest to where he would be by now if he went on as before.
+fn walk(crowd: &Crowd, body: &Block) -> Vec<(f32, Block)> {
+    let unlike = |one: &Block| one.middle.distance(body.middle) + 20.0 * (one.half - body.half).abs().max_element();
+    let who = if body.who > 0 { body.who } else {
+        there(crowd, 0.0).iter().filter(|one| one.who > 0 && unlike(one) < 3.0).min_by(|a, b| unlike(a).total_cmp(&unlike(b))).map_or(0, |one| one.who)
+    };
+    if who > 0 {
+        return crowd.iter().filter_map(|(second, all)| Some((*second, all.iter().find(|one| one.who == who)?.clone()))).collect();
+    }
+    let (mut there, mut step, size) = (body.middle, Vec3::ZERO, 0.004 + 0.002 * body.half.max_element());
+    crowd.iter().filter_map(|(second, all)| {
+        let next = all.iter().filter(|one| (one.half - body.half).abs().max_element() < size && one.middle.distance(there) < 8.0)
+            .min_by(|a, b| a.middle.distance(there + step).total_cmp(&b.middle.distance(there + step)))?;
+        (step, there) = (next.middle - there, next.middle);
+        Some((*second, next.clone()))
+    }).collect()
+}
+
+/// A calm view: the camera moves slowly from one place to another near by.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct View {
+    from: Vec3,
+    to: Vec3,
+    see: Vec3,
+    then: Vec3,
+    pub(crate) angle: f32,
+    /// It goes along with somebody.
+    way: Vec<(f32, Vec3)>,
+    pub(crate) shows: String,
+    kind: Kind,
+    pub(crate) bare: f32,
+    /// So many of those who go about are really to be seen in it.
+    pub(crate) folk: usize,
+}
+
+impl View {
+    pub(crate) fn at(&self, part: f32) -> Transform {
+        let along_with = self.gone(part);
+        let (eye, see) = (self.from.lerp(self.to, part) + along_with, self.see.lerp(self.then, part) + along_with);
+        let up = if (see - eye).xz().length() < 0.05 * (see - eye).length() { Vec3::NEG_Z } else { Vec3::Y };
+        Transform::from_translation(eye).looking_at(see, up)
+    }
+
+    /// How far it has gone along by then.
+    fn gone(&self, part: f32) -> Vec3 {
+        along(&self.way, part).zip(along(&self.way, 0.0)).map_or(Vec3::ZERO, |(now, first)| now - first)
+    }
+
+    /// Would somebody say that he has seen this already?
+    fn like(&self, other: &View) -> f32 {
+        let (one, two) = (self.at(0.5), other.at(0.5));
+        let (far, away) = (one.translation.distance(self.see), self.see.distance(other.see));
+        let turned = one.forward().angle_between(*two.forward());
+        let same = 1.0 - (away / (0.6 * far).max(0.01)).min(1.0);
+        3.2 * same * (1.0 - (turned / 1.4).min(1.0)) + if self.shows == other.shows { 2.6 } else if self.kind == other.kind { 0.6 } else { 0.0 }
+    }
+}
+
+/// How the game looks at its world, all in all.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct Habit {
+    /// Metres from the lower to the upper edge of its picture, where things are.
+    pub(crate) high: f32,
+    /// What it looks at.
+    pub(crate) middle: Vec3,
+    /// How much of its picture is bare nothing.
+    pub(crate) bare: f32,
+    /// How far another direction may be from its own: a stage has no back.
+    turns: f32,
+    /// It goes along a level and always looks the same way.
+    side: bool,
+}
+
+fn median(mut all: Vec<f32>) -> Option<f32> {
+    all.sort_by(f32::total_cmp);
+    all.get(all.len() / 2).copied()
+}
+
+/// How many metres away is what the game shows with this look? The middle of a picture may go past everybody to a cloud far behind.
+fn far_of(solid: &Solid, crowd: &Crowd, look: &Look, usual: Vec3) -> f32 {
+    let folk = there(crowd, 0.0);
+    let shown = median(folk.iter().filter_map(|one| look.shows(one.middle)).collect());
+    // In a level from the side everybody is equally far away, also those who are not in this picture.
+    let level = || (look.ahead.y.abs() < 0.45).then(|| median(folk.iter().map(|one| (one.middle - look.at).dot(look.ahead)).filter(|far| *far > 0.5).collect())).flatten();
+    let ahead = || solid.meets(look.at, look.ahead).map(|(far, _)| far);
+    if look.flat > 0.0 { shown.or_else(level).or_else(ahead) } else { ahead().or(shown) }.unwrap_or_else(|| look.at.distance(usual).max(1.0))
+}
+
+pub(crate) fn habit(solid: &Solid, looks: &[Look], crowd: &Crowd, usual: Vec3) -> Habit {
+    let far = |look: &Look| far_of(solid, crowd, look, usual);
+    let high = median(looks.iter().map(|look| if look.flat > 0.0 { look.flat } else { 2.0 * far(look) * (look.angle / 2.0).tan() }).collect()).unwrap_or(20.0).clamp(0.4, 400.0);
+    let bare = median(looks.iter().map(|look| {
+        let (at, far, angle) = look.stands(far(look));
+        solid.picture(&Transform::from_translation(at).looking_to(look.ahead, up_for(look.ahead)), angle, far).bare
+    }).collect()).unwrap_or(0.0);
+    let mean = looks.iter().map(|look| look.ahead).sum::<Vec3>().normalize_or(Vec3::NEG_Z);
+    let steady = looks.iter().all(|look| look.ahead.dot(mean) > 0.978) && mean.y > -0.93;
+    let across = mean.cross(Vec3::Y).normalize_or(Vec3::X);
+    let walked: Vec<f32> = looks.iter().map(|look| look.at.dot(across)).collect();
+    let gone = walked.iter().copied().fold(f32::MIN, f32::max) - walked.iter().copied().fold(f32::MAX, f32::min);
+    let level = steady && mean.y.abs() < 0.45;
+    // Between the steps of a level the middle of the picture is the sky behind them: then it is as high as where somebody runs.
+    let folk = || there(crowd, 0.0).iter().map(|one| one.middle).collect::<Vec<_>>();
+    let near = if level { median(looks.iter().filter(|look| look.flat <= 0.0).flat_map(|look| {
+        folk().into_iter().filter_map(|at| look.shows(at)).map(|deep| 2.0 * deep * (look.angle / 2.0).tan()).collect::<Vec<_>>()
+    }).collect()) } else { None };
+    let high = near.filter(|near| *near < high && gone > 0.5 * near).unwrap_or(high);
+    let side = level && gone > 0.5 * high;
+    let middle = looks.first().map_or(usual, |look| look.at + look.ahead * far(look));
+    Habit { high, middle, bare, turns: if side { 0.4 } else if steady { 1.15 } else { PI }, side }
+}
+
+fn up_for(ahead: Vec3) -> Vec3 {
+    if ahead.y.abs() > 0.99 { Vec3::NEG_Z } else { Vec3::Y }
+}
+
+/// Is this no place for a wide flight? `spread`: metres in which most of them stand; `closed`: they are in a house, whatever the plan
+/// calls it. None: only the wide flight itself can tell.
+pub(crate) fn is_small(air: &DexAir, habit: &Habit, spread: f32, closed: bool) -> Option<bool> {
+    let close = habit.high < SMALL && spread < CLOSE;
+    match air.around {
+        _ if closed => Some(true),
+        "indoors" => Some(true),
+        _ if close || habit.side => Some(true),
+        _ if air.land > 0.0 => Some(false),
+        _ => None,
+    }
+}
+
+pub(crate) struct Stage<'a> {
+    pub(crate) solid: &'a Solid,
+    pub(crate) habit: Habit,
+    pub(crate) looks: &'a [Look],
+    pub(crate) crowd: &'a Crowd,
+    /// They are in a house: from outside hardly anybody is to be seen (`HIDDEN`).
+    pub(crate) closed: bool,
+}
+
+impl Stage<'_> {
+    fn room(&self) -> f32 {
+        (0.08 * self.habit.high).clamp(0.12, 0.8)
+    }
+
+    /// How many of those who go about are really to be seen from there, and not only behind a wall.
+    fn folk(&self, eye: &Transform, angle: f32, second: f32) -> usize {
+        let half = (angle / 2.0).tan();
+        there(self.crowd, second).iter().take(80).filter(|one| {
+            let head = one.middle + Vec3::Y * 0.6 * one.half.y;
+            let to = eye.rotation.inverse() * (head - eye.translation);
+            let edge = -to.z * half;
+            let Some(way) = (head - eye.translation).try_normalize() else { return false; };
+            to.z < -0.05 && to.x.abs() < edge * WIDE && to.y.abs() < edge && one.half.max_element() > 0.07 * edge
+                && self.solid.meets(eye.translation, way).is_none_or(|(after, _)| after > to.length() - one.half.max_element())
+        }).count()
+    }
+
+    /// And in the picture of the game itself, as the shot begins.
+    pub(crate) fn own_folk(&self) -> usize {
+        self.looks.first().map_or(0, |look| {
+            let (at, _, angle) = look.stands(far_of(self.solid, self.crowd, look, self.habit.middle));
+            self.folk(&Transform::from_translation(at).looking_to(look.ahead, up_for(look.ahead)), angle, 0.0)
+        })
+    }
+
+    /// Does somebody walk through the lens, or close before it? 0 = nobody, and more the longer someone hides what it is about.
+    /// None: the camera would go through a head.
+    fn passed(&self, view: &View, star: Option<&Star>, from: f32, seconds: f32) -> Option<f32> {
+        let steps = (seconds / STEP).ceil().max(1.0) as usize;
+        let (mut close, mut hidden) = (0.0f32, 0usize);
+        let himself = star.and_then(|star| star.body.as_ref()).and_then(|body| walk(self.crowd, body).first().map(|(_, one)| one.who)).unwrap_or(0);
+        for step in 0..=steps {
+            let part = step as f32 / steps as f32;
+            let eye = view.at(part);
+            let about = star.map(|star| (star.at + view.gone(part), 0.3 * star.size));
+            let mut covered = false;
+            for one in there(self.crowd, from + part * seconds) {
+                if himself > 0 && one.who == himself || himself == 0 && star.is_some_and(|star| star.body.is_some()) && about.is_some_and(|(at, near)| one.gap(at) <= near) {
+                    continue;
+                }
+                let (gap, room) = (one.gap(eye.translation), (1.2 * one.half.max_element()).min(0.4 * self.habit.high));
+                if gap < self.room() {
+                    return None;
+                }
+                if gap < room && one.in_front(eye.translation, eye.forward().as_vec3()) {
+                    if gap < 0.4 * room {
+                        return None;
+                    }
+                    close = close.max(1.0 - gap / room);
+                }
+                covered |= about.is_some_and(|(at, near)| one.gap(at) > near && one.hides(eye.translation, at));
+            }
+            hidden += usize::from(covered);
+        }
+        Some(6.0 * close + 3.0 * hidden as f32 / (steps + 1) as f32)
+    }
+
+    /// How much is wrong with a view; None = it cannot be filmed. `from`, `seconds`: when it is shown.
+    fn trouble(&self, view: &View, star: Option<&Star>, parts: &[f32], from: f32, seconds: f32) -> Option<(f32, f32)> {
+        let (mut sum, mut bare) = (0.0f32, 0.0f32);
+        for part in parts {
+            let eye = view.at(*part);
+            let about = eye.translation.distance(view.see);
+            let star = star.map(|star| star.after(view.gone(*part)));
+            let star = star.as_ref();
+            if !self.solid.free(eye.translation, self.room()) {
+                return None;
+            }
+            if let Some(star) = star {
+                let seen = self.sees(eye.translation, star, from + part * seconds);
+                if seen < 0.5 {
+                    return None;
+                }
+                sum += if star.kind == Kind::Face { 5.0 } else { 2.0 } * (1.0 - seen);
+                // From under the edge of a table, a counter or a wall there is a head and much dark wood before it.
+                if star.kind == Kind::Face && !self.solid.clear(eye.translation, star.at - Vec3::Y * CHEST * star.size) {
+                    sum += 1.5;
+                }
+            }
+            let seen = self.solid.picture(&eye, view.angle, about);
+            if seen.bare > self.habit.bare + MORE_BARE + 0.12 || seen.near > 0.45 {
+                return None;
+            }
+            bare = bare.max(seen.bare);
+            sum += 14.0 * (seen.bare - self.habit.bare - MORE_BARE).max(0.0) + 4.0 * (seen.near - 0.1).max(0.0)
+                + 1.5 * (seen.floor - 0.5).max(0.0) - 0.12 * seen.things.min(9) as f32;
+        }
+        // It also gets from here to there.
+        let ways = [0.0f32, 0.25, 0.5, 0.75, 1.0].map(|part| view.at(part).translation);
+        if ways.windows(2).any(|two| !self.solid.clear(two[0], two[1])) {
+            return None;
+        }
+        Some((sum / parts.len() as f32 + self.passed(view, star, from, seconds)?, bare))
+    }
+
+    /// How much of it is to be seen from there at this second, 0 to 1.
+    fn sees(&self, eye: Vec3, star: &Star, second: f32) -> f32 {
+        let Some(way) = (star.at - eye).try_normalize() else { return 0.0; };
+        if there(self.crowd, second).iter().any(|one| one.gap(star.at) > 0.3 * star.size && one.hides(eye, star.at)) {
+            return 0.0;
+        }
+        let (side, half) = (way.cross(Vec3::Y).normalize_or(Vec3::X), 0.3 * star.size);
+        let points = [Vec3::ZERO, side * half, -side * half, Vec3::Y * half, -Vec3::Y * half];
+        let seen = points.iter().filter(|point| {
+            let to = star.at + **point - eye;
+            let (far, way) = (to.length(), to.normalize_or(way));
+            let front = far - 0.65 * star.size;
+            // From here it is met where it is, and nothing between looks at it from the other side.
+            self.solid.meets(eye, way).is_none_or(|(after, _)| after > front)
+                && (front <= 0.0 || self.solid.meets(eye + way * front, -way).is_none_or(|(after, _)| after >= front))
+        }).count();
+        // A thing has to be there, and not only the light of a lamp.
+        let there = star.kind == Kind::Middle || star.body.is_some() || self.solid.meets(eye, way).is_some_and(|(after, _)| after < eye.distance(star.at) + star.size);
+        if there { seen as f32 / points.len() as f32 } else { 0.0 }
+    }
+
+    /// Everywhere around it where a camera could stand, each with what speaks against it.
+    fn around(&self, star: &Star, way: &[(f32, Vec3)], from: f32, seconds: f32) -> Vec<(f32, View)> {
+        let near = (star.size / (0.5 * 2.0 * (LENS / 2.0).tan())).max(1.6 * self.room());
+        let wished = match star.kind { Kind::Face => 0.06, Kind::Lamp => -0.12, Kind::Thing => 0.32, Kind::Middle => 0.5 };
+        let mut all = Vec::new();
+        for rise in [-0.2f32, 0.06, 0.22, 0.42, 0.7, 1.05] {
+            for far in [1.0f32, 1.4, 2.0] {
+                for option in 0..16 {
+                    let heading = option as f32 / 16.0 * TAU;
+                    let place = |heading: f32, far: f32| star.at + Vec3::new(heading.sin() * rise.cos(), rise.sin(), heading.cos() * rise.cos()) * near * far;
+                    let turn = if option % 2 == 0 { 0.09 } else { -0.09 };
+                    // In a level seen from the side the camera goes along it.
+                    let (one, two) = if self.habit.side { (0.05, 0.05) } else { (1.07, 0.93) };
+                    let (first, last) = if self.habit.side { (1.0 + one, 1.0 - two) } else { (one, two) };
+                    let view = View {
+                        from: place(heading - turn, far * first), to: place(heading + turn, far * last), see: star.at, then: star.at,
+                        angle: LENS, way: way.to_vec(), shows: star.shows.clone(), kind: star.kind, bare: 0.0, folk: 0,
+                    };
+                    let eye = view.at(0.5);
+                    let turned = self.turned(eye.forward().as_vec3());
+                    let star = star.after(view.gone(0.5));
+                    if turned > self.habit.turns || self.sees(eye.translation, &star, from + 0.5 * seconds) < 0.5 {
+                        continue;
+                    }
+                    let faces = star.faces.map_or(0.0, |faces| 1.6 * (1.0 - faces.xz().normalize_or_zero().dot((eye.translation - star.at).xz().normalize_or_zero())));
+                    all.push((faces + (rise - wished).abs() * 1.2 + 0.35 * (far - 1.0) + 0.9 * turned / PI, view));
+                }
+            }
+        }
+        all.sort_by(|a, b| a.0.total_cmp(&b.0));
+        all.into_iter().filter_map(|(cheap, view)| {
+            self.trouble(&view, Some(star), &[0.5], from, seconds).map(|(trouble, bare)| (cheap + trouble - star.worth, View { bare, ..view }))
+        }).take(PLACES).collect()
+    }
+
+    /// This one as he will be in a later piece of the film, and the way he goes then: the camera goes along.
+    fn later(&self, star: &Star, from: f32, seconds: f32) -> (Star, Vec<(f32, Vec3)>) {
+        let walk = star.body.as_ref().map_or_else(Vec::new, |body| walk(self.crowd, body));
+        let (Some(body), true) = (&star.body, walk.len() > 1) else { return (star.clone(), Vec::new()); };
+        let places: Vec<(f32, Vec3)> = walk.iter().map(|(second, block)| (*second, block.middle)).collect();
+        // A calm way: nobody sees the steps in which it was written down.
+        let calm = |second: f32| [-0.6f32, -0.3, 0.0, 0.3, 0.6].map(|more| along(&places, second + more).unwrap_or(body.middle)).iter().sum::<Vec3>() / 5.0;
+        let first = calm(from);
+        let mut star = star.after(first - body.middle);
+        let turn = walk.iter().min_by(|a, b| (a.0 - from - 0.5 * seconds).abs().total_cmp(&(b.0 - from - 0.5 * seconds).abs())).map_or(body.turn, |(_, block)| block.turn);
+        star.faces = star.faces.map(|_| Quat::from_rotation_y(turn) * Vec3::Z);
+        let way: Vec<(f32, Vec3)> = (0..=12).map(|step| step as f32 / 12.0).map(|part| (part, calm(from + part * seconds))).collect();
+        let goes = way.iter().any(|(_, place)| place.distance(first) > 0.3 * star.size);
+        (star, if goes { way } else { Vec::new() })
+    }
+
+    /// The angle to the nearest direction the game itself looks in; from above there are no directions.
+    fn turned(&self, ahead: Vec3) -> f32 {
+        let flat = |way: Vec3| way.xz().try_normalize().filter(|_| way.y > -0.93);
+        let Some(ahead) = flat(ahead) else { return 0.0; };
+        let all = self.looks.iter().map(|look| flat(look.ahead).map_or(0.0, |own| own.angle_to(ahead).abs()));
+        all.fold(None, |least: Option<f32>, one| Some(least.map_or(one, |least| least.min(one)))).unwrap_or(0.0)
+    }
+
+    /// Where the game's own cameras stand, a little nearer, and the way they go.
+    fn own(&self, seconds: f32) -> Vec<(f32, View)> {
+        let mut all = Vec::new();
+        for (number, look) in self.looks.iter().enumerate() {
+            let stands = |look: &Look| look.stands(far_of(self.solid, self.crowd, look, self.habit.middle));
+            let (start, far, angle) = stands(look);
+            let angle = angle.min(1.05);
+            let see = start + look.ahead * far;
+            let side = look.ahead.cross(up_for(look.ahead)).normalize_or(Vec3::X) * far;
+            let view = |from: Vec3, to: Vec3, then: Vec3, shows: &str| View {
+                from, to, see, then, angle, way: Vec::new(), shows: shows.into(), kind: Kind::Middle, bare: 0.0, folk: 0,
+            };
+            let late = 0.05 * number as f32;            // the first one is how the round begins
+            all.push((late, view(start + look.ahead * 0.04 * far, start + look.ahead * 0.24 * far, see, "as the player sees it")));
+            all.push((late + 0.25, view(start + look.ahead * 0.16 * far - side * 0.07, start + look.ahead * 0.2 * far + side * 0.07, see, "as the player sees it")));
+            for other in &self.looks[number + 1..] {
+                let gone = look.at.distance(other.at);
+                // Slowly: a third of the picture in a second.
+                if (look.flat > 0.0) == (other.flat > 0.0) && gone > 0.25 * self.habit.high && gone < 0.33 * self.habit.high * seconds && look.ahead.dot(other.ahead) > 0.6 {
+                    let (end, far, _) = stands(other);
+                    all.push((late - 0.3, view(start, end, end + other.ahead * far, "the way of the player")));
+                }
+            }
+        }
+        all
+    }
+
+    /// The camera of a game that goes along with somebody, a ship or a runner: he stays where he is in its picture. None: it stands
+    /// still, or nobody is in the middle of it.
+    fn led(&self, from: f32, seconds: f32) -> Option<View> {
+        let look = self.looks.first()?;
+        let (at, far, angle) = look.stands(far_of(self.solid, self.crowd, look, self.habit.middle));
+        if !self.looks.iter().any(|other| other.at.distance(look.at) > 0.25 * self.habit.high) {
+            return None;
+        }
+        let aside = |one: &Block| look.ahead.angle_between(one.middle - at);
+        let folk = there(self.crowd, 0.0);
+        let who = folk.iter().filter(|one| look.shows(one.middle).is_some() && aside(one) < 0.35 * angle).min_by(|a, b| aside(a).total_cmp(&aside(b)))?;
+        let star = Star { at: who.middle, size: who.half.max_element(), worth: 0.0, shows: String::new(), kind: Kind::Middle, faces: None, body: Some(who.clone()) };
+        let (now, way) = self.later(&star, from, seconds);
+        let (at, see) = (at + now.at - star.at, at + look.ahead * far + now.at - star.at);
+        (!way.is_empty()).then(|| View {
+            from: at, to: at.lerp(see, 0.12), see, then: see, angle: angle.min(1.05), way, shows: "with the player".into(), kind: Kind::Middle, bare: 0.0, folk: 0,
+        })
+    }
+
+    /// The best views for these pieces of a film (from which second, how many), none like another. `turn` 1: another film than the one before.
+    fn views(&self, stars: &[Star], pieces: &[(f32, f32)], turn: u32) -> Vec<View> {
+        let (from, seconds) = pieces.first().copied().unwrap_or((0.0, VIEW_SECONDS));
+        let near = |star: &Star, way: &[(f32, Vec3)], from: f32, seconds: f32| -> Vec<(f32, View, Star)> {
+            self.around(star, way, from, seconds).into_iter().map(|(trouble, view)| (trouble, view, star.clone())).collect()
+        };
+        let still: Vec<(f32, View, Star)> = stars.iter().filter(|star| star.body.is_none()).flat_map(|star| near(star, &[], from, seconds)).collect();
+        // Who goes about is somewhere else in every piece.
+        let going: Vec<Vec<(f32, View, Star)>> = pieces.iter().map(|(from, seconds)| {
+            stars.iter().filter(|star| star.body.is_some()).flat_map(|star| {
+                let (star, way) = self.later(star, *from, *seconds);
+                near(&star, &way, *from, *seconds)
+            }).collect()
+        }).collect();
+        let own = self.own(seconds);
+        let led: Vec<Option<(f32, View)>> = pieces.iter().map(|(from, seconds)| Some((-0.6, self.led(*from, *seconds)?))).collect();
+        let somebody = self.own_folk() > 0;
+        // In space or in the clouds a single thing is lost in the nothing.
+        let nothing = self.habit.bare > 0.8;
+        let mut used: Vec<View> = Vec::new();
+        let mut chosen = Vec::new();
+        for round in 0..=turn {
+            chosen = Vec::new();
+            for (number, (from, seconds)) in pieces.iter().enumerate() {
+                let mut all: Vec<(f32, &View, Option<&Star>)> = own.iter().chain(&led[number]).map(|(trouble, view)| {
+                    // The first view shows where we are, the others what there is to see.
+                    (trouble + if number == 0 && round == 0 { -5.0 } else if number == 0 { -2.6 } else if self.habit.side { -1.2 } else { 0.4 }, view, None)
+                }).chain(still.iter().chain(&going[number]).map(|(trouble, view, star)| (*trouble, view, Some(star)))).map(|(trouble, view, star)| {
+                    let again = used.iter().chain(&chosen).map(|other| view.like(other)).fold(0.0, f32::max);
+                    // The same one for the third time is no film of a place.
+                    let often = used.iter().chain(&chosen).filter(|other| star.is_some() && other.shows == view.shows).count() as f32;
+                    (trouble + again + 1.6 * (often - 1.0).max(0.0), view, star)
+                }).collect();
+                all.sort_by(|a, b| a.0.total_cmp(&b.0));
+                // The first four that can be filmed are compared; when nobody is in any of them, those behind them get their turn.
+                let (mut best, mut tried): (Option<(f32, f32, View)>, usize) = (None, 0);
+                for (trouble, view, star) in &all {
+                    if tried >= 4 && best.as_ref().is_some_and(|(sum, alone, _)| *alone == 0.0 || sum <= trouble) || tried >= 40 {
+                        break;
+                    }
+                    let Some((more, bare)) = self.trouble(view, *star, &[0.0, 0.5, 1.0], *from, *seconds) else { continue; };
+                    tried += 1;
+                    let seen = [0.1, 0.5, 0.9].map(|part| self.folk(&view.at(part), view.angle, from + part * seconds));
+                    let (folk, away) = (seen.into_iter().max().unwrap_or(0), seen.iter().filter(|folk| **folk == 0).count() as f32 / 3.0);
+                    // The game shows somebody, and from here one sees a wall or a roof.
+                    let alone = if !somebody { 0.0 } else if nothing { 9.0 * away } else if star.is_none() { 4.0 * away } else { 0.0 };
+                    let sum = trouble + alone + if star.is_none() { more } else { 0.3 * more };
+                    if best.as_ref().is_none_or(|(least, ..)| sum < *least) {
+                        best = Some((sum, alone, View { bare, folk, ..(*view).clone() }));
+                    }
+                }
+                chosen.push(best.map_or_else(|| self.as_it_is(*from, *seconds), |(.., view)| view));
+            }
+            if round < turn {
+                used.append(&mut chosen.clone());
+            }
+        }
+        chosen
+    }
+
+    /// A view of something that happens here. None: there is no place for a camera, and the game's own sees it better.
+    pub(crate) fn beside(&self, at: Vec3, size: f32, way: &[(f32, Vec3)], seconds: f32) -> Option<View> {
+        let size = if size > 0.0 { size } else { 0.3 * self.habit.high }.clamp(0.14 * self.habit.high, 1.6 * self.habit.high);
+        let star = Star { at: at + Vec3::Y * 0.2 * size, size, worth: 0.0, shows: "what happens".into(), kind: Kind::Middle, faces: None, body: None };
+        self.around(&star, way, 0.0, seconds).into_iter().filter_map(|(trouble, view)| {
+            let (more, bare) = self.trouble(&view, Some(&star), &[0.0, 0.5, 1.0], 0.0, seconds)?;
+            Some((trouble + more, View { bare, ..view }))
+        }).min_by(|a, b| a.0.total_cmp(&b.0)).map(|(_, view)| view)
+    }
+
+    /// When there is no better place: what the player sees, and it stands still, where nobody walks through it.
+    pub(crate) fn as_it_is(&self, from: f32, seconds: f32) -> View {
+        let still = |look: &Look| {
+            let (at, far, angle) = look.stands(far_of(self.solid, self.crowd, look, self.habit.middle));
+            let see = at + look.ahead * far;
+            let view = View { from: at, to: at, see, then: see, angle, way: Vec::new(), shows: "as the player sees it".into(), kind: Kind::Middle, bare: self.habit.bare, folk: 0 };
+            View { folk: self.folk(&view.at(0.5), angle, from + 0.5 * seconds), ..view }
+        };
+        self.looks.iter().map(still).map(|view| (self.passed(&view, None, from, seconds).unwrap_or(9.0), view))
+            .reduce(|best, one| if one.0 < best.0 - 0.5 { one } else { best }).map_or_else(|| {
+                still(&Look { at: self.habit.middle + Vec3::new(0.0, 1.0, 1.0) * self.habit.high, ahead: Vec3::new(0.0, -1.0, -1.0).normalize(), angle: LENS, flat: 0.0 })
+            }, |(_, view)| view)
+    }
+}
+
+/// The views one after the other: at which part of the shot each begins.
+#[derive(Clone, Debug)]
+pub(crate) struct Views(Vec<(f32, View)>);
+
+impl Views {
+    /// `cut`: the second at which something else has to begin, because another film begins there; 0 = none.
+    pub(crate) fn new(place: &Place, stage: &Stage, seconds: f32, cut: f32, turn: u32, wish: Option<(Vec3, f32)>, show: &[String]) -> Self {
+        let pieces = pieces(seconds, cut);
+        let stars = place.stars(stage, wish, show, turn > 0);
+        let views = stage.views(&stars, &pieces, turn);
+        Views(gone_on(pieces.iter().map(|(from, _)| from / seconds.max(0.1)).zip(views).collect()))
+    }
+
+    pub(crate) fn one(view: View) -> Self {
+        Views(vec![(0.0, view)])
+    }
+
+    /// Where the camera is at this part of the whole shot, and with which lens.
+    pub(crate) fn at(&self, time: f32) -> (Transform, f32) {
+        let number = self.0.iter().rposition(|(from, _)| *from <= time + 1e-4).unwrap_or(0);
+        let (from, view) = &self.0[number];
+        let end = self.0.get(number + 1).map_or(1.0, |(next, _)| *next);
+        (view.at(((time - from) / (end - from).max(1e-3)).clamp(0.0, 1.0)), view.angle)
+    }
+
+    pub(crate) fn told(&self, seconds: f32) -> Vec<serde_json::Value> {
+        self.0.iter().map(|(from, view)| serde_json::json!({
+            "at": (from * seconds * 100.0).round() / 100.0, "shows": view.shows, "bare": (view.bare * 100.0).round() / 100.0, "folk": view.folk,
+        })).collect()
+    }
+}
+
+/// A cut to nearly the same picture is a jump: the view before goes on instead.
+fn gone_on(views: Vec<(f32, View)>) -> Vec<(f32, View)> {
+    let mut all: Vec<(f32, View)> = Vec::new();
+    for (from, view) in views {
+        if !all.last().is_some_and(|(_, last)| last.way.is_empty() && view.way.is_empty() && last.like(&view) > 5.0) {
+            all.push((from, view));
+        }
+    }
+    all
+}
+
+/// From which second each view is shown, and for how many.
+fn pieces(seconds: f32, cut: f32) -> Vec<(f32, f32)> {
+    let cut = if cut > 0.5 && cut < seconds - 0.5 { cut } else { seconds };
+    let mut all = Vec::new();
+    for (from, long) in [(0.0, cut), (cut, seconds - cut)] {
+        let many = if long < 0.2 { 0 } else { (long / VIEW_SECONDS).round().clamp(1.0, 4.0) as u32 };
+        all.extend((0..many).map(|number| (from + long * number as f32 / many as f32, long / many as f32)));
+    }
+    all
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn block(x: f32, y: f32, z: f32, wide: f32, high: f32, long: f32) -> Block {
+        Block { middle: Vec3::new(x, y, z), half: Vec3::new(wide, high, long) / 2.0, turn: 0.0, who: 0 }
+    }
+
+    /// A kitchen as a game builds it: a floor, three walls, a table, a lamp over it and a cupboard. The fourth side is open, and outside is nothing.
+    fn kitchen() -> Solid {
+        let mut sides = Vec::new();
+        for (number, one) in [block(0.0, -0.1, 0.0, 8.0, 0.2, 7.0), block(-4.0, 1.5, 0.0, 0.2, 3.0, 7.0), block(4.0, 1.5, 0.0, 0.2, 3.0, 7.0),
+                              block(0.0, 1.5, -3.4, 8.0, 3.0, 0.2), block(0.0, 0.4, -0.9, 1.6, 0.8, 1.2), block(0.0, 2.0, -0.9, 0.5, 0.3, 0.5),
+                              block(-2.5, 1.0, -3.0, 1.2, 2.0, 0.5)].iter().enumerate() {
+            box_sides(one, number as u32 + 1, &mut sides);
+        }
+        Solid::new(sides, 4.7, 200.0, false)
+    }
+
+    fn own() -> Vec<Look> {
+        let at = Vec3::new(0.0, 2.35, 1.9);
+        vec![Look { at, ahead: (Vec3::new(0.0, 0.86, -0.9) - at).normalize(), angle: 0.96, flat: 0.0 }]
+    }
+
+    fn star(at: Vec3, size: f32, kind: Kind) -> Star {
+        Star { at, size, worth: 1.0, shows: format!("{at}"), kind, faces: None, body: None }
+    }
+
+    #[test]
+    fn a_ray_meets_the_front_of_a_wall_and_passes_its_back() {
+        let solid = kitchen();
+        let (after, what) = solid.meets(Vec3::new(0.0, 1.5, 0.5), Vec3::X).unwrap();
+        assert!((after - 3.9).abs() < 1e-3 && what == 3, "{after} {what}");
+        assert!(solid.meets(Vec3::new(0.0, 1.5, 0.5), Vec3::Z).is_none(), "the side where the player sits is open");
+        // From inside a solid thing its sides are not seen, so whoever asks from both ends hears of them.
+        assert!(!solid.clear(Vec3::new(0.0, 0.4, -0.9), Vec3::new(0.0, 0.4, 2.0)));
+        assert!(!solid.free(Vec3::new(3.85, 1.0, 0.0), 0.25) && solid.free(Vec3::new(2.0, 1.4, 1.0), 0.25));
+        assert!(Solid::default().meets(Vec3::ZERO, Vec3::X).is_none());
+    }
+
+    #[test]
+    fn all_triangles_are_found_again_in_the_heaps() {
+        let mut sides = Vec::new();
+        for number in 0..400u32 {
+            let place = Vec3::new((number % 20) as f32 * 3.0, (number % 7) as f32, (number / 20) as f32 * 3.0);
+            box_sides(&Block { middle: place, half: Vec3::splat(0.5), turn: number as f32, who: 0 }, number + 1, &mut sides);
+        }
+        let solid = Solid::new(sides, f32::INFINITY, 500.0, false);
+        for number in 0..400u32 {
+            let place = Vec3::new((number % 20) as f32 * 3.0, (number % 7) as f32, (number / 20) as f32 * 3.0);
+            assert_eq!(solid.meets(place + Vec3::Y * 40.0, Vec3::NEG_Y).map(|(_, what)| what), Some(number + 1));
+        }
+    }
+
+    #[test]
+    fn a_kitchen_is_small_and_a_battlefield_is_not() {
+        let solid = kitchen();
+        let habit = habit(&solid, &own(), &Crowd::new(), Vec3::ZERO);
+        assert!(habit.high < 4.0 && habit.bare < 0.05 && !habit.side, "{habit:?}");
+        let air = |land: f32, around: &'static str| DexAir { land, around, ..default() };
+        assert_eq!(is_small(&air(4.0, "indoors"), &habit, 14.0, false), Some(true));
+        let wide = Habit { high: 40.0, ..habit };
+        assert_eq!(is_small(&air(80.0, ""), &wide, 30.0, false), Some(false));
+        assert_eq!(is_small(&air(0.0, ""), &wide, 30.0, false), None);
+        assert_eq!(is_small(&air(20.0, ""), &habit, 3.0, false), Some(true), "a table in a garden");
+        assert_eq!(is_small(&air(80.0, ""), &wide, 30.0, true), Some(true), "a ballroom the plan calls a palace");
+    }
+
+    #[test]
+    fn views_of_a_room_stay_inside_and_none_is_like_the_other() {
+        let (solid, looks, crowd) = (kitchen(), own(), Crowd::new());
+        let stage = Stage { solid: &solid, habit: habit(&solid, &looks, &crowd, Vec3::ZERO), looks: &looks, crowd: &crowd, closed: false };
+        let stars = [star(Vec3::new(0.0, 0.85, -0.9), 0.8, Kind::Middle), star(Vec3::new(0.0, 2.0, -0.9), 0.6, Kind::Lamp),
+                     star(Vec3::new(-2.5, 1.8, -2.8), 0.7, Kind::Thing)];
+        let pieces = pieces(17.2, 14.0);
+        assert_eq!(pieces.len(), 4);
+        let first = stage.views(&stars, &pieces, 0);
+        assert_eq!(first[0].shows, "as the player sees it");
+        for view in &first {
+            for step in 0..=10 {
+                let eye = view.at(step as f32 / 10.0);
+                let place = eye.translation;
+                assert!(place.x.abs() < 3.9 && place.z > -3.3 && place.y > 0.1 && place.y < 3.0, "{} {place}", view.shows);
+                assert!(solid.picture(&eye, view.angle, 2.0).bare < 0.2, "{} {place}", view.shows);
+            }
+            assert!(view.from.distance(view.to) > 0.05, "it stands still");
+        }
+        for (number, view) in first.iter().enumerate() {
+            assert!(first[number + 1..].iter().all(|other| view.like(other) < 2.5), "{first:#?}");
+        }
+        // The second film of the same room shows something else.
+        let second = stage.views(&stars, &pieces, 1);
+        assert!(second.iter().zip(&first).filter(|(one, other)| one != other).count() >= 3);
+    }
+
+    #[test]
+    fn whoever_sits_at_a_table_is_seen_over_it_and_not_from_under_its_edge() {
+        let (solid, looks, crowd) = (kitchen(), own(), Crowd::new());
+        let stage = Stage { solid: &solid, habit: habit(&solid, &looks, &crowd, Vec3::ZERO), looks: &looks, crowd: &crowd, closed: false };
+        let who = block(0.0, 0.7, -1.75, 0.5, 1.3, 0.4);
+        let head = Star { faces: Some(Vec3::Z), body: Some(who), ..star(Vec3::new(0.0, 1.22, -1.75), 0.75, Kind::Face) };
+        let from = |high: f32| {
+            let view = View { from: Vec3::new(-0.05, high, 1.7), to: Vec3::new(0.05, high, 1.5), see: head.at, then: head.at, angle: LENS, way: Vec::new(),
+                              shows: String::new(), kind: Kind::Face, bare: 0.0, folk: 0 };
+            stage.trouble(&view, Some(&head), &[0.5], 0.0, 4.0).expect("the head is seen from here").0
+        };
+        assert!(from(0.7) > from(1.4) + 1.0, "from under the edge {}, from above it {}", from(0.7), from(1.4));
+    }
+
+    #[test]
+    fn the_parts_of_a_lamp_are_one_thing_and_cards_on_a_table_are_many() {
+        let lamp = [(0, Vec3::Y * 1.9, 0.6), (1, Vec3::Y * 1.95, 0.1), (2, Vec3::Y * 2.1, 0.5), (3, Vec3::Y * 1.85, 0.62)];
+        assert_eq!(whole_things(lamp.to_vec()).len(), 1);
+        let cards = (0..5).map(|number| (number, Vec3::new(0.12 * number as f32, 0.8, 0.0), 0.13)).collect();
+        assert_eq!(whole_things(cards).len(), 5);
+    }
+
+    #[test]
+    fn where_there_is_nothing_else_to_see_one_view_goes_on() {
+        let (solid, looks, crowd) = (kitchen(), own(), Crowd::new());
+        let stage = Stage { solid: &solid, habit: habit(&solid, &looks, &crowd, Vec3::ZERO), looks: &looks, crowd: &crowd, closed: false };
+        let views = stage.views(&[], &pieces(14.0, 0.0), 0);
+        let all = Views(gone_on(vec![(0.0, views[0].clone()), (0.33, views[1].clone()), (0.67, views[0].clone())]));
+        assert_eq!(all.0.len(), 1, "{all:?}");
+        assert!(all.at(1.0).0.translation.distance(views[0].to) < 1e-3, "slowly, to the end");
+        let other = stage.views(&[star(Vec3::new(-2.5, 1.8, -2.8), 0.7, Kind::Thing)], &pieces(14.0, 0.0), 0);
+        assert!(gone_on(vec![(0.0, other[0].clone()), (0.33, other[1].clone())]).len() == 2, "{other:?}");
+    }
+
+    #[test]
+    fn a_camera_stands_neither_in_somebody_nor_behind_a_wall() {
+        let (solid, looks) = (kitchen(), own());
+        let crowd = vec![(0.0, vec![block(1.2, 0.9, 0.4, 0.5, 1.8, 0.5)])];
+        let stage = Stage { solid: &solid, habit: habit(&solid, &looks, &crowd, Vec3::ZERO), looks: &looks, crowd: &crowd, closed: false };
+        let view = stage.beside(Vec3::new(0.4, 0.85, -0.6), 0.3, &[], 4.0).unwrap();
+        for step in 0..=10 {
+            let place = view.at(step as f32 / 10.0).translation;
+            assert!(crowd[0].1[0].gap(place) > 0.1 && place.x.abs() < 3.9, "{place}");
+            assert!(place.distance(Vec3::new(0.4, 0.85, -0.6)) < 4.0, "it is near: {place}");
+        }
+        // Inside the cupboard nothing can be filmed.
+        assert!(stage.beside(Vec3::new(-2.5, 0.9, -3.0), 0.1, &[], 4.0).is_none_or(|view| view.at(0.5).translation.z > -2.7));
+    }
+
+    #[test]
+    fn who_walks_is_still_in_the_picture_when_his_view_comes() {
+        let (solid, looks) = (kitchen(), own());
+        let at = |second: f32| block(-3.0 + 0.35 * second, 0.9, 1.6, 0.5, 1.8, 0.4);
+        // Somebody a little smaller stands beside him, and he runs past one of his own size.
+        let crowd: Crowd = (0..36).map(|step| step as f32 * 0.5).map(|second| (second, vec![block(-1.2, 0.9, 1.75, 0.5, 1.8, 0.4), at(second), block(-3.0, 0.88, 1.7, 0.5, 1.76, 0.4)])).collect();
+        let stage = Stage { solid: &solid, habit: habit(&solid, &looks, &crowd, Vec3::ZERO), looks: &looks, crowd: &crowd, closed: false };
+        let head = Star { body: Some(at(0.0)), faces: Some(Vec3::Z), ..star(Vec3::new(-3.0, 1.6, 1.6), 0.7, Kind::Face) };
+        let (later, way) = stage.later(&head, 10.0, 4.0);
+        assert!((later.at - Vec3::new(0.5, 1.6, 1.6)).length() < 0.05 && way.len() > 3, "{later:?} {way:?}");
+        let views = stage.around(&later, &way, 10.0, 4.0);
+        assert!(!views.is_empty());
+        for (_, view) in &views {
+            for step in 0..=4 {
+                let (part, eye) = (step as f32 / 4.0, view.at(step as f32 / 4.0));
+                let him = at(10.0 + 4.0 * part).middle + Vec3::Y * 0.7;
+                assert!(eye.forward().angle_between(him - eye.translation) < 0.15, "{part}: {him} {view:?}");
+            }
+        }
+        assert!(stage.later(&star(Vec3::ZERO, 1.0, Kind::Thing), 3.0, 4.0).1.is_empty(), "a table stays");
+    }
+
+    #[test]
+    fn a_level_from_the_side_is_seen_from_the_side() {
+        let mut sides = Vec::new();
+        for number in 0..30 {
+            box_sides(&block(number as f32 * 4.0, -0.5, 0.0, 4.0, 1.0, 3.0), number + 1, &mut sides);
+            box_sides(&block(number as f32 * 4.0, 1.0 + (number % 3) as f32, 0.0, 1.0, 0.4, 1.0), number + 101, &mut sides);
+        }
+        let solid = Solid::new(sides, f32::INFINITY, 400.0, false);
+        let looks: Vec<Look> = (0..8).map(|step| Look { at: Vec3::new(10.0 + 6.0 * step as f32, 3.0, 14.0), ahead: Vec3::NEG_Z, angle: 0.785, flat: 0.0 }).collect();
+        let habit = habit(&solid, &looks, &Crowd::new(), Vec3::ZERO);
+        assert!(habit.side && is_small(&DexAir::default(), &habit, 40.0, false) == Some(true), "{habit:?}");
+        let crowd = Crowd::new();
+        let stage = Stage { solid: &solid, habit, looks: &looks, crowd: &crowd, closed: false };
+        for view in stage.views(&[star(Vec3::new(20.0, 2.0, 0.0), 1.2, Kind::Thing)], &pieces(14.0, 0.0), 0) {
+            assert!(view.at(0.5).forward().z < -0.8, "{view:?}");
+        }
+    }
+
+    #[test]
+    fn between_the_steps_of_a_level_lies_the_sky_and_the_camera_still_shows_the_level() {
+        let mut sides = Vec::new();
+        for number in 0..30u32 {
+            box_sides(&block(number as f32 * 4.0, -1.5, 0.0, 2.0, 1.0, 3.0), number + 1, &mut sides);
+            box_sides(&block(number as f32 * 4.0, 2.0, -14.0, 9.0, 9.0, 1.0), number + 101, &mut sides);      // clouds
+        }
+        let solid = Solid::new(sides, f32::INFINITY, 400.0, false);
+        let crowd: Crowd = (0..40).map(|step| (step as f32 * 0.5, vec![Block { who: 7, ..block(4.0 + 1.5 * step as f32, 0.0, 0.0, 0.5, 1.8, 0.5) }])).collect();
+        for flat in [0.0f32, 12.0] {
+            let looks: Vec<Look> = (0..8).map(|step| Look { at: Vec3::new(6.0 + 6.0 * step as f32, 2.0, 30.0), ahead: Vec3::NEG_Z, angle: 0.4, flat }).collect();
+            let habit = habit(&solid, &looks, &crowd, Vec3::ZERO);
+            assert!(habit.side && habit.high < 13.0, "{flat}: {habit:?}");
+            if flat > 0.0 {
+                let stage = Stage { solid: &solid, habit, looks: &looks, crowd: &crowd, closed: false };
+                let first = &stage.views(&[], &pieces(14.0, 0.0), 0)[0];
+                let eye = first.at(0.5);
+                assert!((8.0..20.0).contains(&eye.translation.z) && eye.forward().z < -0.9 && first.folk == 1, "the level is behind the camera: {first:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn nobody_walks_through_the_lens_between_two_checks() {
+        let (solid, looks) = (kitchen(), own());
+        // Somebody walks past the table, and only at one moment he is where the camera stands.
+        let crowd: Crowd = (0..20).map(|step| step as f32 * 0.25).map(|second| (second, vec![Block { who: 1, ..block(-3.0 + 2.0 * second, 0.9, 1.5, 0.5, 1.8, 0.4) }])).collect();
+        let stage = Stage { solid: &solid, habit: habit(&solid, &looks, &crowd, Vec3::ZERO), looks: &looks, crowd: &crowd, closed: false };
+        let view = |x: f32, z: f32| {
+            let (at, see) = (Vec3::new(x, 1.5, z), Vec3::new(x, 1.0, -0.9));
+            View { from: at, to: at, see, then: see, angle: LENS, way: Vec::new(), shows: String::new(), kind: Kind::Middle, bare: 0.0, folk: 0 }
+        };
+        let table = star(Vec3::new(-1.0, 1.0, -0.9), 0.8, Kind::Thing);
+        assert!(stage.passed(&view(-1.0, 1.5), Some(&table), 0.0, 4.6).is_none(), "he goes right through it at one second");
+        assert!([0.0, 0.5, 1.0].iter().all(|part| there(&crowd, 4.6 * part)[0].gap(Vec3::new(-1.0, 1.5, 1.5)) > 0.5), "and not when it was looked at before");
+        assert_eq!(stage.passed(&view(-1.0, 0.6), Some(&table), 0.0, 4.6), Some(0.0), "behind the camera he may walk");
+        let far = stage.passed(&view(-1.0, 3.0), Some(&table), 0.0, 4.6).unwrap();
+        assert!(far > 0.1 && far < 2.0, "he hides the table for a moment: {far}");
+        for view in stage.views(&[table], &pieces(4.6, 0.0), 0) {
+            for step in 0..=23 {
+                let part = step as f32 / 23.0;
+                assert!(there(&crowd, 4.6 * part)[0].gap(view.at(part).translation) > 0.2, "{part}: {view:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_hall_is_closed_and_a_street_is_not() {
+        let mut sides = Vec::new();
+        for one in [block(-12.0, 2.5, 0.0, 0.2, 5.0, 18.0), block(12.0, 2.5, 0.0, 0.2, 5.0, 18.0), block(0.0, 2.5, -9.0, 24.0, 5.0, 0.2),
+                    block(0.0, 2.5, 9.0, 24.0, 5.0, 0.2)] {
+            box_sides(&one, 1, &mut sides);
+        }
+        let heads: Vec<Vec3> = (0..10).map(|number| Vec3::new(number as f32 * 2.0 - 9.0, 1.6, (number % 3) as f32 * 4.0 - 4.0)).collect();
+        let court = Solid::new(sides.clone(), f32::INFINITY, 400.0, true);
+        assert!(court.seen_from_outside(&heads) > 2.0 * HIDDEN, "a yard with walls lies open: {}", court.seen_from_outside(&heads));
+        box_sides(&block(0.0, 5.1, 0.0, 24.4, 0.2, 18.4), 2, &mut sides);
+        let hall = Solid::new(sides, f32::INFINITY, 400.0, true);
+        assert!(hall.seen_from_outside(&heads) < 0.02 && hall.seen_from_outside(&[]) == 1.0);
+        assert!(hall.seen_from_outside(&heads.iter().map(|head| *head + Vec3::X * 40.0).collect::<Vec<_>>()) > 0.6, "those outside are seen");
+    }
+
+    #[test]
+    fn a_view_shows_nobody_who_is_behind_a_wall() {
+        let (solid, looks) = (kitchen(), own());
+        let crowd: Crowd = vec![(0.0, vec![Block { who: 1, ..block(0.0, 0.9, -2.0, 0.5, 1.8, 0.5) }])];
+        let stage = Stage { solid: &solid, habit: habit(&solid, &looks, &crowd, Vec3::ZERO), looks: &looks, crowd: &crowd, closed: false };
+        let from = |at: Vec3| Transform::from_translation(at).looking_at(Vec3::new(0.0, 1.0, -2.0), Vec3::Y);
+        assert_eq!((stage.folk(&from(Vec3::new(0.0, 1.6, 2.0)), LENS, 0.0), stage.own_folk()), (1, 1));
+        assert_eq!(stage.folk(&from(Vec3::new(0.0, 1.6, -9.0)), LENS, 0.0), 0, "from outside, behind the wall");
+        assert_eq!(stage.folk(&from(Vec3::new(-9.0, 2.0, -2.0)), LENS, 0.0), 0);
+    }
+
+    #[test]
+    fn the_camera_does_not_take_the_neighbour_for_the_player() {
+        // They are of nearly the same height and stand close together as the film begins; then he walks away.
+        let player = |second: f32| Block { who: 3, ..block(1.39 - 0.9 * second, 0.915, 1.03, 0.6, 1.83, 0.5) };
+        let neighbour = Block { who: 4, ..block(1.6, 0.91, 0.6, 0.6, 1.82, 0.5) };
+        let crowd: Crowd = (0..20).map(|step| step as f32 * 0.25).map(|second| (second, vec![neighbour.clone(), player(second)])).collect();
+        let body = Block { who: 0, middle: Vec3::new(1.33, 0.915, 1.03), ..player(0.0) };
+        assert!(walk(&crowd, &body).iter().all(|(_, one)| one.who == 3) && walk(&crowd, &body).len() == 20);
+        // A ship is found again however fast it flies.
+        let ship: Crowd = (0..20).map(|step| (step as f32 * 0.25, vec![Block { who: BUILT + 1, ..block(30.0 * step as f32, 4.0, 0.0, 2.0, 2.0, 6.0) }])).collect();
+        assert_eq!(walk(&ship, &movers_built(&ship)[0]).last().map(|(_, one)| one.middle.x), Some(570.0));
+        assert_eq!(whole_with_the_level(&player(0.0), 12.0), (player(0.0).middle, 0.22 * 12.0), "with the steps he runs on");
+        assert!(part_of(&movers_built(&ship), Vec3::new(0.5, 4.0, 2.0), Vec3::splat(0.5)) && !part_of(&movers_built(&ship), Vec3::Y * 4.0, Vec3::splat(9.0)));
+    }
+
+    #[test]
+    fn a_ship_in_space_stays_in_the_picture_as_in_the_game_itself() {
+        let mut sides = Vec::new();
+        for number in 0..12u32 {
+            let place = Vec3::from_array([0.7, 0.3, 1.1].map(|turn| ((number + 1) as f32 * turn).sin() * 60.0));
+            box_sides(&Block { middle: place, ..block(0.0, 0.0, 0.0, 4.0, 4.0, 4.0) }, number + 1, &mut sides);
+        }
+        let solid = Solid::new(sides, f32::INFINITY, 400.0, false);
+        let ship = |second: f32| Block { who: BUILT + 1, ..block(0.0, 0.0, -12.0 * second, 3.0, 1.6, 6.0) };
+        let crowd: Crowd = (0..60).map(|step| step as f32 * 0.25).map(|second| (second, vec![ship(second)])).collect();
+        let looks: Vec<Look> = (0..8).map(|step| Look { at: ship(1.8 * step as f32).middle + Vec3::new(0.0, 4.0, 16.0), ahead: Vec3::new(0.0, -0.2, -1.0).normalize(), angle: 0.9, flat: 0.0 }).collect();
+        let stage = Stage { solid: &solid, habit: habit(&solid, &looks, &crowd, Vec3::ZERO), looks: &looks, crowd: &crowd, closed: false };
+        assert!(stage.habit.bare > 0.8 && stage.own_folk() == 1);
+        let first = &stage.views(&[], &pieces(14.0, 0.0), 0)[0];
+        for step in 0..=10 {
+            let part = step as f32 / 10.0;
+            assert_eq!(stage.folk(&first.at(part), first.angle, 14.0 / 3.0 * part), 1, "{part}: {first:?}");
+        }
+        // A stone in the dark is no picture of a game about a ship.
+        let stone = star(Vec3::from_array([0.7f32, 0.3, 1.1].map(|turn| turn.sin() * 60.0)), 4.0, Kind::Thing);
+        assert!(stage.views(&[stone], &pieces(14.0, 0.0), 0).iter().all(|view| view.folk == 1));
+        // A camera that stands still goes along with nobody.
+        let still = Stage { looks: &looks[..1], ..stage };
+        assert!(still.led(0.0, 4.0).is_none());
+    }
+
+    #[test]
+    fn the_pieces_of_a_film_fit_its_length() {
+        assert_eq!(pieces(14.0, 0.0).len(), 3);
+        assert_eq!(pieces(7.0, 0.0).len(), 2);
+        let all = pieces(17.2, 14.0);
+        assert!((all[3].0 - 14.0).abs() < 1e-4 && (all[3].1 - 3.2).abs() < 1e-3);
+        let views = Views(all.iter().map(|(from, _)| from / 17.2).zip((0..4).map(|number| View {
+            from: Vec3::X * number as f32, to: Vec3::X * number as f32, see: Vec3::NEG_Z, then: Vec3::NEG_Z, angle: LENS, way: Vec::new(), shows: String::new(), kind: Kind::Thing, bare: 0.0, folk: 0,
+        })).collect());
+        assert_eq!(views.at(0.0).0.translation.x, 0.0);
+        assert_eq!(views.at(13.9 / 17.2).0.translation.x, 2.0);
+        assert_eq!(views.at(14.0 / 17.2).0.translation.x, 3.0);
+        assert_eq!(views.at(1.0).0.translation.x, 3.0);
+        assert_eq!(views.told(17.2).len(), 4);
+    }
+
+    #[test]
+    fn a_look_is_read_from_its_numbers() {
+        let look = Look::read(&[1.0, 2.0, 3.0, 0.0, 0.0, -2.0, 0.8, 0.0]).unwrap();
+        assert_eq!((look.at, look.ahead), (Vec3::new(1.0, 2.0, 3.0), Vec3::NEG_Z));
+        assert_eq!(Look::read(&[1.0]), None);
+        assert_eq!(Look::read(&[0.0; 8]), None);
+    }
+}

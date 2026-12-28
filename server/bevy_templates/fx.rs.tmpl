@@ -1,0 +1,1868 @@
+//! Effects: explosions, fire, smoke, dust, sparks, splashes, magic, leaves and their marks on
+//! the ground. `burst(commands, "explosion", place, size)` is all a game says; the light, the
+//! shake of the camera, the mark, the sound and the fright of others come by themselves.
+//!
+//! All particles are drawn as one mesh with one material, so many bursts at once stay cheap.
+
+use bevy::asset::RenderAssetUsages;
+use bevy::camera::visibility::{NoFrustumCulling, VisibilitySystems};
+use bevy::image::{ImageAddressMode, ImageArrayLayout, ImageLoaderSettings, ImageSampler,
+                  ImageSamplerDescriptor};
+use bevy::light::{NotShadowCaster, NotShadowReceiver};
+use bevy::mesh::{Indices, MeshVertexAttribute, MeshVertexBufferLayoutRef, PrimitiveTopology};
+use bevy::pbr::{MaterialPipeline, MaterialPipelineKey};
+use bevy::prelude::*;
+use bevy::render::render_resource::{AsBindGroup, RenderPipelineDescriptor, ShaderType,
+                                    SpecializedMeshPipelineError, VertexFormat};
+use bevy::shader::ShaderRef;
+use std::collections::HashMap;
+use std::f32::consts::TAU;
+
+use crate::actors::{model_of, DexAssets, DexModelIndex};
+use crate::land::ground_height;
+use crate::look::{renew, DexAir};
+use crate::moves::DexLoud;
+
+#[path = "fx_spells.rs"]
+mod spells;
+//[real]
+
+mod real;
+mod smoke;
+pub use smoke::Falls;
+//[end]
+
+/// The names `burst` knows. Similar words work too; anything else shows dust.
+pub const BURSTS: &[&str] = &[
+    "explosion", "fire", "smoke", "dust", "sparks", "muzzle", "splash", "magic", "heal", "pickup",
+    "leaves", "debris", "wood", "snow", "poof", "blood", "lightning", "poison", "holy", "shadow",
+];
+
+const PICTURES: &str = "dex_fx.png";
+// The order of the pictures in dex_fx.png (server/bevy_world.py).
+const PUFF: f32 = 0.0;
+const PUFFS: usize = 4;
+const FLAME: f32 = 4.0;
+const FLAMES: f32 = 16.0;
+const FLASH: f32 = 20.0;
+const SOFT: f32 = 21.0;
+const SPARKLE: f32 = 22.0;
+const RING: f32 = 23.0;
+const RUNE: f32 = 24.0;
+const STREAK: f32 = 25.0;
+const LEAF: f32 = 26.0;
+const LEAVES: usize = 4;
+const SCORCH: f32 = 30.0;
+const CRACK: f32 = 31.0;
+const POOL: f32 = 32.0;
+const DROP: f32 = 34.0;
+const CROWN: f32 = 35.0;
+const LAYERS: u32 = 38;
+
+//[plain]
+const MAX_PARTICLES: usize = 2600;
+//[real]
+const MAX_PARTICLES: usize = 3400;
+//[end]
+const MAX_CHUNKS: usize = 240;
+const MAX_MARKS: usize = 140;
+const MAX_LIGHTS: usize = 10;
+const MARK_SECONDS: f32 = 70.0;
+/// Marks lie this much in front of what they lie on, so thin road slabs do not hide them.
+const MARK_LIFT: f32 = 0.35;
+const GRAVITY: f32 = 9.8;
+
+/// How strong effects may feel in this game. What a player wants is on the page of settings, and the host sees to it.
+#[derive(Resource, Clone, Copy)]
+pub struct DexFeel {
+    /// Shaking of the camera: 0 = none, 1 = as made.
+    pub shake: f32,
+    /// Blood is off until a game for adults switches it on; without it there is dust.
+    pub blood: bool,
+}
+
+impl Default for DexFeel {
+    fn default() -> Self {
+        DexFeel { shake: 1.0, blood: false }
+    }
+}
+
+/// What the player has switched off on the page of settings (settings.rs), whatever the game asks for.
+#[derive(Resource, Clone, Copy)]
+pub(crate) struct DexCalm {
+    pub(crate) shaking: bool,
+    pub(crate) flashes: bool,
+    pub(crate) blood: bool,
+}
+
+impl Default for DexCalm {
+    fn default() -> Self {
+        DexCalm { shaking: true, flashes: true, blood: true }
+    }
+}
+
+/// The stains of this colour go when a player wants no blood.
+const BLOOD: Vec4 = Vec4::new(0.13, 0.004, 0.004, 0.9);
+
+/// So much is left of a bright flash for a player who does not want any.
+pub(crate) const CALM: f32 = 0.25;
+
+/// An effect that goes on as long as its entity lives: `DexEmitter::new("smoke", 1.5)`.
+/// Kinds: smoke, steam (over a cup or a pot, pale and thin), fire, sparks, magic, dust, splash, leaves, snow, lightning, poison, holy, shadow.
+/// Size is metres across.
+#[derive(Component, Clone)]
+pub struct DexEmitter {
+    pub name: String,
+    pub size: f32,
+    due: f32,
+    //[real]
+    /// Where it last gave something off.
+    was: Option<Vec3>,
+    //[end]
+}
+
+impl DexEmitter {
+    pub fn new(name: &str, size: f32) -> Self {
+        //[plain]
+        DexEmitter { name: name.into(), size, due: 0.0 }
+        //[real]
+        DexEmitter { name: name.into(), size, due: 0.0, was: None }
+        //[end]
+    }
+}
+
+/// Something bursts at `place`; `size` is metres across: a grenade 2, a tank 5, a house 12.
+/// False when the name is unknown, it then shows dust.
+pub fn burst(commands: &mut Commands, name: &str, place: Vec3, size: f32) -> bool {
+    burst_towards(commands, name, place, Vec3::ZERO, size)
+}
+
+/// `burst` into one direction: the flash of a gun, sparks off a wall, a splash to the side.
+pub fn burst_towards(commands: &mut Commands, name: &str, place: Vec3, direction: Vec3,
+                     size: f32) -> bool {
+    let known = known_name(name);
+    let kind = known.unwrap_or("dust");
+    if !place.is_finite() || !size.is_finite() {
+        return known.is_some();
+    }
+    let size = size.clamp(0.05, 60.0);
+    let loud = match kind {
+        "explosion" => 25.0 * size,
+        "debris" | "wood" => 12.0 * size,
+        "fire" | "muzzle" | "splash" => 6.0 * size,
+        _ => 0.0,
+    };
+    if loud > 0.0 {
+        commands.write_message(DexLoud { at: place, radius: loud });
+    }
+    crate::sound::event(commands, kind, place, size);
+    crate::census::effect(kind);
+    crate::witness::effect(kind, place, size);
+    //[real]
+    let kind = if kind == "smoke" && real::is_screen(name) { "screen" } else { kind };
+    //[end]
+    commands.queue(move |world: &mut World| {
+        if let Some(mut fx) = world.get_resource_mut::<Fx>() {
+            fx.asked.push(Asked { kind, place, direction: direction.normalize_or_zero(), size });
+        }
+    });
+    known.is_some()
+}
+
+/// A picture flat on the ground: scorch, crack, puddle, blood or ash. It fades after a minute.
+pub fn mark(commands: &mut Commands, name: &str, place: Vec3, size: f32) {
+    let word = name.to_lowercase();
+    let has = |part: &str| word.contains(part);
+    let blood = has("blood");
+    let (layer, color) = if has("crack") {
+        (CRACK, Vec4::new(0.010, 0.009, 0.008, 0.9))
+    } else if has("puddle") || has("water") {
+        (POOL, Vec4::new(0.03, 0.04, 0.05, 0.55))
+    } else if blood {
+        (POOL, BLOOD)
+    } else if has("ash") {
+        (SCORCH, Vec4::new(0.10, 0.10, 0.10, 0.6))
+    } else {
+        (SCORCH, Vec4::new(0.006, 0.005, 0.004, 0.86))
+    };
+    commands.queue(move |world: &mut World| {
+        let wanted = world.get_resource::<DexCalm>().is_none_or(|calm| calm.blood);
+        if blood && !(wanted && world.get_resource::<DexFeel>().is_some_and(|feel| feel.blood)) {
+            return;
+        }
+        if let Some(mut fx) = world.get_resource_mut::<Fx>() {
+            fx.add_mark(place, size * 0.5, layer, color);
+        }
+    });
+}
+
+/// Shakes the camera, weaker with distance; strength 0 to 1. Bursts do it by themselves.
+pub fn shake(commands: &mut Commands, place: Vec3, strength: f32) {
+    commands.queue(move |world: &mut World| {
+        if let Some(mut fx) = world.get_resource_mut::<Fx>() {
+            fx.shakes.push((place, strength.clamp(0.0, 1.0) * 12.0));
+        }
+    });
+}
+
+/// The kind of effect a word means.
+fn known_name(name: &str) -> Option<&'static str> {
+    let name = name.to_lowercase();
+    if let Some(exact) = BURSTS.iter().find(|known| **known == name) {
+        return Some(exact);
+    }
+    const WORDS: &[(&str, &[&str])] = &[
+        ("muzzle", &["muzzle", "gun flash", "gunfire", "shot"]),
+        ("explosion", &["explo", "boom", "blast", "bomb", "grenade", "detonat", "artillery"]),
+        ("fire", &["fire", "flame", "burn", "torch", "ember"]),
+        ("snow", &["snow", "ice", "frost"]),
+        ("smoke", &["smok", "steam", "exhaust", "fume"]),
+        ("sparks", &["spark", "ricochet", "metal", "electric", "clang", "impact", "hit"]),
+        ("splash", &["splash", "water", "wet", "rain", "drip"]),
+        ("heal", &["heal", "bless", "cure"]),
+        ("pickup", &["pick", "collect", "coin", "loot", "reward", "level", "glitter", "star"]),
+        ("magic", &["magic", "spell", "arcane", "portal", "teleport", "summon", "rune", "energy"]),
+        ("leaves", &["leaf", "leaves", "foliage", "petal", "blossom"]),
+        ("wood", &["wood", "splinter", "crate", "plank", "tree"]),
+        ("debris", &["debris", "rubble", "shatter", "collapse", "stone", "rock", "brick", "glass", "destroy"]),
+        ("blood", &["blood", "gore"]),
+        ("poof", &["poof", "puff", "vanish", "spawn", "appear"]),
+        ("dust", &["dust", "dirt", "sand", "step", "land"]),
+    ];
+    WORDS.iter().chain(&spells::WORDS).find(|(_, words)| words.iter().any(|word| name.contains(word)))
+        .map(|(kind, _)| *kind)
+}
+
+pub fn plugin(app: &mut App) {
+    app.add_plugins(MaterialPlugin::<FxMaterial>::default())
+        .add_systems(PreUpdate, renew::<FxMaterial>)
+        .init_resource::<DexFeel>()
+        .init_resource::<DexCalm>()
+        .add_systems(PreStartup, prepare)
+        .add_systems(PostUpdate, (raise_dust, run_emitters, start_bursts, move_all, shake_cameras, draw)
+            .chain()
+            .after(TransformSystems::Propagate)
+            .before(VisibilitySystems::UpdateFrusta));
+    //[real]
+    app.add_plugins(smoke::plugin);
+    //[end]
+}
+
+// ---------------------------------------------------------------------------
+// What is drawn
+// ---------------------------------------------------------------------------
+
+// How the shader paints a picture...
+const LIT: f32 = 0.0; // a ball of smoke: light falls on it, heat glows out of it
+const GLOW: f32 = 1.0; // only adds light
+const FLAT: f32 = 2.0; // a painted thing in daylight
+const BLAZE: f32 = 3.0; // a flame
+// ... and how it stands.
+const FACING: f32 = 0.0;
+const ALONG: f32 = 1.0; // stretched along its way
+const LYING: f32 = 2.0; // on the ground
+const UPRIGHT: f32 = 3.0;
+
+#[derive(Clone, Copy)]
+struct Particle {
+    place: Vec3,
+    speed: Vec3,
+    age: f32,
+    life: f32,
+    from_size: f32,
+    to_size: f32,
+    angle: f32,
+    turn: f32,
+    layer: f32,
+    paint: f32,
+    stands: f32,
+    /// Linear colour and how solid it is.
+    color: Vec4,
+    /// 1 = white hot.
+    heat: f32,
+    cooling: f32,
+    /// How fast the air stops it, per second.
+    drag: f32,
+    /// Metres per second squared: smoke rises, sparks fall.
+    lift: f32,
+    /// How much the wind carries it along.
+    drift: f32,
+    /// Seconds until it is fully there.
+    arrive: f32,
+    /// When it begins to dissolve, as a part of its life.
+    leave: f32,
+    floor: f32,
+    /// Length of a streak against its width, for `ALONG`.
+    long: f32,
+    bounce: f32,
+    //[real]
+    /// First picture, how many, how many a second (below 0: round and round).
+    film: Vec3,
+    /// How much of the sun reaches its four corners; below 0 = nobody has looked yet.
+    light: [f32; 4],
+    //[end]
+}
+
+impl Default for Particle {
+    fn default() -> Self {
+        Particle {
+            place: Vec3::ZERO, speed: Vec3::ZERO, age: 0.0, life: 1.0, from_size: 1.0, to_size: 1.0,
+            angle: 0.0, turn: 0.0, layer: PUFF, paint: LIT, stands: FACING, color: Vec4::ONE,
+            heat: 0.0, cooling: 3.0, drag: 1.0, lift: 0.0, drift: 0.0, arrive: 0.02, leave: 0.4,
+            floor: -1.0e4, long: 1.0, bounce: 0.0,
+            //[real]
+            film: Vec3::ZERO, light: [-1.0; 4],
+            //[end]
+        }
+    }
+}
+
+/// A real little piece of wall, wood or earth that flies and falls.
+#[derive(Clone, Copy)]
+struct Chunk {
+    place: Vec3,
+    speed: Vec3,
+    turned: Quat,
+    spin: Vec3,
+    size: f32,
+    long: f32,
+    color: Vec3,
+    age: f32,
+    life: f32,
+    floor: f32,
+}
+
+#[derive(Clone, Copy)]
+struct Mark {
+    place: Vec3,
+    size: f32,
+    angle: f32,
+    layer: f32,
+    color: Vec4,
+    age: f32,
+}
+
+/// The player has switched blood off: what lies there already goes at once too. True when there was some.
+fn wash(marks: &mut Vec<Mark>) -> bool {
+    let were = marks.len();
+    marks.retain(|mark| mark.color != BLOOD);
+    marks.len() < were
+}
+
+struct Asked {
+    kind: &'static str,
+    place: Vec3,
+    direction: Vec3,
+    size: f32,
+}
+
+struct Lamp {
+    entity: Entity,
+    place: Vec3,
+    color: Color,
+    power: f32,
+    age: f32,
+    life: f32,
+    flickers: bool,
+}
+
+/// Another map begins: smoke, splinters and burnt ground of the last one stay behind.
+pub fn sweep(world: &mut World) {
+    let Some(mut fx) = world.get_resource_mut::<Fx>() else { return; };
+    fx.particles.clear();
+    fx.chunks.clear();
+    fx.marks.clear();
+    fx.marks_due = 0;
+    //[real]
+    fx.trails.clear();
+    fx.scars.clear();
+    fx.blasts.clear();
+    //[end]
+}
+
+/// A round was cleared away (flow.rs): its last flashes, shocks and bursts go too.
+pub fn forget(world: &mut World) {
+    sweep(world);
+    let Some(mut fx) = world.get_resource_mut::<Fx>() else { return; };
+    fx.asked.clear();
+    fx.shakes.clear();
+    fx.trauma = 0.0;
+    for lamp in &mut fx.lamps {
+        lamp.age = lamp.life;
+    }
+}
+
+impl Lamp {
+    fn left(&self) -> f32 {
+        self.power * (1.0 - self.age / self.life).max(0.0)
+    }
+}
+
+/// Everything that flies, burns and lies about.
+#[derive(Resource)]
+pub struct Fx {
+    asked: Vec<Asked>,
+    particles: Vec<Particle>,
+    chunks: Vec<Chunk>,
+    marks: Vec<Mark>,
+    /// Frames until the marks are drawn anew.
+    marks_due: u32,
+    shakes: Vec<(Vec3, f32)>,
+    trauma: f32,
+    lamps: Vec<Lamp>,
+    /// Bright flashes are only a soft light.
+    soft: bool,
+    /// How much of a lamp the ground bears before it is only white.
+    bears: f32,
+    seed: u32,
+    eye: Vec3,
+    look: Vec3,
+    /// Height of what the camera sees at a distance of one metre.
+    view: f32,
+    //[real]
+    /// Holes and burnt places for the ground: where, how big, is it a hole, its own number.
+    scars: Vec<(Vec3, f32, bool, f32)>,
+    trails: Vec<real::Trail>,
+    /// Explosions of the last seconds: where, how big, how long ago.
+    blasts: Vec<(Vec3, f32, f32)>,
+    net: smoke::Net,
+    //[end]
+    meshes: [Handle<Mesh>; 3],
+    materials: [Handle<FxMaterial>; 2],
+}
+
+impl Fx {
+    //[real]
+    /// What the ground has to show from now on (tracks.rs).
+    pub fn take_scars(&mut self) -> Vec<(Vec3, f32, bool, f32)> {
+        std::mem::take(&mut self.scars)
+    }
+
+    /// The explosions of the last seconds: where, how big, how long ago (moves.rs).
+    pub fn blasts(&self) -> &[(Vec3, f32, f32)] {
+        &self.blasts
+    }
+
+    //[end]
+    fn dice(&mut self) -> f32 {
+        self.seed = self.seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        let mixed = (self.seed ^ (self.seed >> 15)).wrapping_mul(0x2C1B_3C6D);
+        ((mixed ^ (mixed >> 14)) >> 8) as f32 / (1u32 << 24) as f32
+    }
+
+    fn between(&mut self, low: f32, high: f32) -> f32 {
+        low + (high - low) * self.dice()
+    }
+
+    fn turn(&mut self) -> f32 {
+        self.dice() * TAU
+    }
+
+    fn puff(&mut self) -> f32 {
+        PUFF + (self.dice() * PUFFS as f32).floor()
+    }
+
+    /// Any direction, most of them upwards by `up`.
+    fn somewhere(&mut self, up: f32) -> Vec3 {
+        let (turn, height) = (self.turn(), self.between(-1.0, 1.0));
+        let flat = (1.0 - height * height).sqrt();
+        (Vec3::new(turn.cos() * flat, height, turn.sin() * flat) + Vec3::Y * up).normalize_or(Vec3::Y)
+    }
+
+    fn sideways(&mut self) -> Vec3 {
+        let turn = self.turn();
+        Vec3::new(turn.cos(), 0.0, turn.sin())
+    }
+
+    /// Fewer pieces for what is small on the screen or when a lot is going on already.
+    fn many(&self, wanted: usize, place: Vec3, size: f32) -> usize {
+        let part = size * 6.0 / (place.distance(self.eye).max(1.0) * self.view.max(0.05));
+        let detail = part.clamp(0.0, 1.0).powf(0.6).clamp(0.35, 1.0);
+        let room = 1.0 - self.particles.len() as f32 / MAX_PARTICLES as f32;
+        let crowd = (room * 1.8).clamp(0.25, 1.0);
+        ((wanted as f32 * detail * crowd).round() as usize).max(1)
+    }
+
+    fn add(&mut self, mut particle: Particle) {
+        if self.soft && particle.layer == FLASH {
+            particle.color *= Vec4::new(CALM, CALM, CALM, 1.0);
+        }
+        if self.particles.len() < MAX_PARTICLES {
+            self.particles.push(particle);
+            return;
+        }
+        // The one that is nearest to its end makes room.
+        let mut oldest = (0, -1.0);
+        for _ in 0..8 {
+            let at = ((self.dice() * MAX_PARTICLES as f32) as usize).min(MAX_PARTICLES - 1);
+            let age = self.particles[at].age / self.particles[at].life;
+            if age > oldest.1 {
+                oldest = (at, age);
+            }
+        }
+        self.particles[oldest.0] = particle;
+    }
+
+    fn add_mark(&mut self, place: Vec3, size: f32, layer: f32, color: Vec4) {
+        let angle = self.turn();
+        // One spot does not get darker and darker: the older mark goes.
+        self.marks.retain(|old| old.layer != layer
+            || old.place.distance(place) > old.size.min(size) * 0.45);
+        if self.marks.len() >= MAX_MARKS {
+            self.marks.remove(0);
+        }
+        self.marks.push(Mark { place, size, angle, layer, color, age: 0.0 });
+        self.marks_due = 0;
+    }
+
+    fn add_lamp(&mut self, place: Vec3, color: Color, power: f32, life: f32, flickers: bool) {
+        let power = if self.soft { power * CALM } else { power } * self.bears;
+        let weakest = self.lamps.iter_mut().min_by(|a, b| a.left().total_cmp(&b.left()));
+        if let Some(lamp) = weakest.filter(|lamp| lamp.left() <= power) {
+            *lamp = Lamp { entity: lamp.entity, place, color, power, age: 0.0, life, flickers };
+        }
+    }
+}
+
+const CENTRE: MeshVertexAttribute =
+    MeshVertexAttribute::new("DexFxCentre", 706_190_001, VertexFormat::Float32x4);
+const WAY: MeshVertexAttribute =
+    MeshVertexAttribute::new("DexFxWay", 706_190_002, VertexFormat::Float32x4);
+const PAINT: MeshVertexAttribute =
+    MeshVertexAttribute::new("DexFxPaint", 706_190_003, VertexFormat::Float32x4);
+const STATE: MeshVertexAttribute =
+    MeshVertexAttribute::new("DexFxState", 706_190_004, VertexFormat::Float32x4);
+const CORNER: MeshVertexAttribute =
+    MeshVertexAttribute::new("DexFxCorner", 706_190_005, VertexFormat::Float32x4);
+
+/// Light from all around, as the shader needs it.
+#[derive(ShaderType, Clone, Copy, PartialEq, Default, Debug)]
+pub struct FxLight {
+    pub above: Vec4,
+    pub below: Vec4,
+    /// x = how far marks are pulled towards the camera
+    pub more: Vec4,
+}
+
+#[derive(Asset, TypePath, AsBindGroup, Clone)]
+pub struct FxMaterial {
+    #[uniform(0)]
+    light: FxLight,
+    #[texture(1, dimension = "2d_array")]
+    #[sampler(2)]
+    pictures: Handle<Image>,
+    order: f32,
+    //[real]
+    #[texture(3, dimension = "2d_array")]
+    #[sampler(4)]
+    shapes: Option<Handle<Image>>,
+    #[texture(5, dimension = "2d_array")]
+    burning: Option<Handle<Image>>,
+    #[uniform(6)]
+    cuts: real::Cuts,
+    #[uniform(7)]
+    lamps: real::Lamps,
+    //[end]
+}
+
+const FX_SHADER: Handle<Shader> = bevy::asset::uuid_handle!("5be3a1a2-6f64-4c8e-9d0e-3e0c0f6a7101");
+
+impl Material for FxMaterial {
+    fn vertex_shader() -> ShaderRef {
+        FX_SHADER.into()
+    }
+
+    fn fragment_shader() -> ShaderRef {
+        FX_SHADER.into()
+    }
+
+    fn alpha_mode(&self) -> AlphaMode {
+        // Smoke hides what is behind it and fire only adds light: with premultiplied colours
+        // both fit into one draw call.
+        AlphaMode::Premultiplied
+    }
+
+    fn depth_bias(&self) -> f32 {
+        self.order
+    }
+
+    fn enable_prepass() -> bool {
+        false
+    }
+
+    fn enable_shadows() -> bool {
+        false
+    }
+
+    fn specialize(_: &MaterialPipeline, descriptor: &mut RenderPipelineDescriptor,
+//[plain]
+                  layout: &MeshVertexBufferLayoutRef, _: MaterialPipelineKey<Self>)
+                  -> Result<(), SpecializedMeshPipelineError> {
+//[real]
+                  layout: &MeshVertexBufferLayoutRef, key: MaterialPipelineKey<Self>)
+                  -> Result<(), SpecializedMeshPipelineError> {
+        if key.mesh_key.contains(bevy::pbr::MeshPipelineKey::TEMPORAL_JITTER) {
+            crate::look::steady::says_so(descriptor);
+        }
+//[end]
+        descriptor.vertex.buffers = vec![layout.0.get_layout(&[
+            CENTRE.at_shader_location(0), WAY.at_shader_location(1), PAINT.at_shader_location(2),
+            STATE.at_shader_location(3), CORNER.at_shader_location(4),
+        ])?];
+        descriptor.primitive.cull_mode = None;
+        Ok(())
+    }
+}
+
+const FX_WESL: &str = r#"
+import bevy_pbr::render::mesh_view_bindings::{view, lights};
+import bevy_pbr::render::view_transformations::position_world_to_clip;
+@if(DISTANCE_FOG)
+import bevy_pbr::render::mesh_view_bindings::fog;
+
+struct Light { above: vec4<f32>, below: vec4<f32>, more: vec4<f32> }
+
+@group(constants::MATERIAL_BIND_GROUP) @binding(0) var<uniform> light: Light;
+@group(constants::MATERIAL_BIND_GROUP) @binding(1) var pictures: texture_2d_array<f32>;
+@group(constants::MATERIAL_BIND_GROUP) @binding(2) var picture_sampler: sampler;
+
+struct Given {
+    @location(0) centre: vec4<f32>, // place, size
+    @location(1) way: vec4<f32>,    // direction, angle; y = the floor for those that face us
+    @location(2) paint: vec4<f32>,  // colour, how solid
+    @location(3) state: vec4<f32>,  // picture, next picture, heat, how far dissolved
+    @location(4) corner: vec4<f32>, // corner, how it is painted, how it stands
+}
+
+struct Passed {
+    @builtin(position) position: vec4<f32>,
+    @location(0) world: vec3<f32>,
+    @location(1) uv: vec2<f32>,
+    @location(2) paint: vec4<f32>,
+    @location(3) state: vec4<f32>,
+    @location(4) right: vec3<f32>,
+    @location(5) up: vec3<f32>,
+    @location(6) @interpolate(flat) kind: vec4<f32>, // painted, stands, floor, size
+}
+
+@vertex
+fn vertex(in: Given) -> Passed {
+    var out: Passed;
+    let eye = view.world_position;
+    let size = in.centre.w;
+    var right = view.world_from_view[0].xyz;
+    var up = view.world_from_view[1].xyz;
+    let stands = in.corner.w;
+    var long = 1.0;
+    let corner = in.corner.xy;
+    if stands < 0.5 {
+        let turned = vec2(cos(in.way.w), sin(in.way.w));
+        let old = right;
+        right = old * turned.x + up * turned.y;
+        up = up * turned.x - old * turned.y;
+    } else if stands < 1.5 {
+        long = max(length(in.way.xyz), 1e-4);
+        up = in.way.xyz / long;
+        let side = cross(up, in.centre.xyz - eye);
+        right = side / max(length(side), 1e-4);
+    } else if stands < 2.5 {
+        right = vec3(cos(in.way.w), 0.0, sin(in.way.w));
+        up = vec3(right.z, 0.0, -right.x);
+    } else {
+        // Upright, but seen from high above a flame still has some height.
+        let back = view.world_from_view[2].xyz;
+        let lean = abs(back.y);
+        up = normalize(mix(vec3(0.0, 1.0, 0.0), up, lean * 0.7));
+        right = view.world_from_view[0].xyz;
+    }
+    let world = in.centre.xyz + (right * corner.x + up * corner.y * long) * size;
+    out.world = world;
+    out.position = position_world_to_clip(world);
+    var pull = light.more.x;
+    if in.corner.z > 0.5 && in.corner.z < 1.5 && stands < 0.5 {
+        pull = min(size * 1.1, distance(eye, world) * 0.5);
+    }
+    if pull > 0.0 {
+        // Marks lie a little in front of what they lie on, and light stands in front of the
+        // ground that would cut it in half, without moving on the screen.
+        let nearer = position_world_to_clip(world + normalize(eye - world) * pull);
+        out.position = vec4(out.position.xy / out.position.w * nearer.w, nearer.z, nearer.w);
+    }
+    out.uv = vec2(corner.x * 0.5 + 0.5, 0.5 - corner.y * 0.5);
+    out.paint = in.paint;
+    out.state = in.state;
+    out.right = right;
+    out.up = up;
+    out.kind = vec4(in.corner.z, stands, in.way.y, size);
+    // What the camera flies through does not fill the picture. Lying things may be near.
+    if stands < 0.5 || stands > 2.5 {
+        let away = distance(eye, in.centre.xyz);
+        out.paint.a *= smoothstep(0.55, 1.5, away / max(size, 0.2));
+        if in.corner.z < 0.5 {
+            // One ball of smoke right before the eye is a veil, twenty of them are a wall.
+            out.paint.a *= mix(0.30, 1.0, smoothstep(1.4, 5.0, away / max(size, 0.2)));
+        }
+    }
+    return out;
+}
+
+/// The colour of heat: ember, orange, yellow, white. Brighter than paper, but not so bright
+/// that the picture washes it out to pink.
+fn glowing(heat: f32) -> vec3<f32> {
+    var color = mix(vec3(0.85, 0.09, 0.01), vec3(1.55, 0.52, 0.05), smoothstep(0.08, 0.42, heat));
+    color = mix(color, vec3(3.0, 1.75, 0.38), smoothstep(0.40, 0.88, heat));
+    return mix(color, vec3(5.5, 4.2, 2.1), smoothstep(0.88, 1.25, heat));
+}
+
+@fragment
+fn fragment(in: Passed) -> @location(0) vec4<f32> {
+    let layer = in.state.x + 0.002;
+    let picture = mix(textureSample(pictures, picture_sampler, in.uv, i32(layer)),
+                      textureSample(pictures, picture_sampler, in.uv, i32(in.state.y + 0.002)),
+                      fract(layer));
+    var solid = in.paint.a;
+    let painted = in.kind.x;
+    if (in.kind.y < 0.5 && (painted < 0.5 || painted > 1.5)) || in.kind.y > 2.5 {
+        // It goes softly into the ground instead of being cut off by it.
+        solid *= smoothstep(-0.02, 0.45 * min(in.kind.w, 4.0), in.world.y - in.kind.z);
+    } else if in.kind.y < 0.5 {
+        // Light stands in front of the ground, but only by so much (see `pull` above). Where the ground
+        // comes through it has to be gone, or it ends there in a line as straight as a ruler.
+        let eye = view.world_position;
+        let away = distance(eye, in.world);
+        let nearer = min(in.kind.w * 1.1, away * 0.5);
+        let cut = in.kind.z - (eye.y - in.world.y) / max(away, 0.01) * nearer;
+        solid *= smoothstep(0.0, 0.55 * in.kind.w, in.world.y - cut);
+    }
+    var color = vec3(0.0);
+    var cover = 0.0;
+    let sun_way = lights.directional_lights[0].direction_to_light;
+    let sunlight = lights.directional_lights[0].color.rgb * view.exposure / 3.14159;
+    if painted < 0.5 {
+        let flat_part = picture.rg * 2.0 - 1.0;
+        let front = sqrt(max(0.04, 1.0 - dot(flat_part, flat_part)));
+        let back = view.world_from_view[2].xyz;
+        let normal = normalize(in.right * flat_part.x + in.up * flat_part.y + back * front);
+        let thick = picture.b;
+        let gone = in.state.w;
+        // Thin dust has no edge; only thick smoke is a ball.
+        let edge = mix(smoothstep(0.0, 0.85, thick), 1.0, in.paint.a);
+        cover = picture.a * smoothstep(gone - 0.08, gone + 0.30, thick + 0.04) * solid * edge;
+        let shine = clamp((dot(normal, sun_way) + 0.45) / 1.45, 0.0, 1.0);
+        let through = pow(clamp(dot(-back, sun_way), 0.0, 1.0), 4.0) * (1.0 - thick) * 0.6;
+        let around = mix(light.below.rgb, light.above.rgb, normal.y * 0.5 + 0.5);
+        let deep = 0.55 + 0.45 * thick;
+        color = in.paint.rgb * (sunlight * (shine * shine + through) + around * deep) * cover;
+        let heat = in.state.z * 1.45 - (1.0 - thick) * 0.62 - (normal.y * 0.5 + 0.5) * 0.10;
+        color += glowing(heat) * cover * smoothstep(0.0, 0.10, heat);
+    } else if painted < 1.5 {
+        color = in.paint.rgb * picture.a * solid;
+    } else if painted < 2.5 {
+        cover = picture.a * solid;
+        let around = mix(light.below.rgb, light.above.rgb, 0.8);
+        let shine = clamp(abs(sun_way.y), 0.25, 1.0);
+        color = in.paint.rgb * picture.rgb * (sunlight * shine + around) * cover;
+    } else {
+        let shape = smoothstep(in.state.w, in.state.w + 0.45, picture.a);
+        let hot = clamp(picture.r * 1.15 - 0.10, 0.0, 1.0);
+        let fire = mix(vec3(1.7, 0.36, 0.03), vec3(3.8, 2.3, 0.50), hot * hot);
+        color = fire * in.paint.rgb * shape * solid;
+        cover = shape * solid * 0.55;
+    }
+@if(DISTANCE_FOG) {
+    let away = distance(in.world, view.world_position);
+    let hidden = clamp((away - fog.be.x) / max(fog.be.y - fog.be.x, 0.01), 0.0, 1.0) * fog.base_color.a;
+    color = mix(color, fog.base_color.rgb * cover, hidden);
+}
+    return vec4(color, cover);
+}
+"#;
+
+fn empty_mesh() -> Mesh {
+    let mut mesh = Mesh::new(PrimitiveTopology::TriangleList, RenderAssetUsages::default());
+    fill(&mut mesh, Quads::default());
+    mesh
+}
+
+fn prepare(
+    mut commands: Commands,
+    server: Res<AssetServer>,
+    mut assets: ResMut<DexAssets>,
+    mut shaders: ResMut<Assets<Shader>>,
+    mut meshes: ResMut<Assets<Mesh>>,
+    mut materials: ResMut<Assets<FxMaterial>>,
+//[plain]
+    mut plain: ResMut<Assets<StandardMaterial>>,
+//[real]
+    mut plain: ResMut<Assets<crate::look::steady::Little>>,
+//[end]
+) {
+    //[plain]
+    let _ = shaders.insert(FX_SHADER.id(), Shader::from_wesl(FX_WESL, "embedded://dex/fx.wesl"));
+    //[real]
+    let _ = shaders.insert(FX_SHADER.id(), Shader::from_wesl(real::shader(FX_WESL), "embedded://dex/fx.wesl"));
+    let [shapes, burning] = real::films(&server);
+    for film in [&shapes, &burning].into_iter().flatten() {
+        assets.wait_for(film.clone().untyped());
+    }
+    //[end]
+    let pictures = effect_pictures(&server);
+    assets.wait_for(pictures.clone().untyped());
+    let flying = materials.add(FxMaterial {
+        light: FxLight::default(), pictures: pictures.clone(), order: 40_000.0,
+        //[real]
+        shapes: shapes.clone(), burning: burning.clone(), cuts: real::cuts(), lamps: real::Lamps::default(),
+        //[end]
+    });
+    let lying = materials.add(FxMaterial {
+        light: FxLight { more: Vec4::new(MARK_LIFT, 0.0, 0.0, 0.0), ..default() },
+        pictures, order: -90_000.0,
+        //[real]
+        shapes, burning, cuts: real::cuts(), lamps: real::Lamps::default(),
+        //[end]
+    });
+    let handles = [meshes.add(empty_mesh()), meshes.add(empty_mesh()), meshes.add(chunk_mesh(&[]))];
+    for (mesh, material) in [(&handles[0], &flying), (&handles[1], &lying)] {
+        commands.spawn((Mesh3d(mesh.clone()), MeshMaterial3d(material.clone()), NoFrustumCulling,
+                        NotShadowCaster, NotShadowReceiver));
+    }
+//[plain]
+    let stone = plain.add(StandardMaterial { perceptual_roughness: 0.95, reflectance: 0.1, ..default() });
+//[real]
+    let stone = plain.add(crate::look::steady::little(
+        StandardMaterial { perceptual_roughness: 0.95, reflectance: 0.1, ..default() }, Vec4::ZERO));
+//[end]
+    commands.spawn((Mesh3d(handles[2].clone()), MeshMaterial3d(stone), NoFrustumCulling, NotShadowCaster));
+    let lamps = (0..MAX_LIGHTS)
+        .map(|_| Lamp {
+            entity: commands.spawn((PointLight { intensity: 0.0, ..default() }, Transform::default(),
+                                    Visibility::Hidden)).id(),
+            place: Vec3::ZERO, color: Color::WHITE, power: 0.0, age: 1.0, life: 1.0, flickers: false,
+        })
+        .collect();
+    commands.insert_resource(Fx {
+        asked: Vec::new(), particles: Vec::new(), chunks: Vec::new(), marks: Vec::new(),
+        marks_due: 0, shakes: Vec::new(), trauma: 0.0, lamps, soft: false, bears: 1.0, seed: 20_231, eye: Vec3::ZERO,
+        look: Vec3::NEG_Z, view: 0.8, meshes: handles, materials: [flying, lying],
+        //[real]
+        scars: Vec::new(),
+        trails: Vec::new(),
+        blasts: Vec::new(),
+        net: smoke::Net::empty(),
+        //[end]
+    });
+}
+
+/// The strip of effect pictures as one picture with many layers.
+pub fn effect_pictures(server: &AssetServer) -> Handle<Image> {
+    server.load_builder()
+        .with_settings(|settings: &mut ImageLoaderSettings| {
+            settings.is_srgb = false;
+            settings.array_layout = Some(ImageArrayLayout::RowCount { rows: LAYERS });
+            settings.sampler = ImageSampler::Descriptor(ImageSamplerDescriptor {
+                address_mode_u: ImageAddressMode::ClampToEdge,
+                address_mode_v: ImageAddressMode::ClampToEdge,
+                ..ImageSamplerDescriptor::linear()
+            });
+        })
+        .load(PICTURES)
+}
+
+// ---------------------------------------------------------------------------
+// Bursts
+// ---------------------------------------------------------------------------
+
+fn start_bursts(
+    mut fx: ResMut<Fx>,
+    air: Res<DexAir>,
+    feel: Res<DexFeel>,
+    calm: Res<DexCalm>,
+    cameras: Query<(&Camera, &GlobalTransform, &Projection), With<Camera3d>>,
+    //[real]
+    models: Query<(&DexModelIndex, &GlobalTransform)>,
+    //[end]
+) {
+    if let Some((_, place, lens)) = cameras.iter()
+        .filter(|(camera, ..)| camera.is_active)
+        .max_by_key(|(camera, ..)| camera.order)
+    {
+        fx.eye = place.translation();
+        fx.look = place.forward().into();
+        fx.view = match lens {
+            Projection::Perspective(lens) => 2.0 * (lens.fov / 2.0).tan(),
+            _ => 0.8,
+        };
+    }
+    (fx.soft, fx.bears) = (!calm.flashes, bears(&air));
+    if !calm.blood && wash(&mut fx.marks) {
+        fx.marks_due = 0;
+    }
+    for asked in std::mem::take(&mut fx.asked) {
+        let floor = ground_height(asked.place, &air);
+        //[real]
+        let asked = real::what_bursts(asked, floor, &models);
+        //[end]
+        make(&mut fx, &air, &DexFeel { blood: feel.blood && calm.blood, ..*feel }, asked, floor);
+    }
+}
+
+/// Snow and pale sand throw back many times as much of a lamp as earth does. With the same lamps a
+/// blast there was one white spot without fire in it.
+fn bears(air: &DexAir) -> f32 {
+    let white = if air.is_snowy() { 0.75 } else { air.tone.dot(Vec3::new(0.2126, 0.7152, 0.0722)) };
+    (0.24 / white.max(0.01)).clamp(0.3, 1.0)
+}
+
+fn grey(value: f32, solid: f32) -> Vec4 {
+    Vec4::new(value, value * 0.985, value * 0.96, solid)
+}
+
+fn make(fx: &mut Fx, air: &DexAir, feel: &DexFeel, asked: Asked, floor: f32) {
+    //[real]
+    if real::make(fx, air, &asked, floor) {
+        return;
+    }
+    //[end]
+    let Asked { kind, place, direction, size } = asked;
+    // Bursts at the feet of something stand on the ground, those in the air do not.
+    let low = place.y - floor < size * 0.9;
+    let ground = Vec3::new(place.x, floor, place.z);
+    let earth = air.dust();
+    let quick = size.sqrt();
+    match kind {
+        "explosion" => explosion(fx, place, floor, size, low, earth),
+        "fire" => {
+            for _ in 0..fx.many(7, place, size) {
+                flame(fx, place, floor, size);
+            }
+            let up = Vec3::Y * size * 0.3;
+            smoke(fx, place + up, floor, size * 0.7, 5, 0.05, 0.75);
+            sparks(fx, place + up, Vec3::Y, size * 0.7, 10, floor);
+            fx.add_lamp(place + Vec3::Y * size * 0.5, Color::srgb(1.0, 0.55, 0.2),
+                        size * size * 90_000.0, 0.9, true);
+        }
+        "smoke" => smoke(fx, place, floor, size, 12, 0.10, 0.8),
+        "dust" => dust(fx, place, floor, size, 12, earth, 0.55),
+        "poof" => {
+            dust(fx, place, floor, size, 14, Vec3::splat(0.85), 0.8);
+            ring(fx, place, size * 0.65, Vec3::splat(0.5), 0.3, false);
+        }
+        "sparks" => {
+            sparks(fx, place, direction, size, 26, floor);
+            let angle = fx.turn();
+            fx.add(Particle { place, life: 0.09, from_size: size * 0.30, to_size: size * 0.42, angle,
+                              layer: FLASH, paint: GLOW, color: Vec4::new(5.0, 3.4, 1.6, 1.0),
+                              arrive: 0.0, ..default() });
+            smoke(fx, place, floor, size * 0.35, 3, 0.22, 0.35);
+            fx.add_lamp(place, Color::srgb(1.0, 0.75, 0.45), size * size * 60_000.0, 0.12, false);
+        }
+        "muzzle" => muzzle(fx, place, floor, size, direction, low, earth),
+        "splash" => splash(fx, place, floor, size, direction),
+        "magic" => magic(fx, place, floor, size, Vec3::new(0.45, 0.30, 1.0), low),
+        "heal" => magic(fx, place, floor, size, Vec3::new(0.30, 1.0, 0.42), low),
+        "pickup" => {
+            ring(fx, place, size * 0.55, Vec3::new(2.2, 1.6, 0.5), 0.35, false);
+            for _ in 0..fx.many(14, place, size) {
+                let way = fx.somewhere(0.7);
+                let speed = way * fx.between(1.0, 2.6) * size;
+                let (life, big, angle) = (fx.between(0.4, 0.8), fx.between(0.06, 0.14) * size, fx.turn());
+                fx.add(Particle { place: place + way * size * 0.2, speed, life, from_size: big,
+                                  to_size: big * 0.3, angle, turn: 3.0, layer: SPARKLE, paint: GLOW,
+                                  color: Vec4::new(4.5, 3.4, 1.1, 1.0), drag: 2.5, lift: 0.4, ..default() });
+            }
+            fx.add_lamp(place, Color::srgb(1.0, 0.85, 0.45), size * size * 40_000.0, 0.3, false);
+        }
+        "leaves" => leaves(fx, place, floor, size, 26),
+        kind if spells::make(fx, kind, place, floor, size, low) => {}
+        "wood" => {
+            chunks(fx, place, floor, size, 16, Vec3::new(0.23, 0.13, 0.065), 3.2, direction);
+            dust(fx, place, floor, size * 0.8, 8, Vec3::new(0.46, 0.36, 0.25), 0.5);
+        }
+        "debris" => {
+            chunks(fx, place, floor, size, 20, Vec3::new(0.30, 0.28, 0.26), 1.3, direction);
+            dust(fx, place, floor, size, 14, earth.lerp(Vec3::new(0.48, 0.45, 0.41), 0.5), 0.75);
+            if low && size > 3.0 {
+                fx.add_mark(ground, size * 0.6, CRACK, Vec4::new(0.012, 0.011, 0.010, 0.8));
+            }
+        }
+        "snow" => {
+            dust(fx, place, floor, size, 12, Vec3::new(0.86, 0.90, 0.96), 0.8);
+            for _ in 0..fx.many(22, place, size) {
+                let speed = fx.somewhere(0.9) * fx.between(1.5, 4.0) * quick + direction * 3.0;
+                let (life, big) = (fx.between(0.5, 1.1), fx.between(0.02, 0.05) * size);
+                fx.add(Particle { place, speed, life, from_size: big, to_size: big * 0.6, layer: SOFT,
+                                  paint: FLAT, color: Vec4::new(0.9, 0.93, 1.0, 1.0), drag: 1.2,
+                                  lift: -6.0, floor, ..default() });
+            }
+        }
+        "blood" if feel.blood => {
+            for _ in 0..fx.many(20, place, size) {
+                let speed = (fx.somewhere(0.5) + direction * 1.3) * fx.between(1.0, 3.4) * quick;
+                let (life, big) = (fx.between(0.35, 0.7), fx.between(0.02, 0.05) * size);
+                fx.add(Particle { place, speed, life, from_size: big, to_size: big * 0.5, layer: DROP,
+                                  paint: FLAT, stands: ALONG, long: 2.4,
+                                  color: Vec4::new(0.20, 0.006, 0.006, 1.0), drag: 0.8, lift: -GRAVITY,
+                                  floor, ..default() });
+            }
+            puffs(fx, place, direction * size, size * 0.25, 1.6, 0.35, Vec4::new(0.22, 0.01, 0.01, 0.5),
+                  0.0, floor);
+            if low {
+                fx.add_mark(ground, size * 0.3, POOL, BLOOD);
+            }
+        }
+        _ => dust(fx, place, floor, size * 0.7, 8, earth, 0.45),
+    }
+}
+
+fn explosion(fx: &mut Fx, place: Vec3, floor: f32, size: f32, low: bool, earth: Vec3) {
+    let ground = Vec3::new(place.x, floor, place.z);
+    let middle = if low { place.max(ground + Vec3::Y * size * 0.22) } else { place };
+    let quick = size.sqrt();
+    let angle = fx.turn();
+    // The flash: one or two frames of pure light.
+    fx.add(Particle { place: middle, life: 0.13, from_size: size * 0.55, to_size: size * 0.95, angle,
+                      layer: FLASH, paint: GLOW, color: Vec4::new(14.0, 9.5, 4.5, 1.0), arrive: 0.0,
+                      leave: 0.25, floor, ..default() });
+    fx.add(Particle { place: middle, life: 0.26, from_size: size * 0.8, to_size: size * 1.4, layer: SOFT,
+                      paint: GLOW, color: Vec4::new(2.6, 1.15, 0.30, 1.0), arrive: 0.0, leave: 0.1,
+                      floor, ..default() });
+    // The ball of fire: bright, fast, and then slow dark smoke that climbs.
+    for number in 0..fx.many(22, middle, size) {
+        let way = fx.somewhere(if low { 0.75 } else { 0.1 });
+        let reach = if number % 3 != 0 { fx.between(2.6, 5.2) } else { fx.between(0.6, 2.4) };
+        let (from_size, to_size) = (fx.between(0.11, 0.18) * size, fx.between(0.22, 0.38) * size);
+        let life = fx.between(1.1, 2.2) * (0.65 + 0.22 * quick);
+        let soot = fx.between(0.045, 0.11);
+        let (angle, turn, layer) = (fx.turn(), fx.between(-0.5, 0.5), fx.puff());
+        let cooling = fx.between(1.5, 2.6) / (0.55 + 0.22 * quick);
+        fx.add(Particle {
+            place: middle + way * size * 0.10, speed: way * reach * quick * 1.15, life, from_size,
+            to_size, angle, turn, layer, color: Vec4::new(soot * 1.05, soot, soot * 0.93, 0.96),
+            heat: 1.12, cooling, drag: 3.1, lift: 1.5, drift: 0.5, arrive: 0.02, leave: 0.30, floor,
+            ..default()
+        });
+    }
+    // What stays: a column that leans with the wind.
+    for number in 0..fx.many(9, middle, size) {
+        let high = number as f32 / 9.0;
+        let speed = Vec3::Y * fx.between(0.7, 1.9) * quick * (0.6 + high) + fx.sideways() * 0.35 * quick;
+        let (from_size, to_size) = (fx.between(0.14, 0.20) * size, fx.between(0.38, 0.60) * size);
+        let life = fx.between(2.6, 4.6) * (0.55 + 0.22 * quick);
+        let soot = fx.between(0.06, 0.14);
+        let (angle, turn, layer) = (fx.turn(), fx.between(-0.25, 0.25), fx.puff());
+        fx.add(Particle {
+            place: middle + Vec3::Y * size * 0.15 * high, speed, life, from_size, to_size, angle, turn,
+            layer, color: Vec4::new(soot, soot * 0.97, soot * 0.93, 0.72), heat: 0.55, cooling: 1.9,
+            drag: 0.8, lift: 0.35, drift: 1.0, arrive: 0.25, leave: 0.22, floor, ..default()
+        });
+    }
+    sparks(fx, middle, Vec3::ZERO, size, 26, floor);
+    if low {
+        // A skirt of dust runs along the ground, earth is thrown up.
+        let around = fx.many(16, ground, size);
+        for number in 0..around {
+            let turn = number as f32 / around as f32 * TAU + fx.between(-0.2, 0.2);
+            let way = Vec3::new(turn.cos(), 0.0, turn.sin());
+            let speed = way * fx.between(4.6, 7.4) * quick + Vec3::Y * fx.between(0.1, 0.6);
+            let puff = fx.between(0.09, 0.14) * size;
+            let life = fx.between(0.9, 1.7) * (0.7 + 0.15 * quick);
+            puffs(fx, ground + way * size * 0.25 + Vec3::Y * puff * 0.7, speed, puff, 2.5, life,
+                  earth.extend(0.62), 0.10, floor);
+        }
+        chunks(fx, middle, floor, size, 16, earth * 0.45, 1.3, Vec3::ZERO);
+        fx.add_mark(ground, size * 0.62, SCORCH, Vec4::new(0.006, 0.005, 0.004, 0.88));
+        if size > 5.0 {
+            fx.add_mark(ground, size * 0.55, CRACK, Vec4::new(0.004, 0.004, 0.004, 0.85));
+        }
+        fx.add(Particle { place: ground + Vec3::Y * 0.12, life: 0.30, from_size: size * 0.3,
+                          to_size: size * 1.5, layer: RING, paint: GLOW, stands: LYING,
+                          color: Vec4::new(1.1, 0.72, 0.40, 0.55), arrive: 0.0, leave: 0.05, ..default() });
+    } else {
+        chunks(fx, middle, floor, size, 8, Vec3::splat(0.06), 2.0, Vec3::ZERO);
+    }
+    fx.add_lamp(middle + Vec3::Y * size * 0.25, Color::srgb(1.0, 0.62, 0.28), size * size * 420_000.0,
+                0.35 + 0.08 * quick, false);
+    fx.shakes.push((place, size * 2.2));
+}
+
+fn muzzle(fx: &mut Fx, place: Vec3, floor: f32, size: f32, direction: Vec3, low: bool, earth: Vec3) {
+    let way = if direction == Vec3::ZERO { Vec3::Y } else { direction };
+    let angle = fx.turn();
+    fx.add(Particle { place: place + way * size * 0.2, life: 0.055, from_size: size * 0.30,
+                      to_size: size * 0.42, angle, layer: FLASH, paint: GLOW,
+                      color: Vec4::new(9.0, 5.6, 2.2, 1.0), arrive: 0.0, leave: 0.6, ..default() });
+    fx.add(Particle { place: place + way * size * 0.45, speed: way * 0.01, life: 0.06,
+                      from_size: size * 0.17, to_size: size * 0.22, layer: SOFT, paint: GLOW, stands: ALONG,
+                      long: 2.6, color: Vec4::new(8.0, 4.0, 1.2, 1.0), arrive: 0.0, leave: 0.6,
+                      ..default() });
+    for _ in 0..fx.many(5, place, size) {
+        let speed = way * fx.between(1.0, 5.0) * size + fx.somewhere(0.3) * size * 0.4;
+        let puff = fx.between(0.12, 0.20) * size;
+        puffs(fx, place + way * size * 0.3, speed, puff, 2.4, 0.9, grey(0.42, 0.45), 0.12, floor);
+    }
+    if low && size > 1.2 {
+        dust(fx, Vec3::new(place.x, floor, place.z), floor, size * 0.8, 6, earth, 0.4);
+    }
+    fx.add_lamp(place + way * size * 0.5, Color::srgb(1.0, 0.72, 0.38), size * size * 160_000.0, 0.09, false);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn puffs(fx: &mut Fx, place: Vec3, speed: Vec3, size: f32, grows: f32, life: f32, color: Vec4, heat: f32,
+         floor: f32) {
+    let (angle, turn, layer) = (fx.turn(), fx.between(-0.6, 0.6), fx.puff());
+    fx.add(Particle { place, speed, life, from_size: size, to_size: size * grows, angle, turn, layer, color,
+                      heat, drag: 3.2, lift: 0.25, drift: 0.7, arrive: 0.04, leave: 0.12, floor, ..default() });
+}
+
+fn smoke(fx: &mut Fx, place: Vec3, floor: f32, size: f32, wanted: usize, shade: f32, solid: f32) {
+    let quick = size.sqrt();
+    for _ in 0..fx.many(wanted, place, size) {
+        let speed = fx.somewhere(1.2) * fx.between(0.5, 1.5) * quick;
+        let (from_size, to_size) = (fx.between(0.10, 0.16) * size, fx.between(0.26, 0.40) * size);
+        let life = fx.between(1.6, 3.2) * (0.6 + 0.25 * quick);
+        let tone = shade * fx.between(0.7, 1.35);
+        let (angle, turn, layer) = (fx.turn(), fx.between(-0.3, 0.3), fx.puff());
+        let start = place + fx.somewhere(0.0) * size * 0.12;
+        fx.add(Particle { place: start, speed, life, from_size, to_size, angle, turn, layer,
+                          color: grey(tone, solid), drag: 1.0, lift: 0.55, drift: 1.0, arrive: 0.15,
+                          leave: 0.2, floor, ..default() });
+    }
+}
+
+fn dust(fx: &mut Fx, place: Vec3, floor: f32, size: f32, wanted: usize, color: Vec3, solid: f32) {
+    let quick = size.sqrt();
+    for _ in 0..fx.many(wanted, place, size) {
+        let way = fx.sideways();
+        let speed = way * fx.between(0.6, 2.4) * quick + Vec3::Y * fx.between(0.2, 1.1) * quick;
+        let puff = fx.between(0.09, 0.16) * size;
+        let tone = fx.between(0.82, 1.12);
+        let life = fx.between(0.8, 1.8) * (0.7 + 0.2 * quick);
+        let start = place + way * size * 0.18 + Vec3::Y * puff * 0.5;
+        puffs(fx, start, speed, puff, 2.3, life, (color * tone).extend(solid), 0.0, floor);
+    }
+}
+
+fn sparks(fx: &mut Fx, place: Vec3, direction: Vec3, size: f32, wanted: usize, floor: f32) {
+    let quick = size.sqrt();
+    for _ in 0..fx.many(wanted, place, size) {
+        let way = if direction == Vec3::ZERO {
+            fx.somewhere(0.45)
+        } else {
+            (direction + fx.somewhere(0.2) * 0.75).normalize_or(direction)
+        };
+        let speed = way * fx.between(3.0, 9.5) * quick;
+        let life = fx.between(0.25, 0.95) * (0.75 + 0.15 * quick);
+        let big = fx.between(0.012, 0.026) * quick * 1.4;
+        fx.add(Particle { place, speed, life, from_size: big, to_size: big * 0.4, layer: STREAK, paint: GLOW,
+                          stands: ALONG, long: 6.0, color: Vec4::new(9.0, 4.6, 1.3, 1.0), drag: 0.9,
+                          lift: -GRAVITY, arrive: 0.0, leave: 0.55, floor, bounce: 0.35, ..default() });
+    }
+}
+
+fn flame(fx: &mut Fx, place: Vec3, floor: f32, size: f32) {
+    let start = place + fx.sideways() * size * fx.between(0.0, 0.26);
+    let (big, life) = (fx.between(0.30, 0.42) * size, fx.between(0.7, 1.15));
+    let speed = Vec3::Y * fx.between(0.15, 0.5) * size.sqrt();
+    let first = (fx.dice() * FLAMES).floor();
+    fx.add(Particle { place: start + Vec3::Y * big * 0.75, speed, life, from_size: big, to_size: big * 1.15,
+                      angle: first, layer: FLAME, paint: BLAZE, stands: UPRIGHT, drag: 0.5, lift: 0.4,
+                      drift: 0.3, arrive: 0.16, leave: 0.45, floor: floor - big, ..default() });
+}
+
+fn splash(fx: &mut Fx, place: Vec3, floor: f32, size: f32, direction: Vec3) {
+    let surface = Vec3::new(place.x, place.y.max(floor), place.z);
+    let quick = size.sqrt();
+    for _ in 0..fx.many(3, place, size) {
+        let life = fx.between(0.35, 0.55) * quick.max(0.7);
+        fx.add(Particle { place: surface + Vec3::Y * size * 0.30, life, from_size: size * 0.18,
+                          to_size: size * 0.36, layer: CROWN, paint: FLAT, stands: UPRIGHT,
+                          color: Vec4::new(0.72, 0.82, 0.88, 0.75), leave: 0.25, ..default() });
+    }
+    for _ in 0..fx.many(26, place, size) {
+        let way = (fx.somewhere(1.6) + direction * 0.8).normalize_or(Vec3::Y);
+        let speed = way * fx.between(1.8, 4.6) * quick;
+        let (life, big) = (fx.between(0.4, 0.95), fx.between(0.016, 0.042) * quick * 1.3);
+        fx.add(Particle { place: surface, speed, life, from_size: big, to_size: big * 0.7, layer: DROP,
+                          paint: FLAT, stands: ALONG, long: 2.8, color: Vec4::new(0.8, 0.9, 0.96, 0.9),
+                          drag: 0.6, lift: -GRAVITY, floor: surface.y - 0.02, ..default() });
+    }
+    for number in 0..2 {
+        let wide = 0.55 + 0.25 * number as f32;
+        fx.add(Particle { place: surface + Vec3::Y * 0.04, life: 0.8 + number as f32 * 0.35,
+                          from_size: size * 0.1, to_size: size * wide, layer: RING, paint: FLAT,
+                          stands: LYING, color: Vec4::new(0.85, 0.92, 0.96, 0.55), leave: 0.1, ..default() });
+    }
+    for _ in 0..fx.many(4, place, size) {
+        let speed = Vec3::Y * fx.between(0.6, 1.6) * quick + fx.sideways() * 0.6;
+        puffs(fx, surface + Vec3::Y * size * 0.15, speed, size * 0.13, 2.2, 0.7,
+              Vec4::new(0.82, 0.88, 0.92, 0.35), 0.0, surface.y);
+    }
+}
+
+fn ring(fx: &mut Fx, place: Vec3, size: f32, color: Vec3, life: f32, lies: bool) {
+    fx.add(Particle { place, life, from_size: size * 0.2, to_size: size, layer: RING, paint: GLOW,
+                      stands: if lies { LYING } else { FACING }, color: color.extend(1.0), arrive: 0.0,
+                      leave: 0.1, ..default() });
+}
+
+fn magic(fx: &mut Fx, place: Vec3, floor: f32, size: f32, color: Vec3, low: bool) {
+    let bright = color * 3.2;
+    if low {
+        let ground = Vec3::new(place.x, floor + 0.06, place.z);
+        fx.add(Particle { place: ground, life: 1.1, from_size: size * 0.35, to_size: size * 0.6, turn: 0.9,
+                          layer: RUNE, paint: GLOW, stands: LYING, color: (color * 2.4).extend(1.0),
+                          arrive: 0.12, leave: 0.5, ..default() });
+        ring(fx, ground, size * 0.8, bright * 0.7, 0.5, true);
+    }
+    fx.add(Particle { place, life: 0.35, from_size: size * 0.3, to_size: size * 0.6, layer: SOFT, paint: GLOW,
+                      color: (color * 1.5).extend(1.0), leave: 0.1, ..default() });
+    for _ in 0..fx.many(26, place, size) {
+        let way = fx.sideways();
+        let start = place + way * size * fx.between(0.12, 0.45) + Vec3::Y * size * fx.between(-0.25, 0.1);
+        let around = Vec3::new(-way.z, 0.0, way.x) * size * 0.9;
+        let speed = around + Vec3::Y * fx.between(0.5, 1.7) * size.sqrt();
+        let (life, big, angle) = (fx.between(0.6, 1.3), fx.between(0.04, 0.10) * size, fx.turn());
+        let white = fx.between(0.0, 0.5);
+        fx.add(Particle { place: start, speed, life, from_size: big, to_size: big * 0.25, angle, turn: 2.0,
+                          layer: SPARKLE, paint: GLOW,
+                          color: bright.lerp(Vec3::splat(3.6), white).extend(1.0), drag: 1.4, lift: 0.6,
+                          arrive: 0.08, floor, ..default() });
+    }
+    fx.add_lamp(place, Color::linear_rgb(color.x, color.y, color.z), size * size * 90_000.0, 0.7, false);
+}
+
+fn leaves(fx: &mut Fx, place: Vec3, floor: f32, size: f32, wanted: usize) {
+    const COLORS: [Vec3; 5] = [
+        Vec3::new(0.55, 0.20, 0.03), Vec3::new(0.62, 0.36, 0.05), Vec3::new(0.40, 0.07, 0.02),
+        Vec3::new(0.24, 0.30, 0.05), Vec3::new(0.13, 0.24, 0.04)];
+    for _ in 0..fx.many(wanted, place, size) {
+        let speed = fx.somewhere(0.6) * fx.between(0.8, 2.6) * size.sqrt();
+        let start = place + fx.somewhere(0.0) * size * 0.35;
+        let color = COLORS[(fx.dice() * 5.0) as usize % 5];
+        let (life, big) = (fx.between(1.6, 3.4), fx.between(0.06, 0.12));
+        let (angle, turn) = (fx.turn(), fx.between(-4.0, 4.0));
+        let layer = LEAF + (fx.dice() * LEAVES as f32).floor();
+        fx.add(Particle { place: start, speed, life, from_size: big, to_size: big, angle, turn, layer,
+                          paint: FLAT, color: color.extend(1.0), drag: 1.6, lift: -1.7, drift: 1.0, leave: 0.8,
+                          floor, bounce: 0.01, ..default() });
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn chunks(fx: &mut Fx, place: Vec3, floor: f32, size: f32, wanted: usize, color: Vec3, long: f32,
+          direction: Vec3) {
+    for _ in 0..fx.many(wanted, place, size) {
+        if fx.chunks.len() >= MAX_CHUNKS {
+            let at = (fx.dice() * MAX_CHUNKS as f32) as usize % MAX_CHUNKS;
+            fx.chunks.swap_remove(at);
+        }
+        let way = (fx.somewhere(0.9) + direction * 0.8).normalize_or(Vec3::Y);
+        let speed = way * fx.between(2.4, 6.6) * size.sqrt();
+        let big = (fx.between(0.018, 0.05) * size).clamp(0.02, 0.42);
+        let spin = fx.somewhere(0.0) * fx.between(3.0, 14.0);
+        let tone = fx.between(0.6, 1.3);
+        let life = fx.between(2.2, 4.5);
+        fx.chunks.push(Chunk { place: place + way * size * 0.12, speed, spin, size: big, long,
+                               turned: Quat::from_axis_angle(way, tone * 3.0), color: color * tone,
+                               age: 0.0, life, floor });
+    }
+}
+
+// ---------------------------------------------------------------------------
+// What goes on by itself
+// ---------------------------------------------------------------------------
+
+fn run_emitters(
+    time: Res<Time>,
+    mut fx: ResMut<Fx>,
+    air: Res<DexAir>,
+    mut emitters: Query<(&mut DexEmitter, &GlobalTransform, Option<&InheritedVisibility>)>,
+) {
+    let fx = &mut *fx;
+    let delta = time.delta_secs().min(0.1);
+    for (mut emitter, place, seen) in &mut emitters {
+        let (place, size) = (place.translation(), emitter.size.clamp(0.05, 40.0));
+        let kind = known_name(&emitter.name).unwrap_or("smoke");
+        let pause = match kind {
+            "fire" => 0.13,
+            "smoke" => 0.20,
+            "dust" | "snow" => 0.16,
+            "sparks" => 0.9,
+            "magic" | "heal" | "pickup" => 0.09,
+            "leaves" => 0.35,
+            _ => 0.3,
+        };
+        //[real]
+        let pause = real::pause(kind, size).unwrap_or(pause);
+        let moved = emitter.was.map_or(Vec3::ZERO, |was| place - was);
+        if kind == "smoke" && moved.length() > 1.2 {
+            emitter.due = 0.0;
+        }
+        //[end]
+        emitter.due -= delta;
+        if emitter.due > 0.0 || seen.is_some_and(|seen| !seen.get()) || !place.is_finite()
+            || place.distance(fx.eye) > 90.0 + size * 40.0
+        {
+            continue;
+        }
+        emitter.due = pause * fx.between(0.7, 1.3);
+        let floor = ground_height(place, &air);
+        if kind == "smoke" && is_steam(&emitter.name, size) {
+            steam(fx, place, floor, size);
+            continue;
+        }
+        //[real]
+        emitter.was = Some(place);
+        if real::emit(fx, &air, kind, &emitter.name, place, moved, floor, size) {
+            continue;
+        }
+        //[end]
+        match kind {
+            "fire" => {
+                flame(fx, place, floor, size);
+                if fx.dice() < 0.45 {
+                    // A campfire has thin grey smoke, a burning house black clouds.
+                    let house = ((size - 1.2) / 3.0).clamp(0.0, 1.0);
+                    column(fx, place + Vec3::Y * size * 0.8, floor, size * 0.8, 0.26 - 0.20 * house, 0.24 + 0.30 * house);
+                }
+                if fx.dice() < 0.30 {
+                    sparks(fx, place + Vec3::Y * size * 0.4, Vec3::Y, size * 0.5, 2, floor);
+                }
+                fx.add_lamp(place + Vec3::Y * size * 0.6, Color::srgb(1.0, 0.52, 0.18),
+                            size * size * 50_000.0, 0.45, true);
+            }
+            "smoke" => column(fx, place, floor, size, 0.16, 0.6),
+            "sparks" => sparks(fx, place, Vec3::ZERO, size, 9, floor),
+            "magic" | "heal" | "pickup" => {
+                let color = match kind {
+                    "heal" => Vec3::new(1.0, 3.2, 1.3),
+                    "pickup" => Vec3::new(3.6, 2.7, 0.9),
+                    _ => Vec3::new(1.5, 1.0, 3.4),
+                };
+                let start = place + fx.sideways() * size * fx.between(0.1, 0.5);
+                let (life, big, angle) = (fx.between(0.8, 1.6), fx.between(0.04, 0.09) * size, fx.turn());
+                let speed = Vec3::Y * fx.between(0.4, 1.1) * size.sqrt();
+                fx.add(Particle { place: start, speed, life, from_size: big, to_size: big * 0.3, angle,
+                                  turn: 1.5, layer: SPARKLE, paint: GLOW, color: color.extend(1.0),
+                                  arrive: 0.2, ..default() });
+            }
+            "leaves" => leaves(fx, place, floor, size, 1),
+            kind if spells::drip(fx, kind, place, floor, size) => {}
+            "splash" => splash(fx, place, floor, size * 0.5, Vec3::ZERO),
+            _ => {
+                let color = if kind == "snow" { Vec3::new(0.86, 0.90, 0.96) } else { air.dust() };
+                dust(fx, place, floor, size, 2, color, 0.45);
+            }
+        }
+    }
+}
+
+/// Over a cup, a pot or a cigar no soot rises.
+fn is_steam(name: &str, size: f32) -> bool {
+    size < 0.15 || size < 0.6 && name.to_lowercase().contains("steam")
+}
+
+/// A pale thread that is gone two hands higher.
+fn steam(fx: &mut Fx, place: Vec3, floor: f32, size: f32) {
+    let speed = Vec3::Y * fx.between(0.10, 0.16) + fx.sideways() * 0.012;
+    let (life, angle, turn, layer) = (fx.between(1.2, 2.0), fx.turn(), fx.between(-0.4, 0.4), fx.puff());
+    let (from_size, to_size) = (fx.between(0.14, 0.22) * size, fx.between(0.5, 0.75) * size);
+    fx.add(Particle { place, speed, life, from_size, to_size, angle, turn, layer, color: grey(0.92, 0.22),
+                      drag: 0.1, lift: 0.02, drift: 0.1, arrive: 0.4, leave: 0.1, floor, ..default() });
+}
+
+/// One puff of a column of smoke.
+fn column(fx: &mut Fx, place: Vec3, floor: f32, size: f32, shade: f32, solid: f32) {
+    let speed = Vec3::Y * fx.between(1.0, 1.7) * size.sqrt() + fx.sideways() * 0.15;
+    let tone = shade * fx.between(0.75, 1.3);
+    let life = fx.between(2.8, 4.6) * (0.6 + 0.3 * size.sqrt());
+    let (angle, turn, layer) = (fx.turn(), fx.between(-0.3, 0.3), fx.puff());
+    let (from_size, to_size) = (fx.between(0.14, 0.20) * size, fx.between(0.55, 0.80) * size);
+    fx.add(Particle { place, speed, life, from_size, to_size, angle, turn, layer, color: grey(tone, solid),
+                      drag: 0.25, lift: 0.1, drift: 0.8, arrive: 0.35, leave: 0.15, floor, ..default() });
+}
+
+/// A wheel on a wet road: a thin veil close to the ground and drops, never a cloud.
+fn spray(fx: &mut Fx, place: Vec3, away: Vec3, wide: f32, fast: f32, floor: f32) {
+    let (from_size, to_size, life) = (wide * 0.16, wide * fx.between(0.35, 0.55), fx.between(0.4, 0.8));
+    let color = Vec4::new(0.62, 0.68, 0.74, 0.05 + 0.09 * fast);
+    fx.add(Particle { place, speed: away * 0.6, life, from_size, to_size, layer: SOFT,
+                      paint: FLAT, color, drag: 1.6, drift: 0.7, arrive: 0.1, leave: 0.1, floor, ..default() });
+    for _ in 0..(1.0 + 3.0 * fast) as usize {
+        let speed = away * fx.between(0.5, 1.4) + fx.somewhere(0.8) * 0.5 + Vec3::Y * fx.between(0.4, 1.6) * fast;
+        let (life, big) = (fx.between(0.25, 0.6), fx.between(0.010, 0.022));
+        fx.add(Particle { place, speed, life, from_size: big, to_size: big * 0.7, layer: DROP, paint: FLAT,
+                          stands: ALONG, long: 3.0, color: Vec4::new(0.75, 0.83, 0.90, 0.6), drag: 0.6,
+                          lift: -GRAVITY, floor, ..default() });
+    }
+}
+
+/// How a vehicle moved since it last raised dust.
+struct Drive {
+    at: Vec3,
+    speed: f32,
+    way: f32,
+}
+
+/// Vehicles raise what they drive on: dust, snow, spray.
+fn raise_dust(
+    mut fx: ResMut<Fx>,
+    air: Res<DexAir>,
+    movers: Query<(Entity, &DexModelIndex, &GlobalTransform)>,
+    time: Res<Time>,
+    mut last: Local<HashMap<Entity, Drive>>,
+) {
+    let (fx, delta) = (&mut *fx, time.delta_secs());
+    if delta <= 0.0 {
+        return;
+    }
+    if last.len() > 400 {
+        last.retain(|entity, _| movers.contains(*entity));
+    }
+    for (entity, index, place) in &movers {
+        let model = model_of(index);
+        if model.kind != "vehicle" {
+            continue;
+        }
+        let at = place.translation();
+        let drive = last.entry(entity).or_insert(Drive { at, speed: 0.0, way: 0.0 });
+        let way = at.distance(drive.at);
+        // A jump this large is a new start, not a drive.
+        let way = if way / delta > 90.0 { 0.0 } else { way };
+        drive.at = at;
+        drive.way += way;
+        drive.speed += (way / delta - drive.speed) * (delta * 6.0).min(1.0);
+        let (speed, floor) = (drive.speed, ground_height(at, &air));
+        if speed < 1.5 || at.y - floor > 7.0 || at.distance(fx.eye) > 130.0 {
+            continue;
+        }
+        let flies = at.y - floor > 0.9;
+        let step = if flies { 2.2 } else { 1.1 } * (1.0 + speed / 14.0)
+            * (1.0 + fx.particles.len() as f32 / 700.0);
+        if drive.way < step {
+            continue;
+        }
+        drive.way = 0.0;
+        let water = ["boat", "ship", "raft", "canoe"].iter().any(|word| model.role.contains(word));
+        let fast = (speed / 9.0).clamp(0.25, 1.0);
+        let wide = model.width.clamp(0.6, 5.0);
+        let (color, solid) = if water { (Vec3::new(0.85, 0.92, 0.95), 0.55) } else { air.raised() };
+        let sprays = !water && air.wet > 0.35 && !air.is_snowy();
+        // Synty's vehicles look along +z.
+        let (front, side) = (Vec3::from(place.back()), Vec3::from(place.right()));
+        for hand in [-1.0, 1.0] {
+            let start = Vec3::new(at.x, floor, at.z) - front * model.length.min(12.0) * 0.36
+                + side * hand * wide * 0.36 + Vec3::Y * 0.12;
+            let away = side * hand * fx.between(0.1, 0.7) - front * fx.between(0.2, 1.2)
+                + Vec3::Y * fx.between(0.3, 0.9);
+            let puff = wide * fx.between(0.10, 0.15) * (0.6 + 0.5 * fast);
+            let life = fx.between(0.9, 1.7) * (0.7 + 0.5 * fast);
+            if sprays {
+                spray(fx, start, away * (1.0 + 2.0 * fast), wide, fast, floor);
+                continue;
+            }
+//[real]
+            if real::behind_wheels(fx, start, away, puff, life, color.extend(solid * fast), floor) {
+                continue;
+            }
+//[end]
+            puffs(fx, start, away, puff, 2.8, life, color.extend(solid * fast), 0.0, floor);
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Every frame
+// ---------------------------------------------------------------------------
+
+fn move_all(
+    time: Res<Time>,
+    air: Res<DexAir>,
+    feel: Res<DexFeel>,
+    calm: Res<DexCalm>,
+    mut fx: ResMut<Fx>,
+    mut lights: Query<(&mut PointLight, &mut Transform, &mut GlobalTransform, &mut Visibility)>,
+) {
+    let fx = &mut *fx;
+    let delta = time.delta_secs().min(0.1);
+    let wind = Vec3::new(air.wind.x, 0.0, air.wind.y);
+    //[real]
+    real::run(fx, delta);
+    //[end]
+    fx.particles.retain_mut(|part| fly(part, wind, delta));
+    fx.chunks.retain_mut(|chunk| tumble(chunk, delta));
+    fx.marks.retain_mut(|mark| {
+        mark.age += delta;
+        mark.age < MARK_SECONDS
+    });
+    let now = time.elapsed_secs();
+    for (number, lamp) in fx.lamps.iter_mut().enumerate() {
+        lamp.age += delta;
+        let left = (1.0 - lamp.age / lamp.life).clamp(0.0, 1.0);
+        let Ok((mut light, mut place, mut global, mut shown)) = lights.get_mut(lamp.entity) else { continue; };
+        let on = left > 0.0 && lamp.power > 0.0;
+        shown.set_if_neq(if on { Visibility::Visible } else { Visibility::Hidden });
+        if on {
+            let restless = if lamp.flickers {
+                (0.80 + 0.20 * (now * 13.0 + number as f32).sin() * (now * 7.3).cos()) * left.powf(0.3)
+            } else {
+                left * left
+            };
+            light.color = lamp.color;
+            light.intensity = lamp.power * restless;
+            light.range = (lamp.power / 25_000.0).sqrt() * 4.0 + 4.0;
+            // Fire is as large as its light is strong. A lamp without a size would be mirrored on smooth
+            // snow or a wet roof as a thin stripe that runs from the blast to one's feet.
+            light.radius = (lamp.power / 25_000.0).sqrt() * 0.13;
+            place.translation = lamp.place;
+            *global = GlobalTransform::from(*place);
+        }
+    }
+    for (place, strength) in std::mem::take(&mut fx.shakes) {
+        let near = place.distance(fx.eye).max(2.0);
+        let felt = (strength / near).min(1.0) * if calm.shaking { feel.shake.clamp(0.0, 1.0) } else { 0.0 };
+        fx.trauma = (fx.trauma + felt).min(1.0);
+    }
+    fx.trauma = (fx.trauma - delta * 1.5).max(0.0);
+}
+
+/// One step of a particle; false when it is over.
+fn fly(part: &mut Particle, wind: Vec3, delta: f32) -> bool {
+    //[real]
+    if part.age < 0.0 {
+        part.age += delta;
+        return true;
+    }
+    //[end]
+    part.age += delta;
+    if part.age >= part.life {
+        return false;
+    }
+    part.speed += (wind * part.drift - part.speed) * (1.0 - (-part.drag * delta).exp());
+    part.speed.y += part.lift * delta;
+    part.place += part.speed * delta;
+    part.angle += part.turn * delta;
+    if part.place.y < part.floor && part.lift < 0.0 {
+        part.place.y = part.floor + 0.01;
+        if part.bounce == 0.0 {
+            return false;
+        }
+        part.speed = Vec3::new(part.speed.x * 0.5, -part.speed.y * part.bounce, part.speed.z * 0.5);
+        if part.stands == ALONG && part.speed.y < 1.6 {
+            // A spark that hops on the spot would be a stripe of light that stands upright there.
+            return false;
+        }
+        if part.bounce < 0.05 {
+            // A leaf stays where it fell.
+            (part.turn, part.lift, part.speed, part.drift) = (0.0, 0.0, Vec3::ZERO, 0.0);
+        }
+    }
+    true
+}
+
+fn tumble(chunk: &mut Chunk, delta: f32) -> bool {
+    chunk.age += delta;
+    chunk.speed.y -= GRAVITY * delta;
+    chunk.place += chunk.speed * delta;
+    let rest = chunk.floor + chunk.size * 0.5;
+    if chunk.place.y < rest {
+        chunk.place.y = rest;
+        if chunk.speed.y < -1.2 {
+            chunk.speed = Vec3::new(chunk.speed.x * 0.55, -chunk.speed.y * 0.32, chunk.speed.z * 0.55);
+            chunk.spin *= 0.5;
+        } else {
+            (chunk.speed, chunk.spin) = (Vec3::ZERO, Vec3::ZERO);
+        }
+    }
+    chunk.turned = Quat::from_scaled_axis(chunk.spin * delta) * chunk.turned;
+    chunk.age < chunk.life
+}
+
+/// Turns the picture a little. The camera's own `Transform` stays as the game set it.
+fn shake_cameras(
+    time: Res<Time>,
+    fx: Res<Fx>,
+    parents: Query<&GlobalTransform, Without<Camera3d>>,
+    mut cameras: Query<(&Transform, &mut GlobalTransform, Option<&ChildOf>), With<Camera3d>>,
+    mut shaken: Local<bool>,
+) {
+    if fx.trauma <= 0.0 && !*shaken {
+        return;
+    }
+    *shaken = fx.trauma > 0.0;
+    let (now, much) = (time.elapsed_secs(), fx.trauma * fx.trauma);
+    let wave = |speed: f32, start: f32| {
+        ((now * speed + start).sin() + (now * speed * 1.7 + start * 2.0).sin()) * 0.5 * much
+    };
+    let turn = Quat::from_euler(EulerRot::YXZ, wave(31.0, 0.3) * 0.030, wave(37.0, 1.9) * 0.034,
+                                wave(27.0, 4.1) * 0.026);
+    for (place, mut global, parent) in &mut cameras {
+        let still = match parent.and_then(|parent| parents.get(parent.parent()).ok()) {
+            Some(parent) => parent.mul_transform(*place),
+            None => GlobalTransform::from(*place),
+        };
+        *global = still.mul_transform(Transform::from_rotation(turn));
+    }
+}
+
+#[derive(Default)]
+struct Quads {
+    centre: Vec<[f32; 4]>,
+    way: Vec<[f32; 4]>,
+    paint: Vec<[f32; 4]>,
+    state: Vec<[f32; 4]>,
+    corner: Vec<[f32; 4]>,
+}
+
+impl Quads {
+    fn with_room(count: usize) -> Self {
+        let room = || Vec::with_capacity(count * 4);
+        Quads { centre: room(), way: room(), paint: room(), state: room(), corner: room() }
+    }
+
+    fn add(&mut self, centre: [f32; 4], way: [f32; 4], paint: [f32; 4], state: [f32; 4], kind: [f32; 2]) {
+        for (x, y) in [(-1.0, -1.0), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)] {
+            self.centre.push(centre);
+            self.way.push(way);
+            self.paint.push(paint);
+            self.state.push(state);
+            self.corner.push([x, y, kind[0], kind[1]]);
+        }
+    }
+}
+
+fn fill(mesh: &mut Mesh, mut quads: Quads) {
+    if quads.centre.is_empty() {
+        quads.add([0.0; 4], [0.0; 4], [0.0; 4], [0.0; 4], [0.0; 2]); // a mesh needs something
+    }
+    let count = quads.centre.len() as u32 / 4;
+    let indices = (0..count).flat_map(|quad| [0, 1, 2, 0, 2, 3].map(|corner| quad * 4 + corner)).collect();
+    mesh.insert_attribute(CENTRE, quads.centre);
+    mesh.insert_attribute(WAY, quads.way);
+    mesh.insert_attribute(PAINT, quads.paint);
+    mesh.insert_attribute(STATE, quads.state);
+    mesh.insert_attribute(CORNER, quads.corner);
+    mesh.insert_indices(Indices::U32(indices));
+}
+
+/// How big, how solid and how far dissolved a particle is at its age.
+fn stage(part: &Particle) -> (f32, f32, f32) {
+    let age = (part.age / part.life).clamp(0.0, 1.0);
+    let grown = 1.0 - (1.0 - age).powi(3);
+    let size = part.from_size + (part.to_size - part.from_size) * grown;
+    let here = if part.arrive > 0.0 { (part.age / part.arrive).min(1.0) } else { 1.0 };
+    let leaving = ((age - part.leave) / (1.0 - part.leave).max(0.01)).clamp(0.0, 1.0);
+    if part.paint == LIT || part.paint == BLAZE {
+        // Smoke comes apart; only at the very end it also gets thin.
+        let thin = 1.0 - ((leaving - 0.35) / 0.65).clamp(0.0, 1.0);
+        return (size, here * thin, leaving * 0.80);
+    }
+    (size, here * (1.0 - leaving), 0.0)
+}
+
+fn draw(
+    mut fx: ResMut<Fx>,
+    air: Res<DexAir>,
+    mut meshes: ResMut<Assets<Mesh>>,
+    mut materials: ResMut<Assets<FxMaterial>>,
+    mut empty: Local<[bool; 3]>,
+) {
+    let fx = &mut *fx;
+    let light = air.light();
+    //[real]
+    smoke::light(fx, &air);
+    let lamps = real::lamps(fx);
+    if let Some(mut material) = materials.get_mut(&fx.materials[0]).filter(|material| material.lamps != lamps) {
+        material.lamps = lamps;
+    }
+    //[end]
+    for handle in &fx.materials {
+        let Some(old) = materials.get(handle).map(|material| material.light) else { continue; };
+        let new = FxLight { more: old.more, ..light };
+        if old != new {
+            if let Some(mut material) = materials.get_mut(handle) {
+                material.light = new;
+            }
+        }
+    }
+    if !(fx.particles.is_empty() && empty[0]) {
+        empty[0] = fx.particles.is_empty();
+        if let Some(mut mesh) = meshes.get_mut(&fx.meshes[0]) {
+            fill(&mut mesh, particle_quads(&mut fx.particles, fx.eye, fx.look));
+        }
+    }
+    if !(fx.marks.is_empty() && empty[1]) {
+        if fx.marks_due == 0 {
+            empty[1] = fx.marks.is_empty();
+            fx.marks_due = 20;
+            let mut quads = Quads::with_room(fx.marks.len());
+            for mark in &fx.marks {
+                let left = ((MARK_SECONDS - mark.age) / (MARK_SECONDS * 0.4)).clamp(0.0, 1.0);
+                quads.add(mark.place.extend(mark.size).to_array(), [0.0, 0.0, 0.0, mark.angle],
+                          [mark.color.x, mark.color.y, mark.color.z, mark.color.w * left],
+                          [mark.layer, mark.layer, 0.0, 0.0], [FLAT, LYING]);
+            }
+            if let Some(mut mesh) = meshes.get_mut(&fx.meshes[1]) {
+                fill(&mut mesh, quads);
+            }
+        }
+        fx.marks_due = fx.marks_due.saturating_sub(1);
+    }
+    if !(fx.chunks.is_empty() && empty[2]) {
+        empty[2] = fx.chunks.is_empty();
+        if let Some(mut mesh) = meshes.get_mut(&fx.meshes[2]) {
+            *mesh = chunk_mesh(&fx.chunks);
+        }
+    }
+}
+
+/// The particles as squares, the farthest first.
+fn particle_quads(particles: &mut [Particle], eye: Vec3, look: Vec3) -> Quads {
+    particles.sort_unstable_by(|a, b| (b.place - eye).dot(look).total_cmp(&(a.place - eye).dot(look)));
+    let mut quads = Quads::with_room(particles.len());
+    for part in particles {
+        //[real]
+        if real::square(part, &mut quads) {
+            continue;
+        }
+        //[end]
+        let (size, solid, gone) = stage(part);
+        let (mut layer, mut next, mut angle) = (part.layer, part.layer, part.angle);
+        if part.paint == BLAZE {
+            let frame = (part.angle + part.age * 17.0) % FLAMES;
+            layer = FLAME + frame;
+            next = FLAME + (frame.floor() + 1.0) % FLAMES;
+            angle = 0.0;
+        }
+        let way = if part.stands == ALONG {
+            (part.speed.normalize_or(Vec3::Y) * part.long).extend(0.0).to_array()
+        } else {
+            [0.0, part.floor, 0.0, angle]
+        };
+        let heat = part.heat * (-part.cooling * part.age).exp();
+        let color = part.color;
+        quads.add(part.place.extend(size).to_array(), way, [color.x, color.y, color.z, color.w * solid],
+                  [layer, next, heat, gone], [part.paint, part.stands]);
+    }
+    quads
+}
+
+/// All flying pieces as one mesh of uneven eight-sided stones.
+fn chunk_mesh(chunks: &[Chunk]) -> Mesh {
+    const TIPS: [Vec3; 6] = [
+        Vec3::new(1.0, 0.1, 0.0), Vec3::new(-0.8, -0.1, 0.2), Vec3::new(0.1, 0.8, 0.1),
+        Vec3::new(0.0, -0.9, -0.1), Vec3::new(-0.1, 0.1, 1.0), Vec3::new(0.2, 0.0, -0.9)];
+    const FACES: [[usize; 3]; 8] = [[0, 2, 4], [4, 2, 1], [1, 2, 5], [5, 2, 0],
+                                    [4, 3, 0], [1, 3, 4], [5, 3, 1], [0, 3, 5]];
+    let mut positions: Vec<[f32; 3]> = Vec::with_capacity(chunks.len() * 24 + 3);
+    let mut normals: Vec<[f32; 3]> = Vec::with_capacity(chunks.len() * 24 + 3);
+    let mut colors: Vec<[f32; 4]> = Vec::with_capacity(chunks.len() * 24 + 3);
+    for chunk in chunks {
+        let left = ((chunk.life - chunk.age) / 0.5).clamp(0.0, 1.0);
+        let form = Vec3::new(1.0, 1.0 / chunk.long.sqrt(), chunk.long) * chunk.size * left;
+        let tips = TIPS.map(|tip| chunk.place + chunk.turned * (tip * form));
+        for face in FACES {
+            let corners = face.map(|at| tips[at]);
+            let normal = (corners[1] - corners[0]).cross(corners[2] - corners[0]).normalize_or(Vec3::Y);
+            for corner in corners {
+                positions.push(corner.to_array());
+                normals.push(normal.to_array());
+//[plain]
+                colors.push([chunk.color.x, chunk.color.y, chunk.color.z, 1.0]);
+//[real]
+                // The alpha says that it flies (look/steady.rs).
+                colors.push([chunk.color.x, chunk.color.y, chunk.color.z, 0.0]);
+//[end]
+            }
+        }
+    }
+    if positions.is_empty() {
+        (positions, normals, colors) = (vec![[0.0; 3]; 3], vec![[0.0, 1.0, 0.0]; 3], vec![[1.0; 4]; 3]);
+    }
+    Mesh::new(PrimitiveTopology::TriangleList, RenderAssetUsages::default())
+        .with_inserted_attribute(Mesh::ATTRIBUTE_POSITION, positions)
+        .with_inserted_attribute(Mesh::ATTRIBUTE_NORMAL, normals)
+        .with_inserted_attribute(Mesh::ATTRIBUTE_COLOR, colors)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn words_find_their_effect() {
+        for name in BURSTS {
+            assert_eq!(known_name(name), Some(*name));
+        }
+        assert_eq!(known_name("Boom"), Some("explosion"));
+        assert_eq!(known_name("bullet hit"), Some("sparks"));
+        assert_eq!(known_name("water"), Some("splash"));
+        assert_eq!(known_name("spell"), Some("magic"));
+        assert_eq!(known_name("grenade explosion"), Some("explosion"));
+        assert_eq!(known_name("xyzzy"), None);
+        assert_eq!(known_name("steam"), Some("smoke"));
+    }
+
+    #[test]
+    fn over_a_cup_of_tea_no_soot_rises() {
+        assert!(is_steam("steam", 0.3) && is_steam("smoke", 0.1));
+        // A chimney, a small car and a steam engine smoke as ever.
+        assert!(!is_steam("smoke", 0.15) && !is_steam("smoke", 0.4) && !is_steam("steam", 1.5));
+    }
+
+    #[test]
+    fn a_blast_in_the_snow_is_not_one_white_spot() {
+        let on = |tone: f32, snow: f32| bears(&DexAir { tone: Vec3::splat(tone), snow, ..default() });
+        assert_eq!(on(0.12, 0.0), 1.0);
+        assert!(on(0.12, 1.0) < 0.4 && on(0.45, 0.0) < 0.6 && on(0.45, 0.0) > on(0.12, 1.0));
+    }
+
+    #[test]
+    fn particles_begin_and_end_unseen() {
+        let mut part = Particle { arrive: 0.1, life: 2.0, from_size: 1.0, to_size: 3.0, ..default() };
+        assert_eq!(stage(&part).1, 0.0);
+        part.age = 0.5;
+        assert!(stage(&part).1 > 0.9);
+        part.age = 2.0;
+        let (size, solid, gone) = stage(&part);
+        assert!(solid < 0.001 && gone > 0.7 && (size - 3.0).abs() < 0.001);
+    }
+
+    #[test]
+    fn leaves_stay_on_the_ground_and_drops_end_there() {
+        let falling = Particle { place: Vec3::Y * 0.01, speed: Vec3::NEG_Y, lift: -9.0, floor: 0.0, ..default() };
+        let mut drop = falling;
+        assert!(!fly(&mut drop, Vec3::ZERO, 0.05));
+        let mut leaf = Particle { bounce: 0.01, ..falling };
+        assert!(fly(&mut leaf, Vec3::X, 0.05));
+        assert_eq!((leaf.speed, leaf.lift), (Vec3::ZERO, 0.0));
+    }
+
+    #[test]
+    fn a_spark_jumps_once_or_twice_and_does_not_stand_there() {
+        let mut spark = Particle { place: Vec3::Y * 0.5, speed: Vec3::new(3.0, -6.0, 0.0), stands: ALONG, lift: -GRAVITY,
+                                   bounce: 0.35, floor: 0.0, life: 9.0, drag: 0.0, ..default() };
+        let (mut frames, mut jumps) = (0, 0);
+        while fly(&mut spark, Vec3::ZERO, 1.0 / 60.0) && frames < 600 {
+            frames += 1;
+            jumps += (spark.place.y < 0.02) as u32;
+        }
+        assert!((1..=2).contains(&jumps) && frames < 60, "{jumps} jumps in {frames} frames");
+    }
+
+    #[test]
+    fn who_wants_no_blood_sees_none_that_lies_there_already() {
+        let mark = |layer, color| Mark { place: Vec3::ZERO, size: 1.0, angle: 0.0, layer, color, age: 3.0 };
+        let mut marks = vec![mark(POOL, BLOOD), mark(SCORCH, Vec4::new(0.006, 0.005, 0.004, 0.86)), mark(POOL, BLOOD), mark(POOL, Vec4::new(0.03, 0.04, 0.05, 0.55))];
+        assert!(wash(&mut marks));
+        assert_eq!(marks.len(), 2, "a scorch and a puddle stay");
+        assert!(!wash(&mut marks));
+    }
+
+    #[test]
+    fn the_pictures_have_their_places() {
+        assert_eq!(FLAME + FLAMES, FLASH);
+        assert_eq!(LEAF + LEAVES as f32, SCORCH);
+        assert!(CROWN < LAYERS as f32);
+    }
+}

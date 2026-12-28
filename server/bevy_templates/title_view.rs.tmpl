@@ -1,0 +1,540 @@
+//! The living view behind the title: the camera goes slowly round the best place of the level, in a light in which one sees
+//! something, and the place lives. The game itself stands still meanwhile (flow.rs) and never notices: its camera is given
+//! back before it runs again, and its clock is not touched.
+//!
+//! Life has a clock of its own for that, `LifeTime`. It is the clock of the game, only that it goes on behind the title.
+
+use bevy::app::MainScheduleOrder;
+use bevy::ecs::schedule::ScheduleLabel;
+use bevy::prelude::*;
+use bevy::time::TimeSystems;
+use std::f32::consts::TAU;
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::time::Duration;
+
+use crate::actors::DexAssets;
+use crate::film::{away_from_sun, middle, Block, FilmCamera, Standing};
+use crate::hud::Hud;
+use crate::land::ground_height;
+use crate::look::{DexAir, DexSky};
+
+/// The camera goes so far to both sides, in so many seconds there and back.
+const ARC: f32 = 0.30;
+const PERIOD: f32 = 84.0;
+/// Where the place stands on the screen: the menu has the left side. 0 is the middle, 1 the right edge.
+const ASIDE: f32 = 0.34;
+/// More trouble than this: there is no free place for a camera of our own, as in a cellar.
+const TOO_MUCH: f32 = 7.0;
+/// So many stops brighter is a black night behind the title, and half of that a day of rain.
+const NIGHT_STOPS: f32 = 1.5;
+/// The sun of a fair day, in lux.
+const FAIR_LUX: f32 = 5_000.0;
+/// Where a way of the camera is tried: at both ends, in the middle and between. The best that one of them can be is -2.4.
+const STOPS_ON_THE_WAY: [f32; 5] = [0.0, -1.0, 1.0, -0.5, 0.5];
+const BEST_STOP: f32 = 2.4;
+/// So many things near a place are looked at, the largest and nearest.
+const MOST_THINGS: usize = 220;
+
+// ---------------------------------------------------------------------------
+// The clock of life
+// ---------------------------------------------------------------------------
+
+/// What people and animals of the background, smoke, flags and leaves go by.
+#[derive(Resource, Default, Deref, DerefMut)]
+pub struct LifeTime(bevy::time::Time);
+
+/// For every game: without a title this clock is that of the game to the last digit.
+pub fn clock(app: &mut App) {
+    app.init_resource::<LifeTime>().add_systems(First, tick.after(TimeSystems));
+}
+
+fn tick(game: Res<Time>, real: Res<Time<Real>>, hud: Option<Res<Hud>>, mut life: ResMut<LifeTime>) {
+    let lives = hud.is_some_and(|hud| hud.on_title);
+    let step = if lives { real.delta().min(Duration::from_millis(100)) } else { game.delta() };
+    life.advance_by(step);
+}
+
+/// Between the systems of the game and what the host does after them.
+#[derive(ScheduleLabel, Clone, Debug, PartialEq, Eq, Hash)]
+struct AfterTheGame;
+
+pub fn plugin(app: &mut App) {
+    app.init_schedule(AfterTheGame).init_resource::<View>();
+    app.world_mut().resource_mut::<MainScheduleOrder>().insert_after(Update, AfterTheGame);
+    app.add_systems(First, give_back).add_systems(AfterTheGame, (mind_the_title, hand_over_the_clock, take_the_camera).chain());
+}
+
+/// The title, and every page that was opened from it.
+fn mind_the_title(mut hud: ResMut<Hud>) {
+    let now = match hud.open() {
+        Some("main_menu") => true,
+        Some(_) => hud.on_title,
+        None => false,
+    };
+    if hud.on_title != now {
+        hud.on_title = now;
+    }
+}
+
+/// From here to the end of the picture every clock is that of life: movements, smoke and wind of the host run there, and the
+/// shaders read it at the very end. Bevy sets it anew before the game runs again.
+fn hand_over_the_clock(life: Res<LifeTime>, mut time: ResMut<Time>) {
+    if time.elapsed() != life.elapsed() || time.delta() != life.delta() {
+        *time = life.0;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The way of the camera
+// ---------------------------------------------------------------------------
+
+#[derive(Resource, Default)]
+pub(crate) struct View {
+    way: Option<Way>,
+    age: f32,
+    frames: u32,
+    /// The camera of the game and where the game has it.
+    kept: Option<(Entity, Transform)>,
+    /// What hangs on it, a weapon in the hand of the player: it is not seen from a camera of our own.
+    held: Vec<(Entity, Visibility)>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+enum Way {
+    Round(Arc),
+    /// Where the game has its camera, only moving a little: a board, a table, a cellar.
+    Drift,
+    /// The same at a table: so far away is its top.
+    Table(f32),
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct Arc {
+    place: Vec3,
+    /// How large the place is.
+    size: f32,
+    heading: f32,
+    /// Angle above the ground.
+    rise: f32,
+    distance: f32,
+    /// So far the camera looks past the place, to the left.
+    turn: f32,
+    floor: f32,
+}
+
+impl Arc {
+    fn aim(&self) -> Vec3 {
+        self.place + Vec3::Y * (self.size * 0.30).clamp(1.0, 9.0)
+    }
+
+    fn eye(&self, age: f32) -> Vec3 {
+        let part = (age / PERIOD * TAU).sin();
+        let (heading, rise) = (self.heading + ARC * part, self.rise * (1.0 + 0.10 * (age / PERIOD * TAU * 0.6).sin()));
+        let distance = self.distance * (1.0 - 0.05 * part);
+        let mut eye = self.aim() + Vec3::new(heading.sin() * rise.cos(), rise.sin(), heading.cos() * rise.cos()) * distance;
+        eye.y = eye.y.max(self.floor + 2.2);
+        eye
+    }
+
+    fn at(&self, age: f32) -> Transform {
+        let mut place = Transform::from_translation(self.eye(age)).looking_at(self.aim(), Vec3::Y);
+        place.rotate_y(self.turn);
+        place
+    }
+
+    /// What is wrong with this way to look: something before the lens, a roof between, the sun in the eyes. Less is better.
+    /// More than `most` is not counted to the end.
+    fn trouble(&self, blocks: &[&Block], movers: &[Block], sky: &DexSky, air: &DexAir, most: f32) -> f32 {
+        // From a hill one sees a place best: not from the ground, not from an aeroplane.
+        let height = 4.0 * (self.rise - 0.27).abs();
+        let mut all = 0.0f32;
+        for (number, part) in STOPS_ON_THE_WAY.iter().enumerate() {
+            let left = (STOPS_ON_THE_WAY.len() - number) as f32;
+            if (all - BEST_STOP * left) / STOPS_ON_THE_WAY.len() as f32 + height > most {
+                return f32::INFINITY;
+            }
+            let place = self.at(part.asin() / TAU * PERIOD);
+            let (eye, look) = (place.translation, Vec3::from(place.forward()));
+            let (aim, side) = (self.aim(), look.cross(Vec3::Y).normalize_or_zero() * self.size * 0.35);
+            let aims = [aim, aim + side, aim - side, aim + Vec3::Y * self.size * 0.2];
+            let mut behind = 0.0f32;
+            let stands: f32 = blocks.iter().map(|block| {
+                let gap = block.gap(eye);
+                if gap < 2.5 {
+                    return 10.0;
+                }
+                let ahead = look.dot((block.middle - eye).normalize_or_zero());
+                let itself = block.beside(self.place) < 0.5 && block.half.max_element() > 0.3 * self.size;
+                if ahead > 0.8 && !itself && gap > self.distance {
+                    behind += 1.0;
+                }
+                let hidden = if itself || gap > self.distance { 0 } else { aims.iter().filter(|aim| block.hides(eye, **aim)).count() };
+                let near = 0.40 * self.distance;
+                let beside = if ahead > 0.62 && gap < near && !itself { 3.0 * (1.0 - gap / near) } else { 0.0 };
+                1.4 * hidden as f32 + beside
+            }).sum();
+            let people: f32 = movers.iter().map(|one| {
+                let gap = one.gap(eye);
+                let seen = look.dot((one.middle - eye).normalize_or_zero()) > 0.85 && gap < 2.5 * self.distance;
+                if gap < 5.0 { 3.0 } else if seen { -0.12 } else { 0.0 }
+            }).sum::<f32>().max(-1.2);
+            let outside = air.land > 0.0 && eye.xz().abs().max_element() > air.land - 1.0;
+            all += stands + people - 0.06 * behind.min(20.0) + 1.6 * away_from_sun(sky, eye, aim) + 0.9 * in_shade(sky, eye, aim) + if outside { 20.0 } else { 0.0 };
+        }
+        all / STOPS_ON_THE_WAY.len() as f32 + height
+    }
+}
+
+/// A photographer has the sun behind his shoulder: 0 there, more the further one looks at the sides that lie in the shade.
+/// A sun straight above lights every side alike.
+fn in_shade(sky: &DexSky, eye: Vec3, aim: Vec3) -> f32 {
+    let sun = sky.sun_direction.normalize_or(Vec3::Y).xz();
+    let back = (eye - aim).xz().normalize_or_zero();
+    (0.65 * sun.length() - back.dot(sun)).max(0.0)
+}
+
+/// The best places of the level: what is tall and wide near the middle of things, and where most of them are.
+fn places(blocks: &[Block], movers: &[Block]) -> Vec<(Vec3, f32, f32)> {
+    let feet = |block: &Block| block.middle - Vec3::Y * block.half.y;
+    let everything: Vec<Vec3> = blocks.iter().chain(movers).map(feet).collect();
+    let heart = middle(&everything);
+    let mut found: Vec<(Vec3, f32, f32)> = blocks.iter().filter(|block| block.half.y > 1.2 && block.half.max_element() < 45.0).map(|block| {
+        let (high, wide) = (2.0 * block.half.y, 2.0 * block.half.xz().max_element());
+        let near = (-feet(block).xz().distance(heart.xz()) / 70.0).exp();
+        (feet(block), high.max(0.8 * wide).clamp(6.0, 40.0), (high.min(35.0) * wide.min(35.0)).sqrt() * near)
+    }).collect();
+    found.sort_by(|a, b| b.2.total_cmp(&a.2));
+    found.truncate(6);
+    let best = found.first().map_or(1.0, |place| place.2).max(0.01);
+    found.iter_mut().for_each(|place| place.2 /= best);
+    found.push((heart, 14.0, 0.45));
+    if movers.len() >= 3 {
+        found.push((middle(&movers.iter().map(feet).collect::<Vec<_>>()), 10.0, 0.6));
+    }
+    found
+}
+
+/// Is there a place to go round at all? A table with cards has nothing that stands on it.
+fn is_flat(blocks: &[Block]) -> bool {
+    blocks.iter().filter(|block| block.half.y > 0.8).count() < 4
+}
+
+fn choose(blocks: &[Block], movers: &[Block], sky: &DexSky, air: &DexAir, turn: f32) -> Way {
+    if is_flat(blocks) {
+        return Way::Drift;
+    }
+    let mut best: Option<(f32, Arc)> = None;
+    for (place, size, worth) in places(blocks, movers) {
+        let mut near: Vec<(f32, &Block)> = blocks.iter().map(|block| (block.beside(place) / (1.0 + block.half.max_element()), block))
+            .filter(|(_, block)| block.beside(place) < 6.0 * size + 30.0).collect();
+        near.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let near: Vec<&Block> = near.into_iter().take(MOST_THINGS).map(|(_, block)| block).collect();
+        for (far, more) in [(1.7f32, 0.15), (2.3, 0.0), (3.1, 0.25)] {
+            for rise in [0.12f32, 0.22, 0.32, 0.46, 0.65] {
+                for option in 0..18 {
+                    let mut arc = Arc { place, size, heading: option as f32 / 18.0 * TAU, rise, distance: (far * size).clamp(13.0, 80.0), turn, floor: 0.0 };
+                    arc.floor = [-0.25, 0.0, 0.25].map(|part| ground_height(arc.eye(part * PERIOD), air)).into_iter().fold(0.0, f32::max);
+                    let most = best.as_ref().map_or(f32::MAX, |(least, _)| *least);
+                    let trouble = arc.trouble(&near, movers, sky, air, most - more + 2.2 * worth) + more - 2.2 * worth;
+                    if best.as_ref().is_none_or(|(least, _)| trouble < *least) {
+                        best = Some((trouble, arc));
+                    }
+                }
+            }
+        }
+    }
+    match best {
+        Some((trouble, arc)) if trouble < TOO_MUCH => Way::Round(arc),
+        _ => Way::Drift,
+    }
+}
+
+/// A game seen flat, or played sitting at a table, is shown from where one plays it. Seen from afar such a table is a lonely room without a
+/// ceiling in an empty field, and whether that was chosen depended on what had come so far.
+fn first_way(stays: bool, choose: impl FnOnce() -> Way) -> Way {
+    if stays { Way::Drift } else { choose() }
+}
+
+/// Whoever looks at the face opposite looks this far past the edge of the table, in metres.
+const OVER_THE_EDGE: f32 = 0.25;
+
+/// How far it is to the table one sits at: its top is what the view of the game looks down on. The ground would be a metre behind it, and a table
+/// that is moved aside for the menu as if it stood there is no longer in the picture.
+fn to_the_table(base: &Transform, blocks: &[Block]) -> Option<f32> {
+    let ahead = Vec3::from(base.forward());
+    blocks.iter().filter(|block| (0.5..1.3).contains(&(block.middle.y + block.half.y)) && block.half.xz().min_element() > 0.25)
+        .filter_map(|block| {
+            let top = block.middle.y + block.half.y;
+            let far = (base.translation.y - top) / -ahead.y.min(-0.05);
+            ((0.4..3.0).contains(&far) && block.beside(base.translation + ahead * far) <= OVER_THE_EDGE).then_some(far)
+        }).min_by(f32::total_cmp)
+}
+
+/// The view of the game itself, moving softly round what it looks at, and that a little to the right of the menu. From a table (`near`) one leans
+/// back and looks up a little: then the lamp above it and whoever sits there are in the picture too.
+fn drift(base: &Transform, half_wide: Option<f32>, tangent: f32, age: f32, near: Option<f32>) -> Transform {
+    let ahead = Vec3::from(base.forward());
+    let far = if ahead.y < -0.05 { base.translation.y / -ahead.y } else { 12.0 };
+    let far = near.unwrap_or(if far > 0.0 { far.clamp(1.0, 150.0) } else { 12.0 });
+    let (back, up) = if near.is_some() { (1.34, Quat::from_axis_angle(Vec3::X, 0.19)) } else { (1.07, Quat::IDENTITY) };
+    let focus = base.translation + ahead * far;
+    let wave = |seconds: f32| (age / seconds * TAU).sin();
+    // Only a little in the plane and a little closer: a hand full of cards stays readable.
+    let round = Quat::from_axis_angle(Vec3::from(base.up()), 0.045 * wave(70.0)) * Quat::from_axis_angle(Vec3::from(base.right()), 0.025 * wave(46.0));
+    let aside = half_wide.unwrap_or(far * tangent) * 0.48;
+    Transform {
+        translation: focus + round * (base.translation - focus) * (back + 0.025 * wave(90.0)) - base.right() * aside,
+        rotation: round * base.rotation * up,
+        scale: base.scale,
+    }
+}
+
+type Eyes<'w, 's> = Query<'w, 's, (Entity, &'static Camera, &'static mut Transform, &'static Projection, Option<&'static ChildOf>), Without<FilmCamera>>;
+
+#[allow(clippy::too_many_arguments)]
+fn take_the_camera(
+    mut view: ResMut<View>,
+    hud: Res<Hud>,
+    assets: Res<DexAssets>,
+    (sky, air): (Res<DexSky>, Res<DexAir>),
+    time: Res<Time<Real>>,
+    standing: Standing,
+    wholes: Query<&GlobalTransform>,
+    hangs: Query<&Children>,
+    mut seen: Query<&mut Visibility>,
+    mut eyes: Eyes,
+) {
+    STOPS.store(if hud.on_title { lighter(&air.sky) } else { 0.0 }.to_bits(), Ordering::Relaxed);
+    if !hud.on_title {
+        if view.frames > 0 {
+            *view = View::default();
+        }
+        return;
+    }
+    view.frames += 1;
+    if hud.loading.as_ref().is_none_or(|loading| loading.solid < 1.0) {
+        view.age += time.delta_secs().min(0.05);
+    }
+    let Some((entity, camera, mut place, projection, parent)) = eyes.iter_mut().filter(|(_, camera, ..)| camera.is_active)
+        .min_by_key(|(_, camera, ..)| camera.order) else { return; };
+    let wide = camera.logical_viewport_size().filter(|size| size.min_element() > 0.0).map_or(16.0 / 9.0, |size| size.x / size.y);
+    let (tangent, half_wide) = match projection {
+        Projection::Perspective(lens) => ((lens.fov / 2.0).tan() * wide, None),
+        Projection::Orthographic(lens) => (0.0, Some(lens.area.width() / 2.0)),
+        _ => (0.6, None),
+    };
+    // Things need two pictures to know where they stand. While the page of the loading is there, more of them may come.
+    if view.frames < 2 {
+        return;
+    }
+    if view.way.is_none() || (!assets.ready && view.frames % 40 == 0) {
+        let began = std::time::Instant::now();
+        let way = first_way(half_wide.is_some() || hud.has("table_turn"), || choose(&standing.blocks(0.9), &standing.movers(), &sky, &air, (ASIDE * tangent).atan()));
+        if view.way.as_ref() != Some(&way) {
+            info!("DEX_TITLE the view after {:.0} ms of looking: {way:?}", began.elapsed().as_secs_f32() * 1000.0);
+        }
+        view.way = Some(way);
+    }
+    let own = *place;
+    // The camera of the game comes to the table a moment after the table.
+    if view.frames % 40 == 2 && half_wide.is_none() && (parent.is_none() || hud.has("table_turn")) && matches!(view.way, Some(Way::Drift | Way::Table(_))) {
+        // A game at a table may have hung it on something that only tilts it a little.
+        let eye = parent.and_then(|parent| wholes.get(parent.parent()).ok()).map_or(own, |mount| mount.mul_transform(own).compute_transform());
+        view.way = Some(to_the_table(&eye, &standing.blocks(0.4)).map_or(Way::Drift, Way::Table));
+    }
+    let wanted = match view.way.as_ref() {
+        Some(Way::Round(arc)) => arc.at(view.age),
+        Some(Way::Table(far)) => drift(&own, None, tangent, view.age, Some(*far)),
+        _ => drift(&own, half_wide, tangent, view.age, None),
+    };
+    // It may hang on the player, or on a ship.
+    *place = match parent.and_then(|parent| wholes.get(parent.parent()).ok()).filter(|_| matches!(view.way, Some(Way::Round(_)))) {
+        Some(whole) => Transform::from_matrix((whole.affine().inverse() * wanted.compute_affine()).into()),
+        None => wanted,
+    };
+    view.kept = Some((entity, own));
+    if matches!(view.way, Some(Way::Round(_))) {
+        for &thing in hangs.get(entity).into_iter().flatten() {
+            if let Ok(mut visible) = seen.get_mut(thing) {
+                view.held.push((thing, std::mem::replace(&mut *visible, Visibility::Hidden)));
+            }
+        }
+    }
+}
+
+/// Before the game runs again.
+pub(crate) fn give_back(mut view: ResMut<View>, mut eyes: Query<&mut Transform>, mut seen: Query<&mut Visibility>) {
+    for (thing, was) in std::mem::take(&mut view.held) {
+        if let Ok(mut visible) = seen.get_mut(thing) {
+            *visible = was;
+        }
+    }
+    if let Some((entity, own)) = view.kept.take() {
+        if let Ok(mut place) = eyes.get_mut(entity) {
+            *place = own;
+        }
+    }
+}
+
+/// How many stops brighter this sky has to be, so that one sees something on the title.
+fn lighter(sky: &DexSky) -> f32 {
+    let night = ((sky.darkness() - 0.35) / 0.55).clamp(0.0, 1.0);
+    let dull = 0.7 * (1.0 - sky.sun_lux / FAIR_LUX).clamp(0.0, 1.0);
+    NIGHT_STOPS * night.max(dull)
+}
+
+static STOPS: AtomicU32 = AtomicU32::new(0);
+
+/// settings.rs: so much brighter is the picture behind the title of a game that plays at night.
+pub(crate) fn stops() -> f32 {
+    f32::from_bits(STOPS.load(Ordering::Relaxed))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn house(x: f32, z: f32, half: f32, roof: f32) -> Block {
+        Block { middle: Vec3::new(x, roof / 2.0, z), half: Vec3::new(half, roof / 2.0, half), turn: 0.0, who: 0 }
+    }
+
+    fn village() -> Vec<Block> {
+        let mut all = vec![house(0.0, 0.0, 4.0, 22.0)];
+        all.extend((0..14).map(|number| {
+            let angle = number as f32 / 14.0 * TAU;
+            house(angle.sin() * 34.0, angle.cos() * 34.0, 4.0, 7.0)
+        }));
+        all
+    }
+
+    fn air() -> DexAir {
+        DexAir { land: 90.0, ..default() }
+    }
+
+    #[test]
+    fn a_night_and_a_day_of_rain_are_lighter_on_the_title_and_a_fair_day_is_as_it_is() {
+        assert_eq!(lighter(&DexSky::day()), 0.0);
+        let (rain, night) = (lighter(&DexSky::overcast()), lighter(&DexSky::night()));
+        assert!((0.3..1.0).contains(&rain), "{rain}");  // a grey sky is not dark by itself
+        assert!(night > rain && night <= NIGHT_STOPS, "{night}");
+    }
+
+    #[test]
+    fn it_looks_at_the_sides_in_the_sun() {
+        let sky = DexSky { sun_direction: Vec3::new(1.0, 0.6, 0.0), ..DexSky::day() };
+        let from = |x: f32, z: f32| in_shade(&sky, Vec3::new(x, 8.0, z), Vec3::ZERO);
+        assert!(from(20.0, 20.0) < 0.01 && from(0.0, 20.0) > 0.4 && from(-20.0, 0.0) > from(0.0, 20.0));
+        let noon = DexSky { sun_direction: Vec3::Y, ..DexSky::day() };
+        assert_eq!(in_shade(&noon, Vec3::new(-20.0, 8.0, 0.0), Vec3::ZERO), 0.0);
+        let Way::Round(arc) = choose(&village(), &[], &sky, &air(), 0.2) else { panic!("there is a tower to go round"); };
+        assert!(in_shade(&sky, arc.at(0.0).translation, arc.aim()) < 0.5, "{arc:?}");
+    }
+
+    #[test]
+    fn it_goes_round_the_landmark_and_nothing_passes_before_the_lens() {
+        let (blocks, sky, air) = (village(), DexSky::default(), air());
+        let Way::Round(arc) = choose(&blocks, &[], &sky, &air, 0.2) else { panic!("there is a tower to go round"); };
+        assert!(arc.place.xz().length() < 1.0, "the tower: {arc:?}");
+        for step in 0..=60 {
+            let place = arc.at(step as f32 / 60.0 * PERIOD);
+            let eye = place.translation;
+            assert!(blocks.iter().all(|block| block.gap(eye) >= 2.5), "through a wall at {step}: {eye}");
+            assert!(eye.y > 2.0 && eye.xz().abs().max_element() < air.land, "{eye}");
+            assert!(!blocks[1..].iter().any(|block| block.hides(eye, arc.aim())), "a house stands before the tower at {step}");
+            let to = place.to_matrix().inverse().transform_point3(arc.aim());
+            assert!(to.z < 0.0 && to.x > 0.0, "the tower stands right of the menu: {to}");
+        }
+    }
+
+    #[test]
+    fn it_goes_slowly_and_never_jumps() {
+        let arc = Arc { place: Vec3::ZERO, size: 20.0, heading: 1.0, rise: 0.3, distance: 46.0, turn: 0.2, floor: 0.0 };
+        let mut before = arc.at(0.0);
+        for picture in 1..60 * 200 {
+            let now = arc.at(picture as f32 / 60.0);
+            let metres = now.translation.distance(before.translation) * 60.0;
+            let turns = Vec3::from(now.forward()).distance(before.forward().into()) * 60.0;
+            assert!(metres < 2.0 && turns < 0.05, "{metres} metres and {turns} a second");
+            before = now;
+        }
+    }
+
+    #[test]
+    fn a_board_only_drifts_and_a_cellar_too() {
+        let (sky, air) = (DexSky::default(), air());
+        let figures: Vec<Block> = (0..32).map(|number| house(number as f32, 0.0, 0.3, 1.2)).collect();
+        assert_eq!(choose(&figures, &[], &sky, &air, 0.2), Way::Drift);
+        // Walls everywhere: whatever way it would go, it goes through one.
+        let cellar: Vec<Block> = (0..900).map(|number| house((number % 30) as f32 * 5.0 - 75.0, (number / 30) as f32 * 5.0 - 75.0, 1.6, 60.0)).collect();
+        assert_eq!(choose(&cellar, &[], &sky, &air, 0.2), Way::Drift);
+        let base = Transform::from_xyz(0.0, 14.0, 9.0).looking_at(Vec3::ZERO, Vec3::Y);
+        for step in 0..200 {
+            let now = drift(&base, None, 0.7, step as f32, None);
+            assert!(now.translation.distance(base.translation) < 7.5 && now.rotation.angle_between(base.rotation) < 0.06);
+        }
+    }
+
+    /// Seen on 26 December: the same draughts were shown at the table or from 32 metres away, from one start to the next.
+    #[test]
+    fn a_game_at_a_table_is_never_shown_from_afar() {
+        let (sky, air) = (DexSky::default(), air());
+        let far = || choose(&village(), &[], &sky, &air, 0.2);
+        assert!(matches!(first_way(false, far), Way::Round(_)));
+        assert_eq!(first_way(true, far), Way::Drift);
+    }
+
+    /// Seen on 26 December: the table was moved aside for the menu as if it stood where the view meets the floor, and was cut off at the edge.
+    #[test]
+    fn a_table_stands_beside_the_menu_with_the_lamp_above_it() {
+        let table = Block { middle: Vec3::Y * 0.375, half: Vec3::new(0.62, 0.375, 0.5), turn: 0.0, who: 0 };
+        let eyes = Vec3::new(0.0, 1.40, 1.02);
+        let down = 27f32.to_radians();
+        let base = Transform::from_translation(eyes).looking_to(Vec3::new(0.0, -down.sin(), -down.cos()), Vec3::Y);
+        let near = to_the_table(&base, &[house(0.0, -4.0, 2.0, 3.0), table]);
+        assert!(near.is_some_and(|near| (1.3..1.6).contains(&near)), "{near:?}");
+        assert_eq!(to_the_table(&base, &[house(0.0, -4.0, 2.0, 3.0)]), None);
+        // Seen with Grandfather's Draughts: it looks at the far edge, one millimetre past it, and then the table was none.
+        let table = Block { middle: Vec3::Y * 0.375, half: Vec3::new(0.681, 0.375, 0.46), turn: 0.0, who: 0 };
+        let edge = Transform::from_xyz(0.0, 1.4688, 0.9199).looking_to(Vec3::new(0.0, -0.46175, -0.88701), Vec3::Y);
+        assert!(to_the_table(&edge, &[table]).is_some_and(|near| (1.5..1.6).contains(&near)));
+        let high = 26.5f32.to_radians().tan();
+        for step in 0..100 {
+            let now = drift(&base, None, high * 16.0 / 9.0, step as f32, near);
+            // Where something is in the picture: -1 to 1 from left to right and from below to above.
+            let seen = |at: Vec3| { let at = now.rotation.inverse() * (at - now.translation); Vec2::new(at.x / -at.z / (high * 16.0 / 9.0), at.y / -at.z / high) };
+            let (middle, face, lamp) = (seen(Vec3::Y * 0.75), seen(Vec3::new(0.0, 1.23, -0.74)), seen(Vec3::new(0.0, 1.80, -0.04)));
+            assert!((0.2..0.6).contains(&middle.x) && (-0.8..0.0).contains(&middle.y), "{middle}");
+            assert!((0.1..0.8).contains(&face.x) && (0.0..0.8).contains(&face.y), "{face}");
+            assert!((0.1..0.9).contains(&lamp.x) && (0.4..1.0).contains(&lamp.y), "{lamp}");
+        }
+    }
+
+    /// The clock of life goes on behind the title, never backwards, and is that of the game in every other moment.
+    #[test]
+    fn life_goes_on_behind_the_title_and_the_game_never_notices() {
+        #[derive(Resource, Default)]
+        struct Seen { game: Vec<f32>, host: Vec<f32> }
+        let mut app = App::new();
+        app.add_plugins(bevy::time::TimePlugin).init_resource::<Seen>().init_resource::<Hud>();
+        app.insert_resource(bevy::time::TimeUpdateStrategy::ManualDuration(Duration::from_millis(50)));
+        clock(&mut app);
+        app.init_schedule(AfterTheGame);
+        app.world_mut().resource_mut::<MainScheduleOrder>().insert_after(Update, AfterTheGame);
+        app.add_systems(AfterTheGame, hand_over_the_clock)
+            .add_systems(Update, |time: Res<Time>, mut seen: ResMut<Seen>| seen.game.push(time.elapsed_secs()))
+            .add_systems(PostUpdate, |time: Res<Time>, mut seen: ResMut<Seen>| seen.host.push(time.elapsed_secs()));
+        (0..5).for_each(|_| app.update());
+        let seen = app.world().resource::<Seen>();
+        assert_eq!(seen.game, seen.host, "without a title there is one clock");
+        app.world_mut().resource_mut::<Hud>().on_title = true;
+        app.world_mut().resource_mut::<Time<Virtual>>().pause();
+        (0..20).for_each(|_| app.update());
+        app.world_mut().resource_mut::<Hud>().on_title = false;
+        app.world_mut().resource_mut::<Time<Virtual>>().unpause();
+        (0..5).for_each(|_| app.update());
+        let seen = app.world().resource::<Seen>();
+        assert_eq!(seen.game[5], seen.game[24], "the game stands still behind its title");
+        assert!(seen.game[29] - seen.game[24] < 0.3, "and does not jump afterwards");
+        assert!(seen.host.windows(2).all(|two| two[1] >= two[0]) && seen.host[24] > seen.host[4] + 0.9, "{:?}", seen.host);
+    }
+}

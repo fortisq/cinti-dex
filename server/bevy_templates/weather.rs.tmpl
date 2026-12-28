@@ -1,0 +1,663 @@
+//! Weather: rain, snow, fog, dust, leaves and fireflies around the camera, and lightning.
+//! `commands.insert_resource(DexWeather::rain(0.7))` is all a game says; sky, light, fog, wet
+//! or white ground and the sound follow by themselves.
+//!
+//! What falls is one mesh for all: the graphics card moves it, the program does nothing.
+
+use bevy::asset::RenderAssetUsages;
+use bevy::camera::visibility::NoFrustumCulling;
+use bevy::light::{NotShadowCaster, NotShadowReceiver};
+use bevy::mesh::{Indices, MeshVertexAttribute, MeshVertexBufferLayoutRef, PrimitiveTopology};
+use bevy::pbr::{MaterialPipeline, MaterialPipelineKey};
+use bevy::prelude::*;
+use bevy::render::render_resource::{AsBindGroup, RenderPipelineDescriptor, ShaderType,
+                                    SpecializedMeshPipelineError, VertexFormat};
+use bevy::shader::ShaderRef;
+
+use crate::actors::DexAssets;
+use crate::look::{renew, DexAir, NOISE_WESL};
+
+const PIECES: usize = 7000;
+
+/// What comes down and how strongly, every value 0 to 1. Change it at any time.
+#[derive(Resource, Clone, Copy, PartialEq, Debug, Reflect)]
+pub struct DexWeather {
+    pub rain: f32,
+    pub snow: f32,
+    pub fog: f32,
+    /// Sand and dust in the wind.
+    pub dust: f32,
+    pub leaves: f32,
+    pub fireflies: f32,
+    /// Lightning and a darker sky.
+    pub storm: f32,
+    /// Wet ground although it does not rain any more.
+    pub wet: f32,
+    /// Metres per second along x and z.
+    pub wind: Vec2,
+}
+
+impl Default for DexWeather {
+    fn default() -> Self {
+        DexWeather::clear()
+    }
+}
+
+impl DexWeather {
+    pub const fn clear() -> Self {
+        DexWeather { rain: 0.0, snow: 0.0, fog: 0.0, dust: 0.0, leaves: 0.0, fireflies: 0.0,
+                     storm: 0.0, wet: 0.0, wind: Vec2::new(1.4, 0.6) }
+    }
+
+    /// Not even wind: under a roof, under the earth.
+    pub const fn still() -> Self {
+        DexWeather { wind: Vec2::ZERO, ..DexWeather::clear() }
+    }
+
+    pub const fn rain(strength: f32) -> Self {
+        DexWeather { rain: strength, wind: Vec2::new(3.4, 1.2), ..DexWeather::clear() }
+    }
+
+    pub const fn snow(strength: f32) -> Self {
+        DexWeather { snow: strength, wind: Vec2::new(1.6, 0.8), ..DexWeather::clear() }
+    }
+
+    pub const fn fog(strength: f32) -> Self {
+        DexWeather { fog: strength, wind: Vec2::new(0.8, 0.3), ..DexWeather::clear() }
+    }
+
+    pub const fn dust(strength: f32) -> Self {
+        DexWeather { dust: strength, wind: Vec2::new(8.0, 2.5), ..DexWeather::clear() }
+    }
+
+    pub const fn leaves(strength: f32) -> Self {
+        DexWeather { leaves: strength, wind: Vec2::new(3.2, 1.2), ..DexWeather::clear() }
+    }
+
+    pub const fn fireflies(strength: f32) -> Self {
+        DexWeather { fireflies: strength, wind: Vec2::new(0.4, 0.2), ..DexWeather::clear() }
+    }
+
+    /// The weather a sentence speaks of: "Pale winter sun, light snow, thin fog".
+    pub fn named(text: &str) -> Self {
+        let mut weather = DexWeather::clear();
+        let text = text.to_lowercase();
+        let mut windy: f32 = 0.0;
+        for part in text.split([',', ';', '.', ':', '(', ')', '\n']).flat_map(|part| part.split(" and ")) {
+            let words: Vec<&str> = part.split(|letter: char| !letter.is_alphanumeric())
+                .filter(|word| !word.is_empty()).collect();
+            let begins = |starts: &[&str]| words.iter().any(|word| starts.iter().any(|start| word.starts_with(start)));
+            if begins(&["no", "without", "never", "not"]) && !begins(&["north", "noon", "notic"]) {
+                continue;
+            }
+            // Snow or water that only lies there does not fall.
+            let lies = begins(&["cover", "ground", "melting", "peak", "capped", "puddle"])
+                || part.contains("snowy mountain") || part.contains("snow on") || part.contains("after ");
+            let much = if begins(&["heavy", "thick", "dense", "strong", "driving", "deep", "hard", "pouring",
+                                   "blizzard", "howling", "torrential", "raging"]) {
+                1.0
+            } else if begins(&["light", "thin", "soft", "gentle", "little", "faint", "slight", "few", "fine", "weak",
+                               "distant", "occasional", "haze", "hazy", "drizzl"]) {
+                0.35
+            } else {
+                0.65
+            };
+            let raise = |value: &mut f32, to: f32| *value = value.max(to);
+            if begins(&["rain", "drizzl", "shower", "downpour", "monsoon"]) {
+                if lies { raise(&mut weather.wet, much) } else { raise(&mut weather.rain, much) }
+            }
+            if begins(&["thunder", "lightning"]) || (begins(&["storm", "tempest"]) && !begins(&["snow", "sand", "dust"])) {
+                raise(&mut weather.rain, 0.9);
+                weather.storm = 1.0;
+                windy = windy.max(7.0);
+            }
+            if begins(&["snow", "flurr"]) && !lies {
+                raise(&mut weather.snow, much);
+            }
+            if begins(&["blizzard", "snowstorm"]) || (begins(&["snow"]) && begins(&["storm"])) {
+                weather.snow = 1.0;
+                windy = windy.max(8.0);
+            }
+            if begins(&["fog", "mist", "haze", "hazy"]) {
+                raise(&mut weather.fog, much * if begins(&["haze", "hazy"]) { 0.5 } else { 0.8 });
+            }
+            if begins(&["sandstorm", "duststorm"]) || (begins(&["sand", "dust"]) && begins(&["storm"])) {
+                weather.dust = 1.0;
+                windy = windy.max(10.0);
+            } else if begins(&["dust", "sand"]) && begins(&["wind", "air", "blow", "drift", "cloud", "dusty", "haze", "swirl"]) {
+                raise(&mut weather.dust, much * 0.7);
+                windy = windy.max(5.0);
+            }
+            if begins(&["leaf", "leaves", "petal", "blossom"]) {
+                raise(&mut weather.leaves, much);
+            }
+            if begins(&["firefl", "glowworm"]) {
+                raise(&mut weather.fireflies, 0.7);
+            }
+            if begins(&["wet", "damp", "puddle", "soaked"]) || part.contains("after rain") || part.contains("after the rain") {
+                raise(&mut weather.wet, 0.8);
+            }
+            if begins(&["wind", "gust", "breez", "gale"]) {
+                windy = windy.max(if much > 0.9 { 9.0 } else if much < 0.5 { 2.5 } else { 5.0 });
+            }
+        }
+        if weather.storm > 0.0 && weather.snow > 0.0 {
+            weather.rain = 0.0;
+        }
+        let calm: f32 = if weather.dust > 0.0 { 7.0 } else if weather.leaves + weather.rain > 0.0 { 3.4 } else { 1.7 };
+        weather.wind = Vec2::new(0.93, 0.37) * calm.max(windy);
+        weather
+    }
+
+    /// One step on the way to other weather.
+    pub fn towards(&self, other: &DexWeather, part: f32) -> DexWeather {
+        let step = |now: f32, goal: f32| {
+            if (goal - now).abs() < 0.004 || part >= 1.0 { goal } else { now + (goal - now) * part }
+        };
+        DexWeather {
+            rain: step(self.rain, other.rain),
+            snow: step(self.snow, other.snow),
+            fog: step(self.fog, other.fog),
+            dust: step(self.dust, other.dust),
+            leaves: step(self.leaves, other.leaves),
+            fireflies: step(self.fireflies, other.fireflies),
+            storm: step(self.storm, other.storm),
+            wet: other.wet,
+            // What falls is moved by the time that has passed; other wind would make it jump.
+            wind: other.wind,
+        }
+    }
+}
+
+pub fn plugin(app: &mut App) {
+    app.add_plugins(MaterialPlugin::<FallMaterial>::default())
+        .add_systems(PreUpdate, renew::<FallMaterial>)
+        .init_resource::<DexWeather>()
+        .add_systems(PreStartup, prepare)
+        .add_systems(Update, (sound_of_weather, lightning))
+        .add_systems(PostUpdate, let_it_fall.before(TransformSystems::Propagate));
+}
+
+/// Each kind of thing that falls, floats or flies.
+#[derive(Component, Clone, Copy, PartialEq)]
+enum Falling {
+    Rain,
+    Drops,
+    Snow,
+    Leaves,
+    Dust,
+    Fireflies,
+    Banks,
+}
+
+impl Falling {
+    const ALL: [Falling; 7] = [Falling::Banks, Falling::Drops, Falling::Rain, Falling::Snow,
+                               Falling::Leaves, Falling::Dust, Falling::Fireflies];
+
+    /// Which part of all pieces there is.
+    fn share(self, weather: &DexWeather) -> f32 {
+        match self {
+            Falling::Rain => weather.rain,
+            Falling::Drops => weather.rain * 0.42,
+            Falling::Snow => weather.snow * 0.9,
+            Falling::Leaves => weather.leaves * 0.028,
+            Falling::Dust => weather.dust * 0.045,
+            Falling::Fireflies => weather.fireflies * 0.020,
+            Falling::Banks => (weather.fog * 0.8).max(weather.rain * 0.10).max(weather.snow * 0.12) * 0.014,
+        }
+    }
+
+    fn speed(self, wind: Vec2) -> Vec3 {
+        let (carried, down) = match self {
+            Falling::Rain => (1.0, -19.0),
+            Falling::Snow => (1.0, -1.35),
+            Falling::Leaves => (0.75, -0.8),
+            Falling::Dust => (1.0, 0.0),
+            Falling::Banks => (0.5, 0.0),
+            _ => (0.0, 0.0),
+        };
+        Vec3::new(wind.x * carried, down, wind.y * carried)
+    }
+}
+
+#[derive(ShaderType, Clone, Copy, PartialEq, Default)]
+struct FallValues {
+    above: Vec4,
+    below: Vec4,
+    /// Metres per second, w = which kind.
+    speed: Vec4,
+    /// x = which part of the pieces is there, y = height of the ground
+    more: Vec4,
+}
+
+#[derive(Asset, TypePath, AsBindGroup, Clone)]
+struct FallMaterial {
+    #[uniform(0)]
+    values: FallValues,
+    #[texture(1, dimension = "2d_array")]
+    #[sampler(2)]
+    pictures: Handle<Image>,
+}
+
+const SEED: MeshVertexAttribute =
+    MeshVertexAttribute::new("DexFallSeed", 706_190_011, VertexFormat::Float32x4);
+const CORNER: MeshVertexAttribute =
+    MeshVertexAttribute::new("DexFallCorner", 706_190_012, VertexFormat::Float32x2);
+const FALL_SHADER: Handle<Shader> = bevy::asset::uuid_handle!("5be3a1a2-6f64-4c8e-9d0e-3e0c0f6a7103");
+
+impl Material for FallMaterial {
+    fn vertex_shader() -> ShaderRef {
+        FALL_SHADER.into()
+    }
+
+    fn fragment_shader() -> ShaderRef {
+        FALL_SHADER.into()
+    }
+
+    fn alpha_mode(&self) -> AlphaMode {
+        AlphaMode::Premultiplied
+    }
+
+    fn depth_bias(&self) -> f32 {
+        // Mist lies behind smoke, rain falls in front of everything.
+        if self.values.speed.w == Falling::Banks as u8 as f32 { 30_000.0 } else { 60_000.0 }
+    }
+
+    fn enable_prepass() -> bool {
+        false
+    }
+
+    fn enable_shadows() -> bool {
+        false
+    }
+
+    fn specialize(_: &MaterialPipeline, descriptor: &mut RenderPipelineDescriptor,
+//[plain]
+                  layout: &MeshVertexBufferLayoutRef, _: MaterialPipelineKey<Self>)
+                  -> Result<(), SpecializedMeshPipelineError> {
+//[real]
+                  layout: &MeshVertexBufferLayoutRef, key: MaterialPipelineKey<Self>)
+                  -> Result<(), SpecializedMeshPipelineError> {
+        if key.mesh_key.contains(bevy::pbr::MeshPipelineKey::TEMPORAL_JITTER) {
+            crate::look::steady::says_so(descriptor);
+        }
+//[end]
+        descriptor.vertex.buffers =
+            vec![layout.0.get_layout(&[SEED.at_shader_location(0), CORNER.at_shader_location(1)])?];
+        descriptor.primitive.cull_mode = None;
+        Ok(())
+    }
+}
+
+const FALL_WESL: &str = r#"
+import bevy_pbr::render::mesh_view_bindings::{view, lights, globals};
+import bevy_pbr::render::view_transformations::position_world_to_clip;
+@if(DISTANCE_FOG)
+import bevy_pbr::render::mesh_view_bindings::fog;
+
+struct Fall { above: vec4<f32>, below: vec4<f32>, speed: vec4<f32>, more: vec4<f32> }
+
+@group(constants::MATERIAL_BIND_GROUP) @binding(0) var<uniform> fall: Fall;
+@group(constants::MATERIAL_BIND_GROUP) @binding(1) var pictures: texture_2d_array<f32>;
+@group(constants::MATERIAL_BIND_GROUP) @binding(2) var picture_sampler: sampler;
+
+struct Passed {
+    @builtin(position) position: vec4<f32>,
+    @location(0) world: vec3<f32>,
+    @location(1) uv: vec2<f32>,
+    @location(2) paint: vec4<f32>, // colour in the light of the sky, how solid
+    @location(4) by_sun: vec4<f32>, // colour in the light of the sun, how much it becomes fog
+    @location(3) @interpolate(flat) kind: vec4<f32>, // picture, 1 = only adds light, softness, ground
+}
+
+const RAIN: f32 = 0.0;
+const DROPS: f32 = 1.0;
+const SNOW: f32 = 2.0;
+const LEAVES: f32 = 3.0;
+const DUST: f32 = 4.0;
+const FIREFLIES: f32 = 5.0;
+
+@vertex
+fn vertex(@location(0) seed: vec4<f32>, @location(1) corner: vec2<f32>) -> Passed {
+    var out: Passed;
+    let kind = fall.speed.w;
+    let ground = fall.more.y;
+    if seed.w >= fall.more.x {
+        out.position = vec4(0.0, 0.0, -2.0, 1.0); // not there today
+        return out;
+    }
+    let time = globals.time;
+    let eye = view.world_position;
+    let ahead = -view.world_from_view[2].xyz;
+    let high = max(eye.y - ground, 0.0);
+    // A camera high above sees a bigger piece of weather with bigger pieces in it.
+    let zoom = exp2(round(log2(clamp(high / 11.0, 1.0, 8.0))));
+    let seen = fract(seed.w * 977.0);
+
+    var room = vec3(34.0, 20.0, 34.0) * zoom;
+    var size = 1.0;
+    if kind == SNOW { room = vec3(26.0, 15.0, 26.0) * zoom; }
+    if kind == LEAVES { room = vec3(34.0, 9.0, 34.0) * zoom; }
+    if kind == DUST { room = vec3(60.0, 7.0, 60.0) * zoom; }
+    if kind == FIREFLIES { room = vec3(44.0, 3.4, 44.0) * min(zoom, 2.0); }
+    if kind > 5.5 { room = vec3(120.0, 3.0, 120.0) * zoom; }
+    if kind == DROPS { room = vec3(26.0, 1.0, 26.0) * zoom; }
+
+    // The middle of the box: in front of the camera; for what lies on the ground, there
+    // where the camera looks at it.
+    var middle = eye + ahead * room.x * 0.34;
+    if kind == DROPS || kind >= DUST || kind == LEAVES {
+        let reach = clamp(high / max(-ahead.y, 0.05), 0.0, max(room.x * 0.38, high * 1.1));
+        let spot = eye + ahead * reach;
+        middle = vec3(spot.x, ground + room.y * 0.5, spot.z);
+    }
+    var speed = fall.speed.xyz * vec3(1.0, 0.85 + 0.3 * seen, 1.0);
+    if kind == SNOW || kind == LEAVES { speed *= sqrt(zoom); }
+    var place = seed.xyz * room + speed * time;
+    if kind == DROPS {
+        // Every drop bursts somewhere else each time.
+        let turn = floor(time * 2.6 + seed.w * 1717.0);
+        place = vec3(dice(vec2(seed.x * 311.0, turn)), 0.0, dice(vec2(seed.z * 173.0, turn + 7.0))) * room;
+    }
+    if kind == SNOW {
+        place += vec3(sin(time * 0.9 + seed.x * 40.0), 0.0, cos(time * 0.7 + seed.z * 40.0)) * 0.35 * zoom;
+    }
+    if kind == LEAVES {
+        place += vec3(sin(time * 1.3 + seed.x * 40.0), 0.6 * sin(time * 2.1 + seed.y * 30.0), cos(time * 1.1 + seed.z * 40.0)) * 0.7;
+    }
+    if kind == FIREFLIES {
+        place += vec3(sin(time * 0.5 + seed.x * 60.0), sin(time * 0.8 + seed.y * 60.0) * 0.4, cos(time * 0.4 + seed.z * 60.0)) * 1.6;
+    }
+    let offset = fract((place - middle) / room) - 0.5;
+    var world = middle + offset * room;
+    if kind == DROPS { world.y = ground + 0.02; }
+    let away = distance(world, eye);
+    let border = max(abs(offset.x), max(abs(offset.z), select(abs(offset.y), 0.0, kind == DROPS || kind >= DUST || kind == LEAVES)));
+    var solid = 1.0 - smoothstep(0.34, 0.5, border);
+
+    var right = view.world_from_view[0].xyz;
+    var up = view.world_from_view[1].xyz;
+    var uv = vec2(corner.x * 0.5 + 0.5, 0.5 - corner.y * 0.5);
+    var color = fall.above.rgb;
+    var by_sun = vec4(0.35, 0.35, 0.35, 0.0);
+    var picture = 33.0;
+    var glows = 0.0;
+    if kind == RAIN {
+        let way = normalize(speed);
+        let side = cross(way, world - eye);
+        right = side / max(length(side), 1e-4) * (0.0035 + 0.00055 * away) * (0.7 + 0.6 * seen);
+        up = way * (0.34 + 0.26 * seen) * pow(zoom, 0.8);
+        picture = 25.0;
+        solid *= 0.32 * smoothstep(0.7, 3.0, away);
+        color *= 1.15;
+        by_sun *= 0.6;
+    } else if kind == DROPS {
+        let part = fract(time * 2.6 + seed.w * 1717.0);
+        size = (0.030 + 0.055 * part) * pow(zoom, 0.7);
+        if seen < 0.45 {
+            right = vec3(1.0, 0.0, 0.0);
+            up = vec3(0.0, 0.0, 1.0);
+            size *= 1.7;
+            picture = 23.0;
+            solid *= 0.55;
+        } else {
+            up = normalize(vec3(0.0, 1.0, 0.0) + up * 0.35);
+            world += up * size;
+            picture = 35.0;
+            solid *= 0.8;
+        }
+        solid *= (1.0 - part) * (1.0 - part);
+        color *= 1.2;
+        by_sun *= 0.4;
+    } else if kind == SNOW {
+        size = (0.012 + 0.017 * seen) * pow(zoom, 0.85) + away * 0.0006;
+        solid *= 0.95 * smoothstep(0.35, 1.4, away);
+    } else if kind == LEAVES {
+        size = 0.05 + 0.05 * seen;
+        let turn = time * (1.5 + 2.0 * seen) + seed.x * 50.0;
+        let lean = vec3(cos(turn), sin(turn * 0.7) * 0.8, sin(turn));
+        right = normalize(lean);
+        up = normalize(cross(right, vec3(sin(turn * 1.1), 0.6, cos(turn * 0.9))));
+        picture = 26.0 + floor(seen * 3.99);
+        let hue = fract(seen * 37.0);
+        let leaf = mix(mix(vec3(0.62, 0.30, 0.04), vec3(0.45, 0.08, 0.02), smoothstep(0.3, 0.6, hue)),
+                       vec3(0.26, 0.30, 0.05), smoothstep(0.72, 0.85, hue));
+        color *= leaf;
+        by_sun = vec4(leaf * 0.7, 0.0);
+        solid *= smoothstep(0.4, 1.5, away);
+    } else if kind == DUST {
+        size = (1.1 + 2.2 * seen) * zoom;
+        let way = normalize(vec3(fall.speed.x, 0.02, fall.speed.z));
+        let side = cross(way, world - eye);
+        right = side / max(length(side), 1e-4) * 0.55;
+        up = way * 2.6;
+        picture = 37.0;
+        solid *= 0.13 * smoothstep(size * 0.5, size * 2.6, away);
+        color *= vec3(0.80, 0.62, 0.40);
+        by_sun = vec4(vec3(0.80, 0.62, 0.40) * 0.35, 0.0);
+    } else if kind == FIREFLIES {
+        let beat = sin(time * (1.2 + seen) + seed.y * 50.0);
+        size = 0.055 + 0.03 * seen;
+        picture = 21.0;
+        glows = 1.0;
+        solid *= smoothstep(0.1, 0.9, beat);
+        color = vec3(2.6, 3.4, 0.7);
+        by_sun = vec4(0.0);
+    } else {
+        size = (7.0 + 9.0 * seen) * min(zoom, 3.0);
+        world.y = ground + size * 0.22 * (0.6 + seen);
+        up = normalize(mix(vec3(0.0, 1.0, 0.0), up, abs(ahead.y))) * 0.5;
+        picture = 37.0;
+        solid *= 0.42 * smoothstep(size * 0.6, size * 2.2, away);
+        color = mix(fall.above.rgb, fall.below.rgb, 0.2) * 0.80;
+        by_sun = vec4(0.25, 0.25, 0.25, 0.7);
+    }
+    world += (right * corner.x + up * corner.y) * size;
+    out.world = world;
+    out.position = position_world_to_clip(world);
+    out.uv = uv;
+    out.paint = vec4(color, solid);
+    out.by_sun = by_sun;
+    out.kind = vec4(picture, glows, select(0.0, size * 0.4, kind == DUST || kind > 5.5), ground);
+    return out;
+}
+
+@fragment
+fn fragment(in: Passed) -> @location(0) vec4<f32> {
+    var picture = textureSample(pictures, picture_sampler, in.uv, i32(in.kind.x + 0.002));
+    if in.kind.x > 24.5 && in.kind.x < 25.5 {
+        // Raindrops are thinner than the dots of any picture.
+        let at = in.uv * 2.0 - 1.0;
+        let across = 1.0 - at.x * at.x;
+        picture.a = across * across * (1.0 - smoothstep(0.35, 1.0, abs(at.y)));
+    }
+    var solid = in.paint.a * picture.a;
+    if in.kind.z > 0.0 {
+        solid *= smoothstep(0.0, in.kind.z, in.world.y - in.kind.w);
+    } else {
+        solid *= step(in.kind.w, in.world.y);
+    }
+    let sunlight = lights.directional_lights[0].color.rgb * view.exposure / 3.14159;
+    var color = in.paint.rgb + in.by_sun.rgb * sunlight;
+@if(DISTANCE_FOG)
+    color = mix(color, fog.base_color.rgb, in.by_sun.a);
+    color *= solid;
+    if in.kind.x > 25.5 && in.kind.x < 29.5 {
+        color *= picture.rgb;
+    }
+    var cover = solid * (1.0 - in.kind.y);
+@if(DISTANCE_FOG) {
+    let away = distance(in.world, view.world_position);
+    let hidden = clamp((away - fog.be.x) / max(fog.be.y - fog.be.x, 0.01), 0.0, 1.0) * fog.base_color.a;
+    color = mix(color, fog.base_color.rgb * cover, hidden);
+}
+    return vec4(color, cover);
+}
+"#;
+
+fn prepare(
+    mut commands: Commands,
+    server: Res<AssetServer>,
+    mut assets: ResMut<DexAssets>,
+    mut shaders: ResMut<Assets<Shader>>,
+    mut meshes: ResMut<Assets<Mesh>>,
+    mut materials: ResMut<Assets<FallMaterial>>,
+) {
+    let source = format!("{FALL_WESL}{NOISE_WESL}");
+    let _ = shaders.insert(FALL_SHADER.id(), Shader::from_wesl(source, "embedded://dex/fall.wesl"));
+    let pictures = crate::fx::effect_pictures(&server);
+    assets.wait_for(pictures.clone().untyped());
+    let mesh = meshes.add(pieces());
+    for kind in Falling::ALL {
+        let material = materials.add(FallMaterial { values: FallValues::default(), pictures: pictures.clone() });
+        commands.spawn((kind, Mesh3d(mesh.clone()), MeshMaterial3d(material), Visibility::Hidden,
+                        NoFrustumCulling, NotShadowCaster, NotShadowReceiver));
+    }
+}
+
+/// Many squares, each with four numbers of its own. The last one says how early it is there.
+fn pieces() -> Mesh {
+    let mut seeds = Vec::with_capacity(PIECES * 4);
+    let mut corners = Vec::with_capacity(PIECES * 4);
+    let mut indices = Vec::with_capacity(PIECES * 6);
+    for piece in 0..PIECES as u32 {
+        let part = |what: u32| crate::land::dice(piece as i32, 900 + what as i32);
+        // The last number runs evenly from 0 to 1 over neighbours, so half a rain is half as dense.
+        let seed = [part(1), part(2), part(3), ((piece as f64 + 0.5) * 0.618_033_988_749_895).fract() as f32];
+        for corner in [[-1.0f32, -1.0], [1.0, -1.0], [1.0, 1.0], [-1.0, 1.0]] {
+            seeds.push(seed);
+            corners.push(corner);
+        }
+        indices.extend([0, 1, 2, 0, 2, 3].map(|corner| piece * 4 + corner));
+    }
+    Mesh::new(PrimitiveTopology::TriangleList, RenderAssetUsages::RENDER_WORLD)
+        .with_inserted_attribute(SEED, seeds)
+        .with_inserted_attribute(CORNER, corners)
+        .with_inserted_indices(Indices::U32(indices))
+}
+
+fn let_it_fall(
+    air: Res<DexAir>,
+    mut materials: ResMut<Assets<FallMaterial>>,
+    mut falling: Query<(&Falling, &MeshMaterial3d<FallMaterial>, &mut Visibility)>,
+) {
+    if !air.is_changed() {
+        return;
+    }
+    let light = air.light();
+    for (kind, material, mut shown) in &mut falling {
+        let share = kind.share(&air.weather);
+        shown.set_if_neq(if share > 0.0005 { Visibility::Inherited } else { Visibility::Hidden });
+        if share <= 0.0005 {
+            continue;
+        }
+        let values = FallValues {
+            above: light.above,
+            below: light.below,
+            speed: kind.speed(air.wind).extend(*kind as u8 as f32),
+            more: Vec4::new(share, 0.0, 0.0, 0.0),
+        };
+        if materials.get(&material.0).is_some_and(|material| material.values != values) {
+            if let Some(mut material) = materials.get_mut(&material.0) {
+                material.values = values;
+            }
+        }
+    }
+}
+
+/// Tells the sound of the host what one hears outside.
+fn sound_of_weather(
+    mut commands: Commands,
+    weather: Res<DexWeather>,
+    air: Res<DexAir>,
+    mut last: Local<(&'static str, i32)>,
+    mut before: Local<&'static str>,
+) {
+    if !weather.is_changed() && *before == air.around {
+        return;
+    }
+    *before = air.around;
+    // Under a roof and under water nobody hears the rain, whatever the game asks for.
+    let still = DexWeather::still();
+    let weather = if air.around.is_empty() { &*weather } else { &still };
+    let windy = ((weather.wind.length() - 3.5) / 8.0).clamp(0.0, 1.0);
+    let (kind, strength) = [("rain", weather.rain), ("snow", weather.snow * 0.8),
+                            ("dust", windy.max(weather.dust)), ("leaves", weather.leaves * 0.5)]
+        .into_iter()
+        .fold(("", 0.0), |most, next| if next.1 > most.1 { next } else { most });
+    let now = (kind, (strength * 10.0).round() as i32);
+    if *last != now {
+        *last = now;
+        crate::sound::weather(&mut commands, kind, now.1 as f32 / 10.0);
+    }
+}
+
+/// In a storm the sky flashes now and then, and the thunder follows.
+fn lightning(
+    mut commands: Commands,
+    time: Res<Time>,
+    mut air: ResMut<DexAir>,
+    calm: Res<crate::fx::DexCalm>,
+    cameras: Query<&GlobalTransform, With<Camera3d>>,
+    mut due: Local<f32>,
+    mut thunder: Local<f32>,
+    mut number: Local<u32>,
+) {
+    let delta = time.delta_secs();
+    if *thunder > 0.0 {
+        *thunder -= delta;
+        if *thunder <= 0.0 {
+            let ear = cameras.iter().next().map(|place| place.translation()).unwrap_or_default();
+            crate::sound::event(&mut commands, "thunder", ear + Vec3::new(60.0, 40.0, -60.0), 12.0);
+        }
+    }
+    if air.flash > 0.0 {
+        air.flash = (air.flash - delta * 3.2).max(0.0);
+    }
+    if air.weather.storm < 0.2 || delta <= 0.0 {
+        return;
+    }
+    *due -= delta;
+    if *due <= 0.0 {
+        *number += 1;
+        let part = (*number as f32 * 0.618_034).fract();
+        // A second, weaker flash follows at once every other time.
+        let double = *number % 2 == 1;
+        let bright = if double { 0.95 } else { 0.55 };
+        air.flash = if calm.flashes { bright } else { bright * crate::fx::CALM };
+        *due = if double { 0.16 } else { 4.0 + part * 9.0 };
+        *thunder = 0.7 + part * 1.8;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_sentence_becomes_weather() {
+        let weather = DexWeather::named("Pale winter sun, light snow, thin fog");
+        assert!((weather.snow - 0.35).abs() < 0.01 && weather.rain == 0.0);
+        assert!(weather.fog > 0.1 && weather.fog < 0.4);
+        assert_eq!(DexWeather::named("Heavy rain and strong wind").rain, 1.0);
+        assert!(DexWeather::named("Heavy rain and strong wind").wind.length() > 6.0);
+        assert_eq!(DexWeather::named("Sunny noon, no rain").rain, 0.0);
+        assert_eq!(DexWeather::named("Sandstorm at noon").dust, 1.0);
+        assert_eq!(DexWeather::named("Snow-covered ground, clear sky").snow, 0.0);
+        assert!(DexWeather::named("Thunderstorm at night").storm > 0.5);
+        assert!(DexWeather::named("Autumn evening, falling leaves").leaves > 0.5);
+        assert!(DexWeather::named("Wet streets after rain").wet > 0.5);
+        assert_eq!(DexWeather::named("Wet streets after rain").rain, 0.0);
+        assert_eq!(DexWeather::named(""), DexWeather::named("Blue sky"));
+    }
+
+    #[test]
+    fn weather_arrives() {
+        let (mut now, goal) = (DexWeather::clear(), DexWeather::rain(0.8));
+        for _ in 0..200 {
+            now = now.towards(&goal, 0.1);
+        }
+        assert_eq!(now, goal);
+        assert_eq!(DexWeather::clear().towards(&goal, 1.0), goal);
+    }
+}

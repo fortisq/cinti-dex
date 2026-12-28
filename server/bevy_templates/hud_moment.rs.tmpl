@@ -1,0 +1,237 @@
+//! What the screen shows between the last stroke of a round and the page of its result: the panels go, the title of the result
+//! comes, and paper or sparks fly when somebody has won. A grave game has neither. How long it lasts says moment.rs.
+//!
+//! Every piece is a plain sum of its number and the time, so the same moment looks the same twice.
+
+use bevy::prelude::*;
+
+use crate::hud::Hud;
+use crate::hud_menu::fitting;
+use crate::hud_paint::{boxed, mix, Pen, Sheet};
+
+/// What flies goes on behind the page of the result for so long.
+const FLIES: f32 = 6.0;
+/// The panels of the play screen are gone after so many seconds, and the title is there.
+const PANELS_GO: f32 = 0.35;
+const TITLE_COMES: f32 = 0.45;
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Shown {
+    /// What flies: "confetti", "sparks", or nothing.
+    pub sign: String,
+    pub won: bool,
+    /// The title of the page that comes next, and its tone.
+    pub title: String,
+    pub tone: String,
+    /// Seconds since the round has ended.
+    pub since: f32,
+}
+
+/// 0 to 1, soft at both ends.
+pub(crate) fn soft(part: f32) -> f32 {
+    let part = part.clamp(0.0, 1.0);
+    part * part * (3.0 - 2.0 * part)
+}
+
+/// A number from 0 to 1 that belongs to this piece for ever.
+fn of_its_own(piece: usize, what: u32) -> f32 {
+    let mut mixed = (piece as u32).wrapping_mul(0x9E37_79B1) ^ what.wrapping_mul(0x85EB_CA77);
+    mixed = (mixed ^ (mixed >> 15)).wrapping_mul(0x2C1B_3C6D);
+    mixed = (mixed ^ (mixed >> 12)).wrapping_mul(0x297A_2D39);
+    ((mixed ^ (mixed >> 15)) >> 8) as f32 / 16_777_216.0
+}
+
+pub(crate) fn step(hud: &mut Hud, seconds: f32) {
+    let over = hud.moment.as_mut().is_some_and(|shown| {
+        shown.since += seconds;
+        shown.since > FLIES
+    });
+    if over && hud.open.is_some() {
+        hud.moment = None;
+    }
+}
+
+/// How much of the play screen is left.
+pub(crate) fn panels(hud: &Hud) -> f32 {
+    hud.moment.as_ref().map_or(1.0, |shown| 1.0 - soft(shown.since / PANELS_GO))
+}
+
+/// Under the page of the result, or over the world while there is none yet.
+pub(crate) fn paint(sheet: &mut Sheet, hud: &Hud) {
+    let Some(shown) = &hud.moment else { return; };
+    let all = boxed(0.0, 0.0, sheet.size.x, sheet.size.y);
+    let comes = soft((shown.since - 0.1) / 0.8);
+    if hud.open.is_none() {
+        // Who has lost sees it grow darker; who has won wants to see it.
+        let (above, below) = if shown.won { (0.08, 0.20) } else { (0.40, 0.58) };
+        sheet.scrim(all, above * comes, below * comes, false);
+    }
+    match shown.sign.as_str() {
+        "confetti" => confetti(sheet, shown.since, hud.calm),
+        "sparks" => sparks(sheet, shown.since, hud.calm),
+        _ => {}
+    }
+    if hud.open.is_none() {
+        title(sheet, shown);
+    }
+}
+
+fn title(sheet: &mut Sheet, shown: &Shown) {
+    let comes = soft((shown.since - TITLE_COMES) / 0.5);
+    if comes <= 0.0 || shown.title.is_empty() {
+        return;
+    }
+    let fade = sheet.fade;
+    sheet.fade = fade * comes;
+    // Above the middle: there stands what the camera looks at.
+    let (wide, y) = (sheet.size.x, sheet.size.y * 0.24);
+    let tone = if shown.tone.is_empty() { "accent" } else { &shown.tone };
+    let (color, dark) = (sheet.glowing(tone), mix(sheet.dark(), sheet.glowing(tone), 0.06));
+    // It comes a little nearer while it appears.
+    let pen = fitting(sheet, &shown.title, 112.0 * (0.94 + 0.06 * comes), wide * 0.8);
+    let band = boxed(0.0, y - 92.0, wide, 184.0);
+    sheet.begin("the_moment", "moment", crate::hud_spec::Anchor::new(0, 0), band);
+    sheet.band(band, dark, 0.62);
+    for edge in [band.min.y, band.max.y - 2.0] {
+        let reach = wide * 0.38 * comes;
+        sheet.band(boxed(wide / 2.0 - reach, edge, reach * 2.0, 2.0), color, 0.8);
+    }
+    sheet.stand_on(Some((dark, 0.9)));
+    sheet.write(wide / 2.0, y, &shown.title, Pen { color, side: 0, ..pen });
+    sheet.fade = fade;
+}
+
+/// Paper out of the two lower corners: up at once, then slowly down, each piece turning its light and its dark side.
+fn confetti(sheet: &mut Sheet, since: f32, calm: bool) {
+    let light = sheet.on_world("text");
+    let colors = [sheet.glowing("accent"), sheet.glowing("good"), sheet.glowing("warn"), light, mix(sheet.glowing("accent"), light, 0.55)];
+    let (wide, high) = (sheet.size.x, sheet.size.y);
+    let air = 1.7;
+    for piece in 0..if calm { 26 } else { 120 } {
+        let own = |what: u32| of_its_own(piece, what);
+        let time = since - 0.4 * own(0);
+        if time <= 0.0 {
+            continue;
+        }
+        let left = piece % 2 == 0;
+        // How far the throw has carried it by now, of all that it carries.
+        let thrown = 1.0 - (-air * time).exp();
+        let across = wide * (0.06 + 0.52 * own(1)) * thrown + (time * (1.6 + 2.0 * own(2)) + 6.3 * own(3)).sin() * 22.0 * (1.0 - (-time).exp());
+        let sinks = (110.0 + 130.0 * own(4)) * (time - thrown / air).max(0.0);
+        let y = high + 20.0 - high * (0.55 + 0.62 * own(5)) * thrown + sinks;
+        let x = if left { across - 20.0 } else { wide + 20.0 - across };
+        if y > high + 30.0 {
+            continue;
+        }
+        let spins = if calm { 0.0 } else { time * (3.0 + 6.0 * own(6)) };
+        let facing = (spins + 6.3 * own(7)).cos();
+        let color = colors[(own(8) * colors.len() as f32) as usize % colors.len()];
+        let color = if facing < 0.0 { mix(color, Srgba::BLACK, 0.28) } else { color };
+        let gone = 1.0 - soft((since - (FLIES - 1.4)) / 1.2);
+        let size = Vec2::new((9.0 + 7.0 * own(9)) * facing.abs().max(0.14), 14.0 + 12.0 * own(10));
+        let turn = 6.3 * own(11) + if calm { 0.0 } else { time * (own(12) - 0.5) * 3.0 };
+        sheet.scrap(Rect::from_center_size(Vec2::new(x, y), size), color.with_alpha(0.95 * gone), 1.0, turn);
+    }
+}
+
+/// Embers that rise from below, and first a sheaf of them out of both corners.
+fn sparks(sheet: &mut Sheet, since: f32, calm: bool) {
+    // Embers are warm in every look, with a touch of its own colour.
+    let hot = mix(sheet.glowing("warn"), sheet.glowing("accent"), 0.12);
+    let (wide, high) = (sheet.size.x, sheet.size.y);
+    let gone = 1.0 - soft((since - (FLIES - 1.4)) / 1.2);
+    for piece in 0..if calm { 16 } else { 78 } {
+        let own = |what: u32| of_its_own(piece, what);
+        let life = 1.8 + 1.8 * own(0);
+        // Each one comes again until nothing rises any more.
+        let time = since - 0.3 - 1.6 * own(1);
+        if time <= 0.0 || time - time % life > FLIES - 3.0 {
+            continue;
+        }
+        let age = time % life / life;
+        let x = wide * own(2) + (age * 5.0 + 6.3 * own(3)).sin() * 34.0;
+        let y = high + 14.0 - high * (0.35 + 0.55 * own(4)) * age;
+        let glows = (1.0 - age) * (if calm { 0.8 } else { 0.65 + 0.35 * (time * 11.0 + 6.3 * own(5)).sin() });
+        let size = 4.0 + 6.0 * own(6) * (1.0 - 0.5 * age);
+        let color = mix(hot, Srgba::WHITE, 0.55 * (1.0 - age));
+        sheet.scrap(Rect::from_center_size(Vec2::new(x, y), Vec2::splat(size * 2.6)), hot.with_alpha(0.16 * glows * gone), size * 1.3, 0.0);
+        sheet.scrap(Rect::from_center_size(Vec2::new(x, y), Vec2::splat(size)), color.with_alpha(glows * gone), size * 0.5, 0.0);
+    }
+    if calm {
+        return;
+    }
+    for piece in 0..64 {
+        let own = |what: u32| of_its_own(piece + 500, what);
+        let (time, life) = (since - 0.12 * own(0), 0.8 + 0.7 * own(1));
+        if time <= 0.0 || time >= life {
+            continue;
+        }
+        let side = if piece % 2 == 0 { 1.0 } else { -1.0 };
+        let steep = 0.75 + 0.62 * own(2);
+        let fast = high * (0.7 + 0.8 * own(3));
+        let speed = Vec2::new(side * steep.cos() * fast, -steep.sin() * fast + 900.0 * time);
+        let from = Vec2::new(if side > 0.0 { -10.0 } else { wide + 10.0 }, high + 10.0);
+        let at = from + Vec2::new(side * steep.cos() * fast * time, -steep.sin() * fast * time + 450.0 * time * time);
+        let left = 1.0 - time / life;
+        let size = Vec2::new((speed.length() * 0.035).clamp(6.0, 60.0), 3.4);
+        let color = mix(hot, Srgba::WHITE, 0.7 * left);
+        sheet.scrap(Rect::from_center_size(at, size), color.with_alpha(left.sqrt()), 1.7, speed.y.atan2(speed.x));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::hud_skin::Skin;
+    use crate::hud_spec::Spec;
+    use std::collections::BTreeMap;
+    use std::path::Path;
+
+    const PAGES: &str = r#"{"play":[{"id":"hp","type":"vital","title":"Life"}],"screens":{"victory":{"title":"Victory","tone":"good","items":[
+        {"id":"again","type":"button","text":"Again"}]}}}"#;
+
+    fn drawn(hud: &Hud) -> (usize, Vec<String>, usize) {
+        let skin = Skin::read(Path::new("no/theme"), &BTreeMap::new());
+        let sheet = crate::hud_draw::paint(hud, &skin, Vec2::new(1920.0, 1080.0), 1.0, &[], &[]);
+        assert!(sheet.drawings.iter().all(|drawing| drawing.rect.min.is_finite() && drawing.rect.max.is_finite()));
+        let words = sheet.seen.texts.iter().map(|text| text.full.clone()).collect();
+        (sheet.drawings.len(), words, sheet.seen.widgets.iter().filter(|widget| widget.id == "hp").count())
+    }
+
+    fn at(sign: &str, since: f32, calm: bool) -> Hud {
+        let mut hud = Hud::default();
+        hud.begin(Spec::parse(PAGES).unwrap());
+        hud.calm = calm;
+        hud.value("hp", 0.5);
+        hud.moment = Some(Shown { sign: sign.into(), won: sign != "", title: "Victory".into(), tone: "good".into(), since });
+        hud
+    }
+
+    #[test]
+    fn the_panels_go_the_title_comes_and_something_flies() {
+        let plain = drawn(&at("", 0.0, false));
+        assert_eq!(plain.2, 1, "the play screen is still there");
+        let (many, words, panels) = drawn(&at("confetti", 1.2, false));
+        assert!(many > 80 && words.iter().any(|word| word.eq_ignore_ascii_case("victory")) && panels == 0, "{many} {words:?} {panels}");
+        assert!(drawn(&at("sparks", 0.5, false)).0 > 40);
+        // Who wants no flashes gets a few that turn slowly, and a grave game nothing at all.
+        assert!(drawn(&at("confetti", 1.2, true)).0 < 40);
+        assert!(drawn(&at("", 1.2, false)).0 < 12);
+        for step in 0..40 {
+            for sign in ["confetti", "sparks", ""] {
+                drawn(&at(sign, step as f32 * 0.2, step % 2 == 0));
+            }
+        }
+    }
+
+    #[test]
+    fn it_goes_on_behind_the_page_of_the_result_and_then_it_is_over() {
+        let mut hud = at("confetti", 2.0, false);
+        hud.screen("victory");
+        let words = |hud: &Hud| drawn(hud).1.iter().filter(|word| word.eq_ignore_ascii_case("victory")).count();
+        assert_eq!(words(&hud), 1, "one title, that of the page");
+        assert!(drawn(&hud).0 > 80);
+        step(&mut hud, FLIES);
+        assert!(hud.moment.is_none());
+    }
+}

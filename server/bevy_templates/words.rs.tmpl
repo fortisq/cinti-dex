@@ -1,0 +1,246 @@
+//! The words the host says itself: under a menu, on a switch, in the question before something is lost, on the pages it
+//! makes when hud.json has none. This table is the only place they stand in; `word("resume")` answers one of them in the
+//! language of the game. A new language is one more column.
+
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use crate::hud_spec::Spec;
+
+/// How a language is called in hud.json ("language": "de"), in the order of the columns below.
+const LANGUAGES: [&str; 2] = ["en", "de"];
+
+const WORDS: &[(&str, [&str; 2])] = &[
+    // Hints and switches of every menu.
+    ("choose", ["Choose", "Wählen"]),
+    ("back", ["Back", "Zurück"]),
+    ("on", ["On", "An"]),
+    ("off", ["Off", "Aus"]),
+    ("controls", ["Controls", "Steuerung"]),
+    ("close", ["Close", "Schließen"]),
+    ("empty_slot", ["Nothing in this slot", "Hier ist nichts drin"]),
+    ("loading", ["Loading...", "Lädt..."]),
+    // The pages the host makes itself.
+    ("start", ["Start", "Starten"]),
+    ("continue", ["Continue", "Fortsetzen"]),
+    ("new_game", ["New game", "Neues Spiel"]),
+    ("paused", ["Paused", "Pause"]),
+    ("resume", ["Resume", "Weiter"]),
+    ("restart", ["Start again", "Neu beginnen"]),
+    ("main_menu", ["Main menu", "Hauptmenü"]),
+    ("quit", ["Quit", "Beenden"]),
+    ("settings", ["Settings", "Einstellungen"]),
+    ("music", ["Music", "Musik"]),
+    ("sounds", ["Sounds", "Geräusche"]),
+    ("full_screen", ["Full screen", "Ganzer Bildschirm"]),
+    // The settings (hud_settings.rs). A word with "_line" says in one sentence what the line does.
+    ("group_sound", ["Sound", "Ton"]),
+    ("group_picture", ["Picture", "Bild"]),
+    ("group_game", ["Game", "Spiel"]),
+    ("group_help", ["Help", "Hilfe"]),
+    ("everything", ["Everything", "Alles"]),
+    ("effects", ["Effects", "Effekte"]),
+    ("surroundings", ["Surroundings", "Umgebung"]),
+    ("speech", ["Voices", "Stimmen"]),
+    ("full_screen_line", ["F11 does the same at any time.", "Das geht auch jederzeit mit F11."]),
+    ("brightness", ["Brightness", "Helligkeit"]),
+    ("brightness_line", ["Too dark to see? Move it to the right.", "Zu dunkel? Schieb es nach rechts."]),
+    ("shaking", ["Shaking picture", "Wackelndes Bild"]),
+    ("shaking_line", ["The picture shakes when something explodes.", "Das Bild wackelt, wenn etwas explodiert."]),
+    ("flashes", ["Bright flashes", "Grelle Blitze"]),
+    ("flashes_line", ["Off: softer light from shots, explosions and lightning.", "Aus: sanfteres Licht bei Schüssen, Explosionen und Gewitter."]),
+    ("blood", ["Blood", "Blut"]),
+    ("view_speed", ["Speed of the view", "Geschwindigkeit der Kamera"]),
+    ("view_speed_line", ["How fast the view turns with the mouse.", "Wie schnell sich die Kamera mit der Maus dreht."]),
+    ("upside_down", ["Up and down swapped", "Oben und unten vertauscht"]),
+    ("upside_down_line", ["On: pushing the mouse forward looks down.", "An: Maus nach vorn schaut nach unten."]),
+    ("all_keys", ["All keys", "Alle Tasten"]),
+    ("erase", ["Erase my progress", "Meinen Fortschritt löschen"]),
+    ("erase_line", ["Best times, opened maps and everything else the game has kept.",
+                    "Bestzeiten, freie Karten und alles andere, was das Spiel sich gemerkt hat."]),
+    ("steps_again", ["Show the first steps again", "Die ersten Schritte noch einmal zeigen"]),
+    ("steps_again_line", ["The small hints from the beginning of the game.", "Die kleinen Hinweise vom Anfang des Spiels."]),
+    ("steps_come", ["They are back when you play on.", "Sie sind wieder da, sobald du weiterspielst."]),
+    ("credits", ["Credits", "Mitwirkende"]),
+    ("won", ["You did it", "Geschafft"]),
+    ("lost", ["Not this time", "Diesmal nicht"]),
+    ("play_again", ["Play again", "Noch einmal"]),
+    ("play_on", ["Keep playing", "Weiterspielen"]),
+    ("try_again", ["Try again", "Noch ein Versuch"]),
+    ("no_next", ["All done", "Alles geschafft"]),
+    // One level after the other, and the best result of each (levels.rs, hud_levels.rs). {} is what belongs there.
+    ("levels", ["Levels", "Level"]),
+    ("choose_level", ["Choose a level", "Such dir ein Level aus"]),
+    ("play", ["Play", "Spielen"]),
+    ("next_level", ["Next", "Als Nächstes"]),
+    ("go_on", ["Next", "Weiter"]),
+    // The page of a result says what one could try, and the ending of the whole game (hud_ending.rs).
+    ("hint_step", ["Not tried yet: {}", "Noch nicht probiert: {}"]),
+    ("hint_goal", ["What counts: {}", "Darauf kommt es an: {}"]),
+    ("the_ending", ["See the ending", "Zum Ende"]),
+    ("ending_again", ["See the ending again", "Das Ende noch einmal sehen"]),
+    ("hold_names", ["Hold", "Anhalten"]),
+    ("thanks", ["Thank you for playing", "Danke fürs Spielen"]),
+    ("levels_done", ["{} of {} done", "{} von {} geschafft"]),
+    ("win_first", ["Win {} first", "Gewinne zuerst: {}"]),
+    ("solve_first", ["Solve {} first", "Löse zuerst: {}"]),
+    ("finish_first", ["Finish {} first", "Schaffe zuerst: {}"]),
+    ("new_in_it", ["New: {}", "Neu: {}"]),
+    ("how_hard", ["How hard", "Wie schwer"]),
+    ("best_is", ["Best: {}", "Bestwert: {}"]),
+    ("new_best", ["New best!", "Neuer Bestwert!"]),
+    ("before", ["before: {}", "vorher: {}"]),
+    ("decimal", [".", ","]),
+    ("fell_over", ["Sorry, the game had to stop because something in it went wrong.",
+                   "Das Spiel musste leider aufhören, weil darin etwas schiefging."]),
+    ("fell_over_note", ["A note about it, for whoever made the game, is here:", "Eine Notiz dazu, für den Macher des Spiels, liegt hier:"]),
+    ("card_failed", ["The graphics card or its driver has stopped the game. A newer driver usually helps.",
+                     "Die Grafikkarte oder ihr Treiber hat das Spiel beendet. Meist hilft ein neuerer Treiber."]),
+    ("stood_still", ["The last time the game stood still and had to be closed.",
+                     "Beim letzten Mal ist das Spiel stehen geblieben und musste geschlossen werden."]),
+    ("ended_suddenly", ["The last time the game ended in the middle.",
+                        "Beim letzten Mal hat das Spiel mittendrin aufgehört."]),
+    ("log_note", ["What happened then is written down here, for whoever made the game:", "Was da passiert ist, steht hier, für den Macher des Spiels:"]),
+    //[real]
+    ("card_again", ["The graphics card ran out of room. The game starts again with smaller pictures.",
+                    "Auf der Grafikkarte war kein Platz mehr. Das Spiel startet noch einmal mit kleineren Bildern."]),
+    //[end]
+    ("card_full", ["The graphics card has no room left for this game. Closing other programs usually helps.",
+                   "Auf der Grafikkarte ist kein Platz mehr für dieses Spiel. Meist hilft es, andere Programme zu schließen."]),
+    ("not_kept", ["Your choices could not be saved on this PC.", "Deine Einstellungen konnten auf diesem PC nicht gespeichert werden."]),
+    // The first steps of a new player (first_steps.rs, hud_steps.rs): praise, and keys that have another name.
+    ("step_good", ["Good!", "Gut!"]),
+    ("step_right", ["Just like that!", "Genau so!"]),
+    ("step_well", ["Well done!", "Gut gemacht!"]),
+    ("step_last", ["Now you know how it works!", "Jetzt weißt du, wie es geht!"]),
+    ("key_space", ["Space", "Leertaste"]),
+    ("key_shift", ["Shift", "Umschalt"]),
+    ("key_ctrl", ["Ctrl", "Strg"]),
+    ("key_del", ["Del", "Entf"]),
+    ("key_back", ["Backspace", "Rücktaste"]),
+    // A long game that saves itself (long.rs, hud_saved.rs).
+    ("saved", ["Saved", "Gespeichert"]),
+    ("save_failed", ["Your game could not be saved", "Dein Spiel konnte nicht gespeichert werden"]),
+    ("save_earlier", ["The newest save was damaged, so you go on from the one before it.",
+                      "Der neueste Spielstand war beschädigt. Du spielst mit dem davor weiter."]),
+    ("save_before", ["Your last game was damaged. Here is the one you played before it.",
+                     "Dein letztes Spiel war beschädigt. Hier ist das, das du davor gespielt hast."]),
+    ("save_lost", ["Your saved game was damaged and cannot be opened any more. We are sorry.",
+                   "Dein Spielstand war beschädigt und lässt sich nicht mehr öffnen. Das tut uns leid."]),
+    ("save_other", ["Your saved game comes from another version and does not fit this one. It is still there, but you begin anew here.",
+                    "Dein Spielstand stammt aus einer anderen Version und passt nicht zu dieser. Er ist noch da, aber hier beginnst du neu."]),
+    ("played_minutes", ["{} min played", "{} Min. gespielt"]),
+    ("played_hours", ["{} h {} min played", "{} Std. {} Min. gespielt"]),
+    ("save_held", ["Another program is holding your newest save. As soon as it lets go, your game is here again.",
+                   "Ein anderes Programm hält deinen neuesten Spielstand fest. Sobald es ihn freigibt, ist dein Spiel wieder da."]),
+    ("save_older", ["Your newest save comes from another version of the game. It is still there, and here you go on from an older one.",
+                    "Dein neuester Spielstand stammt aus einer anderen Version. Er ist noch da, und hier spielst du mit einem älteren weiter."]),
+    ("save_partly", ["This is a new version of the game, and a part of your save does not fit any more. The old save is still there.",
+                     "Das ist eine neue Version des Spiels, und ein Teil deines Spielstands passt nicht mehr. Der alte ist noch da."]),
+    ("save_waits", ["Your game cannot be saved on this PC right now. It is tried again as long as the game is open.",
+                    "Dein Spiel lässt sich auf diesem PC gerade nicht speichern. Es wird weiter versucht, solange das Spiel offen ist."]),
+    ("game_before", ["Back to: {}", "Zurück zu: {}"]),
+    ("ask_new_line", ["The game you have now is kept. The settings bring it back under \"Help\".",
+                      "Dein jetziges Spiel bleibt erhalten. Du findest es in den Einstellungen unter \"Hilfe\"."]),
+    ("ask_unsaved_line", ["Your game cannot be saved on this PC right now. What you have done since the last time would be lost.",
+                          "Dein Spiel lässt sich auf diesem PC gerade nicht speichern. Was du seit dem letzten Mal geschafft hast, ginge verloren."]),
+    // The question before something is lost.
+    ("ask_again", ["Start again?", "Neu beginnen?"]),
+    ("ask_menu", ["Go to the main menu?", "Zum Hauptmenü?"]),
+    ("ask_quit", ["Quit the game?", "Spiel beenden?"]),
+    ("ask_before", ["Go to your other game?", "Zu deinem anderen Spiel?"]),
+    ("ask_start", ["Start something new?", "Etwas Neues beginnen?"]),
+    ("ask_line", ["What you have done since you started is lost.", "Was du seit dem Start geschafft hast, geht verloren."]),
+    ("ask_stay", ["Keep playing", "Weiterspielen"]),
+    ("ask_erase", ["Erase your progress?", "Fortschritt löschen?"]),
+    ("ask_erase_line", ["Everything the game has kept is gone, and you begin as on the first day. Your settings stay.",
+                        "Alles, was das Spiel sich gemerkt hat, ist dann weg, und du beginnst wie am ersten Tag. Deine Einstellungen bleiben."]),
+    ("ask_keep", ["Keep it", "Behalten"]),
+    ("ask_go_erase", ["Erase it", "Löschen"]),
+];
+
+static SPOKEN: AtomicUsize = AtomicUsize::new(0);
+
+#[cfg(test)]
+thread_local! {
+    static ONLY_HERE: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+}
+
+/// Does `work` in the language of these menus, while the other tests go on in theirs.
+#[cfg(test)]
+pub(crate) fn in_language<T>(spec: &Spec, work: impl FnOnce() -> T) -> T {
+    let before = ONLY_HERE.replace(Some(language_of(spec)));
+    let done = work();
+    ONLY_HERE.set(before);
+    done
+}
+
+/// This word in the language of the game.
+pub fn word(name: &str) -> &'static str {
+    #[cfg(test)]
+    if let Some(language) = ONLY_HERE.get() {
+        return word_in(language, name);
+    }
+    word_in(SPOKEN.load(Ordering::Relaxed), name)
+}
+
+fn word_in(language: usize, name: &str) -> &'static str {
+    let row = WORDS.iter().find(|(known, _)| *known == name);
+    debug_assert!(row.is_some(), "the host has no word \"{name}\"");
+    row.map_or("", |(_, words)| words.get(language).or(words.first()).copied().unwrap_or(""))
+}
+
+/// Is there such a word?
+pub fn knows(name: &str) -> bool {
+    WORDS.iter().any(|(known, _)| *known == name)
+}
+
+/// From now on the host speaks as the menus of this game do.
+pub fn speak_like(spec: &Spec) {
+    SPOKEN.store(language_of(spec), Ordering::Relaxed);
+}
+
+/// What hud.json says, or else the language in which most of the buttons are written that every game has.
+fn language_of(spec: &Spec) -> usize {
+    let said = spec.language.to_lowercase();
+    if let Some(place) = LANGUAGES.iter().position(|name| said == *name || said.starts_with(&format!("{name}-"))) {
+        return place;
+    }
+    let buttons: Vec<String> = spec.screens.values().flat_map(|screen| &screen.items)
+        .map(|item| item.word("text").to_lowercase()).collect();
+    let common = ["back", "resume", "main_menu", "quit", "settings", "music", "sounds", "restart", "start", "full_screen"];
+    let hits = |language: usize| {
+        let known: Vec<String> = common.iter().map(|name| word_in(language, name).to_lowercase()).collect();
+        buttons.iter().filter(|text| known.contains(text)).count()
+    };
+    (1..LANGUAGES.len()).fold(0, |best, language| if hits(language) > hits(best) { language } else { best })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn spec(more: &str, back: &str, quit: &str) -> Spec {
+        let text = r#"{MORE"play":[],"screens":{"main_menu":{"items":[{"id":"quit","type":"button","text":"QUIT"}]},
+            "settings":{"items":[{"id":"settings_back","type":"button","text":"BACK","back":true}]}}}"#;
+        Spec::parse(&text.replace("MORE", more).replace("QUIT", quit).replace("BACK", back)).unwrap()
+    }
+
+    #[test]
+    fn the_host_speaks_the_language_of_the_menus() {
+        assert_eq!(language_of(&spec("", "Back", "Quit")), 0);
+        assert_eq!(language_of(&spec("", "Zurück", "Beenden")), 1);
+        assert_eq!(language_of(&spec("", "Abmarsch", "Ende")), 0);
+        // What hud.json says counts more than a guess.
+        assert_eq!(language_of(&spec(r#""language":"de-AT","#, "Back", "Quit")), 1);
+        assert_eq!(language_of(&spec(r#""language":"en","#, "Zurück", "Beenden")), 0);
+    }
+
+    #[test]
+    fn every_word_is_there_in_every_language() {
+        for (name, words) in WORDS {
+            assert!(words.iter().all(|word| !word.trim().is_empty()), "{name}");
+            assert_eq!(WORDS.iter().filter(|(other, _)| other == name).count(), 1, "{name}");
+        }
+        assert_eq!(word_in(1, "ask_stay"), "Weiterspielen");
+    }
+}

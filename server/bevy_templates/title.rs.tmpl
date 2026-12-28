@@ -1,0 +1,574 @@
+//! The first minute of the game. From the first moment there is a picture: the window opens only when it can show the page
+//! of the loading, that page goes when the world behind it is really drawn, and the name and the buttons of the title
+//! arrive one after the other (hud_title.rs).
+//!
+//! Only in a game that hands its rounds over (flow.rs), and never in a film or a photo: every other game begins as ever.
+
+//[plain]
+use bevy::camera::visibility::NoFrustumCulling;
+//[end]
+use bevy::camera::visibility::{RenderLayers, VisibilitySystems};
+use bevy::asset::io::{AssetReader, AssetReaderError, AssetSourceBuilder, AssetSourceId, PathStream, Reader};
+use bevy::input::InputSystems;
+use bevy::prelude::*;
+use bevy::render::render_resource::{PipelineCache, PipelineDescriptor};
+use bevy::render::{Render, RenderApp, RenderSystems};
+use bevy::window::PrimaryWindow;
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::Mutex;
+use std::task::{Poll, Waker};
+use std::time::Instant;
+
+use crate::actors::DexAssets;
+use crate::closed::Files;
+use crate::flow::DexFlow;
+use crate::hud::{Hud, HudClick};
+use crate::hud_title::{Loading, OPENING_SECONDS};
+
+/// The page of the loading melts into the title in this time.
+const MELTS_SECONDS: f32 = 0.7;
+//[plain]
+/// Pictures in a row without a missing shader before something counts as drawn.
+const CALM_FRAMES: u32 = 6;
+/// Nobody waits longer than this for the last shader of the world...
+const LONGEST_WARM_UP: f32 = 20.0;
+//[end]
+/// ... and for the first ones of the page.
+const LONGEST_HIDDEN: f32 = 5.0;
+/// The page is there for so many pictures before the world is asked for.
+const PAGE_FIRST: u32 = 3;
+/// Between two levels: a shorter wait than this needs no page, a longer one than that is given up.
+const SHORT_WAIT: f32 = 0.12;
+const LONGEST_BETWEEN: f32 = 20.0;
+
+// ---------------------------------------------------------------------------
+// The files of the page first
+// ---------------------------------------------------------------------------
+
+/// Who waits at the gate; None = it is open.
+static GATE: Mutex<Option<Vec<Waker>>> = Mutex::new(None);
+
+/// The engine reads its own shaders with the same few workers that unpack the models of the game. With fifty models before
+/// them the shaders of the page came seconds late, and so did the window. So the files of the game wait here until the page
+/// is on the screen. Whatever the engine brings along itself does not come this way.
+struct Gate(Files);
+
+async fn through_the_gate() {
+    std::future::poll_fn(|context| {
+        match GATE.lock().unwrap_or_else(|broken| broken.into_inner()).as_mut() {
+            Some(waiting) => {
+                waiting.push(context.waker().clone());
+                Poll::Pending
+            }
+            None => Poll::Ready(()),
+        }
+    }).await
+}
+
+impl AssetReader for Gate {
+    async fn read<'a>(&'a self, path: &'a Path) -> Result<impl Reader + 'a, AssetReaderError> {
+        through_the_gate().await;
+        AssetReader::read(&self.0, path).await
+    }
+
+    async fn read_meta<'a>(&'a self, path: &'a Path) -> Result<impl Reader + 'a, AssetReaderError> {
+        through_the_gate().await;
+        AssetReader::read_meta(&self.0, path).await
+    }
+
+    async fn read_directory<'a>(&'a self, path: &'a Path) -> Result<Box<PathStream>, AssetReaderError> {
+        through_the_gate().await;
+        AssetReader::read_directory(&self.0, path).await
+    }
+
+    async fn is_directory<'a>(&'a self, path: &'a Path) -> Result<bool, AssetReaderError> {
+        AssetReader::is_directory(&self.0, path).await
+    }
+}
+
+/// main.rs, before the engine is there: says where the files of the game come from (closed.rs). When somebody `looks`, they
+/// wait from here on until `open_the_gate`.
+pub fn hold_the_files(app: &mut App, looks: bool) {
+    if looks {
+        *GATE.lock().unwrap_or_else(|broken| broken.into_inner()) = Some(Vec::new());
+    }
+    app.register_asset_source(AssetSourceId::Default, AssetSourceBuilder::platform_default("assets", None)
+        .with_reader(|| Box::new(Gate(Files::of_the_game()))));
+}
+
+fn open_the_gate() {
+    let waiting = GATE.lock().unwrap_or_else(|broken| broken.into_inner()).take();
+    waiting.into_iter().flatten().for_each(Waker::wake);
+}
+
+// ---------------------------------------------------------------------------
+// What is drawn already
+// ---------------------------------------------------------------------------
+
+/// Shaders the graphics card does not have yet: all of them, and those that the page of the loading needs.
+/// Counted in the engine's drawing half.
+static WAITING: AtomicUsize = AtomicUsize::new(0);
+static OF_THE_PAGE: AtomicUsize = AtomicUsize::new(1);
+/// The most that were missing at once: then one knows how far it is.
+static MOST: AtomicUsize = AtomicUsize::new(0);
+/// The world is kept out of the picture until the page of the loading is there.
+static KEPT_OUT: AtomicBool = AtomicBool::new(false);
+/// Nobody asks any more.
+static ALL_THERE: AtomicBool = AtomicBool::new(false);
+
+fn count_waiting(shaders: Res<PipelineCache>) {
+    if ALL_THERE.load(Ordering::Relaxed) {
+        return;
+    }
+    let waiting: Vec<usize> = shaders.waiting_pipelines().collect();
+    let of_the_page = shaders.pipelines().enumerate().filter(|(number, one)| {
+        waiting.contains(number) && match &one.descriptor {
+            PipelineDescriptor::RenderPipelineDescriptor(what) => what.label.as_deref().is_some_and(is_of_the_page),
+            _ => false,
+        }
+    }).count();
+    WAITING.store(waiting.len(), Ordering::Relaxed);
+    if !KEPT_OUT.load(Ordering::Relaxed) {
+        MOST.fetch_max(waiting.len(), Ordering::Relaxed);
+    }
+    OF_THE_PAGE.store(of_the_page, Ordering::Relaxed);
+}
+
+/// How the engine calls the shaders that bring plates, pictures and words onto the screen.
+fn is_of_the_page(label: &str) -> bool {
+    label.starts_with("ui_") || ["tonemapping", "upscaling", "blit"].iter().any(|name| label.contains(name))
+}
+
+/// main.rs: nothing of the world has been asked for yet, so it is not drawn either.
+pub fn still_kept_out() -> bool {
+    KEPT_OUT.load(Ordering::Relaxed)
+}
+
+/// Marks what is kept out: every eye and every light.
+#[derive(Component)]
+pub(crate) struct KeptOut;
+
+/// The shaders of a whole world are made ready in one go, which takes seconds, and the few that the page needs would wait
+/// in the same line. So the page comes first, and the world is asked for when the page is on the screen.
+fn keep_the_world_out(
+    mut commands: Commands,
+    way: Res<Way>,
+    new: Query<Entity, (Or<(With<Camera>, With<DirectionalLight>, With<PointLight>, With<SpotLight>)>, Without<RenderLayers>)>,
+    kept: Query<(Entity, Option<&RenderLayers>), With<KeptOut>>,
+) {
+    if way.shown < PAGE_FIRST {
+        for entity in &new {
+            commands.entity(entity).try_insert((RenderLayers::none(), KeptOut));
+        }
+        return;
+    }
+    if !KEPT_OUT.load(Ordering::Relaxed) {
+        return;
+    }
+    for (entity, layers) in &kept {
+        // The game may have said itself in the meantime what this eye sees.
+        if layers == Some(&RenderLayers::none()) {
+            commands.entity(entity).try_remove::<RenderLayers>();
+        }
+        commands.entity(entity).try_remove::<KeptOut>();
+    }
+    KEPT_OUT.store(false, Ordering::Relaxed);
+    open_the_gate();
+}
+
+/// How much of what was missing is there, 0 to 1.
+fn drawn() -> f32 {
+    match MOST.load(Ordering::Relaxed) {
+        0 => 0.0,
+        most => 1.0 - WAITING.load(Ordering::Relaxed) as f32 / most as f32,
+    }
+}
+
+//[plain]
+/// Everything is drawn once behind the page before the player sees the world: also what stands behind the camera. A shader
+/// that is first needed in the middle of the game halts it, or lets a thing appear seconds late. A realistic game has its
+/// own for that, which knows its smoke and its snow too (pace.rs).
+#[derive(Resource, Default)]
+pub struct WarmUp {
+    began: Option<Instant>,
+    frames: u32,
+    calm: u32,
+    over: bool,
+}
+
+impl WarmUp {
+    /// main.rs, when all models are there: asks for it, and says when it is done.
+    pub fn over(&mut self) -> bool {
+        self.began.get_or_insert_with(Instant::now);
+        self.over
+    }
+
+    /// One more picture with so many shaders still missing. The first ones do not count: what they draw has not been asked for.
+    fn step(&mut self, waiting: usize, seconds: f32) {
+        self.frames += 1;
+        self.calm = if waiting == 0 && self.frames > 3 { self.calm + 1 } else { 0 };
+        self.over = self.calm >= CALM_FRAMES || seconds > LONGEST_WARM_UP;
+    }
+}
+
+/// Drawn for the warm-up although the camera does not see it.
+#[derive(Component)]
+struct Fetched;
+
+fn warm_up(
+    mut commands: Commands,
+    mut warm: ResMut<WarmUp>,
+    unseen: Query<Entity, (With<Mesh3d>, Without<NoFrustumCulling>)>,
+    fetched: Query<Entity, With<Fetched>>,
+) {
+    let Some(began) = warm.began.filter(|_| !warm.over) else { return; };
+    let (waiting, seconds) = (WAITING.load(Ordering::Relaxed), began.elapsed().as_secs_f32());
+    warm.step(waiting, seconds);
+    if !warm.over {
+        commands.try_insert_batch(unseen.iter().map(|entity| (entity, (NoFrustumCulling, Fetched))).collect::<Vec<_>>());
+        return;
+    }
+    if waiting > 0 {
+        warn!("DEX_TITLE {waiting} shaders are still missing after {seconds:.0} s: the game begins without them");
+    }
+    for entity in &fetched {
+        commands.entity(entity).try_remove::<(NoFrustumCulling, Fetched)>();
+    }
+}
+//[end]
+
+// ---------------------------------------------------------------------------
+// From the first moment to the title, and between two levels
+// ---------------------------------------------------------------------------
+
+#[derive(Resource)]
+struct Way {
+    began: Instant,
+    /// The window is open.
+    open: bool,
+    frames: u32,
+    calm: u32,
+    /// Pictures of the page since the window is open.
+    shown: u32,
+    /// The most things that were waited for at once.
+    most: usize,
+    /// How many were asked for when all was there.
+    asked: usize,
+    waits: Option<f32>,
+    /// How fast the clock ran before it was held for the page between two levels.
+    held: Option<f32>,
+}
+
+/// After the game has said whether the host does this. `as_made`: a film or a photo shows the game as it was made.
+pub fn plugin(app: &mut App, as_made: bool) {
+    if as_made {
+        open_the_gate();
+        return;
+    }
+    //[plain]
+    app.init_resource::<WarmUp>().add_systems(PostUpdate, warm_up);
+    //[end]
+    if let Some(render) = app.get_sub_app_mut(RenderApp) {
+        render.add_systems(Render, count_waiting.in_set(RenderSystems::Cleanup));
+    }
+    // A game that turns its own pages has the curtain of main.rs in place of the page of the host. All else is the same:
+    // Example Game was a black window for eight seconds, and then its menu stood on nothing.
+    let guided = app.world().resource::<DexFlow>().handed_over() && app.world().resource::<Hud>().present();
+    // An open window is white or black until the graphics card has drawn into it. That takes seconds the first time.
+    let mut windows = app.world_mut().query_filtered::<&mut Window, With<PrimaryWindow>>();
+    for mut window in windows.iter_mut(app.world_mut()) {
+        window.visible = false;
+    }
+    KEPT_OUT.store(true, Ordering::Relaxed);
+    // Not with RenderAssetBytesPerFrame, although the line would run more evenly: what the engine puts off with it is
+    // sometimes never drawn (a tower was missing in three of eight starts).
+    app.insert_resource(Way { began: Instant::now(), open: false, frames: 0, calm: 0, shown: 0, most: 1, asked: 0, waits: None, held: None })
+        .add_systems(PostUpdate, keep_the_world_out.before(VisibilitySystems::CheckVisibility))
+        // Never in "Last": the engine tells the system there which windows are open. What is said after that is told one
+        // picture later, and that picture never comes, because the engine waits for a window that is still closed.
+        .add_systems(PostUpdate, open_the_window.after(crate::flow::settle).before(crate::hud_draw::draw));
+    if !guided {
+        app.add_systems(PostUpdate, nobody_waits.after(open_the_window));
+        return;
+    }
+    let mut hud = app.world_mut().resource_mut::<Hud>();
+    (hud.loading, hud.opening) = (Some(Loading::begin()), Some(0.0));
+    app.add_systems(PostUpdate, (follow, between).chain().after(open_the_window).before(crate::hud_draw::draw));
+    hear(app);
+    crate::title_view::plugin(app);
+}
+
+/// Where no page follows the loading (`follow`), the counting has to end as well.
+fn nobody_waits(assets: Res<DexAssets>) {
+    if assets.ready {
+        ALL_THERE.store(true, Ordering::Relaxed);
+    }
+}
+
+/// Before the menu reads the keys: it keeps those of a menu for itself, and then nobody hears them any more. It does
+/// nothing with this one, because the opening ends only after it.
+fn hear(app: &mut App) {
+    app.add_systems(PreUpdate, cut_short.after(InputSystems).before(crate::hud_draw::read_hands));
+}
+
+/// The page can be drawn now: the window may open.
+fn open_the_window(mut windows: Query<&mut Window, With<PrimaryWindow>>, assets: Res<DexAssets>, mut way: ResMut<Way>) {
+    if way.open {
+        way.shown = way.shown.saturating_add(1);
+        return;
+    }
+    way.frames += 1;
+    let there = way.frames > 3 && OF_THE_PAGE.load(Ordering::Relaxed) == 0;
+    way.calm = if there { way.calm + 1 } else { 0 };
+    let seconds = way.began.elapsed().as_secs_f32();
+    if way.calm < 3 && seconds < LONGEST_HIDDEN && !assets.ready {
+        return;
+    }
+    way.open = true;
+    for mut window in &mut windows {
+        window.visible = true;
+        crate::hud_draw::keep_large_enough(&mut window);
+    }
+    info!("DEX_WINDOW opens after={seconds:.2}s pictures={} missing={}", way.frames, OF_THE_PAGE.load(Ordering::Relaxed));
+}
+
+/// How far the loading is, and what comes after it.
+fn follow(
+    mut hud: ResMut<Hud>,
+    assets: Res<DexAssets>,
+    server: Res<AssetServer>,
+    time: Res<Time<Real>>,
+    mut way: ResMut<Way>,
+) {
+    if !way.open && !assets.ready {
+        return;
+    }
+    let step = time.delta_secs().min(0.05);
+    if !assets.ready {
+        let left = assets.left(&server);
+        way.most = way.most.max(left);
+        let part = 0.75 * (1.0 - left as f32 / way.most as f32) + 0.25 * drawn();
+        if let Some(loading) = hud.loading.as_mut() {
+            loading.age += step;
+            loading.part += (part - loading.part).max(0.0) * (1.0 - (-step / 0.12).exp());
+        }
+        return;
+    }
+    ALL_THERE.store(true, Ordering::Relaxed);
+    if way.held.is_none() {
+        if !hud.on_title {
+            hud.opening = None; // a test began a round by itself
+        }
+        if let Some(loading) = hud.loading.as_mut() {
+            loading.part = 1.0;
+            loading.solid -= step / MELTS_SECONDS;
+        }
+        hud.loading.take_if(|loading| loading.solid <= 0.0);
+    }
+    if let Some(time) = hud.opening.as_mut() {
+        *time += step;
+    }
+    hud.opening.take_if(|time| *time >= OPENING_SECONDS);
+}
+
+/// A level whose models or pictures are not there yet: the page stands there again until they are, and the clock waits.
+fn between(mut hud: ResMut<Hud>, assets: Res<DexAssets>, server: Res<AssetServer>, time: Res<Time<Real>>,
+           mut clock: ResMut<Time<Virtual>>, mut way: ResMut<Way>) {
+    if !assets.ready {
+        way.asked = assets.asked();
+        return;
+    }
+    if way.asked != assets.asked() {
+        way.asked = assets.asked();
+        way.waits.get_or_insert(0.0);
+    }
+    let Some(waited) = way.waits else { return; };
+    if assets.finished(&server) || waited > LONGEST_BETWEEN {
+        way.waits = None;
+        if let Some(speed) = way.held.take() {
+            clock.set_relative_speed(speed);
+        }
+        return;
+    }
+    let waited = waited + time.delta_secs().min(0.05);
+    way.waits = Some(waited);
+    if waited < SHORT_WAIT {
+        return;
+    }
+    if way.held.is_none() {
+        way.held = Some(clock.relative_speed());
+        way.most = assets.left(&server).max(1);
+        clock.set_relative_speed(crate::HOLD_SPEED);
+        hud.loading = Some(Loading::begin());
+    }
+    let left = assets.left(&server);
+    way.most = way.most.max(left);
+    let part = 1.0 - left as f32 / way.most as f32;
+    if let Some(loading) = hud.loading.as_mut() {
+        loading.age += time.delta_secs().min(0.05);
+        loading.part = loading.part.max(part);
+    }
+}
+
+/// Whoever presses something wants to begin: all of the title is there at once. That key does nothing else, because nobody
+/// has seen yet what it would do; a tester presses only what is on the screen, and that counts.
+fn cut_short(mut hud: ResMut<Hud>, keys: Res<ButtonInput<KeyCode>>, mouse: Res<ButtonInput<MouseButton>>, pads: Query<&Gamepad>,
+             mut clicks: MessageReader<HudClick>, assets: Res<DexAssets>) {
+    let clicked = clicks.read().count() > 0;
+    if hud.opening.is_none() || !assets.ready {
+        return;
+    }
+    let pad = pads.iter().any(|pad| pad.get_just_pressed().next().is_some());
+    if pad || keys.get_just_pressed().next().is_some() || mouse.get_just_pressed().next().is_some() || clicked {
+        hud.opening = Some(OPENING_SECONDS);
+        hud.loading = None;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The gate is one for the whole program: two tests that move it take turns.
+    static TURN: Mutex<()> = Mutex::new(());
+
+    //[plain]
+    #[test]
+    fn the_page_goes_only_when_the_world_is_drawn_or_after_a_sensible_time() {
+        let mut warm = WarmUp::default();
+        assert!(!warm.over() && warm.began.is_some());
+        (0..5).for_each(|_| warm.step(0, 0.1));
+        assert!(!warm.over(), "the first pictures have not asked for anything yet");
+        warm.step(12, 0.2);
+        (0..CALM_FRAMES - 1).for_each(|_| warm.step(0, 0.5));
+        assert!(!warm.over());
+        warm.step(0, 0.6);
+        assert!(warm.over());
+        let mut warm = WarmUp::default();
+        warm.step(3, LONGEST_WARM_UP - 1.0);
+        assert!(!warm.over());
+        warm.step(3, LONGEST_WARM_UP + 0.1);
+        assert!(warm.over(), "a shader that never comes does not lock the player out");
+    }
+    //[end]
+
+    #[test]
+    fn the_page_comes_first_and_then_every_eye_and_light_sees_again() {
+        let _turn = TURN.lock().unwrap_or_else(|broken| broken.into_inner());
+        let mut app = App::new();
+        app.insert_resource(Way { began: Instant::now(), open: false, frames: 0, calm: 0, shown: 0, most: 1, asked: 0, waits: None, held: None })
+            .add_systems(Update, keep_the_world_out);
+        KEPT_OUT.store(true, Ordering::Relaxed);
+        let eye = app.world_mut().spawn(Camera::default()).id();
+        let map = app.world_mut().spawn((Camera::default(), RenderLayers::layer(3))).id();
+        let sun = app.world_mut().spawn(DirectionalLight::default()).id();
+        app.update();
+        let layers = |app: &App, entity: Entity| app.world().get::<RenderLayers>(entity).cloned();
+        assert_eq!((layers(&app, eye), layers(&app, sun)), (Some(RenderLayers::none()), Some(RenderLayers::none())));
+        assert_eq!(layers(&app, map), Some(RenderLayers::layer(3)), "what a game says itself stays");
+        app.world_mut().entity_mut(sun).insert(RenderLayers::layer(2));
+        assert!(still_kept_out());
+        app.world_mut().resource_mut::<Way>().shown = PAGE_FIRST;
+        app.update();
+        assert_eq!((layers(&app, eye), layers(&app, sun)), (None, Some(RenderLayers::layer(2))));
+        assert!(!still_kept_out());
+    }
+
+    #[test]
+    fn any_key_ends_the_opening_and_only_the_next_one_begins_the_game() {
+        for key in [KeyCode::Enter, KeyCode::Space, KeyCode::Escape, KeyCode::KeyX] {
+            let mut app = App::new();
+            app.insert_resource(Hud::default()).insert_resource(DexAssets::of_a_test(Vec::new()))
+                .init_resource::<ButtonInput<KeyCode>>().init_resource::<ButtonInput<MouseButton>>().init_resource::<Time<Real>>()
+                .add_message::<HudClick>().add_message::<bevy::window::CursorMoved>()
+                .add_systems(PreUpdate, crate::hud_draw::read_hands);
+            hear(&mut app);
+            let mut hud = app.world_mut().resource_mut::<Hud>();
+            hud.begin(crate::hud_spec::Spec::parse(r#"{"screens":{"main_menu":{"title":"T","items":[
+                {"id":"start","type":"button","text":"Play","primary":true}]}}}"#).unwrap());
+            hud.screen("main_menu");
+            (hud.opening, hud.loading) = (Some(0.2), Some(Loading::begin()));
+            app.world_mut().resource_mut::<ButtonInput<KeyCode>>().press(key);
+            app.update();
+            let hud = app.world().resource::<Hud>();
+            assert!(hud.opening == Some(OPENING_SECONDS) && hud.loading.is_none(), "{key:?} was not heard");
+            assert_eq!(hud.open(), Some("main_menu"));
+            assert!(app.world().resource::<Messages<HudClick>>().is_empty(), "{key:?} pressed what nobody has seen");
+        }
+    }
+
+    #[test]
+    fn the_files_of_the_game_wait_until_the_page_is_there() {
+        let _turn = TURN.lock().unwrap_or_else(|broken| broken.into_inner());
+        let folder = std::env::temp_dir().join(format!("dex-gate-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(folder.join("tree.txt"), "a tree").unwrap();
+        *GATE.lock().unwrap() = Some(Vec::new());
+        let gate = Gate(Files::Open(bevy::asset::io::file::FileAssetReader::new(&folder)));
+        let mut read = Box::pin(async {
+            let mut bytes = Vec::new();
+            AssetReader::read(&gate, Path::new("tree.txt")).await.unwrap().read_to_end(&mut bytes).await.unwrap();
+            bytes
+        });
+        assert!(bevy::tasks::futures::check_ready(&mut read).is_none(), "it waits");
+        open_the_gate();
+        assert_eq!(bevy::tasks::block_on(read), b"a tree");
+        let _ = std::fs::remove_dir_all(folder);
+    }
+
+    #[test]
+    fn between_two_levels_the_page_stands_there_until_the_new_things_are_in() {
+        let mut app = App::new();
+        app.add_plugins((MinimalPlugins, AssetPlugin::default())).init_asset::<Image>()
+            .insert_resource(bevy::time::TimeUpdateStrategy::ManualDuration(std::time::Duration::from_millis(50)))
+            .init_resource::<Hud>()
+            .insert_resource(DexAssets::of_a_test(Vec::new()))
+            .insert_resource(Way { began: Instant::now(), open: true, frames: 9, calm: 9, shown: 9, most: 1, asked: 0, waits: None, held: None })
+            .add_systems(Update, (follow, between).chain());
+        app.world_mut().resource_mut::<Time<Virtual>>().set_relative_speed(2.0);
+        let page = |app: &App| app.world().resource::<Hud>().loading.is_some();
+        let speed = |app: &App| app.world().resource::<Time<Virtual>>().relative_speed();
+        (0..5).for_each(|_| app.update());
+        assert!(!page(&app) && speed(&app) == 2.0, "nothing new was asked for");
+        let house = app.world().resource::<Assets<Image>>().reserve_handle().untyped();
+        app.insert_resource(DexAssets::of_a_test(vec![house]));
+        app.update();
+        assert!(!page(&app), "a moment needs no page");
+        (0..10).for_each(|_| app.update());
+        assert!(page(&app) && speed(&app) < 0.01, "the clock waits with the player");
+        app.insert_resource(DexAssets::of_a_test(Vec::new()));
+        app.update();
+        assert_eq!(speed(&app), 2.0);
+        (0..20).for_each(|_| app.update());
+        assert!(!page(&app), "it melts away");
+    }
+
+    #[test]
+    fn a_game_with_pages_of_its_own_opens_its_window_late_as_well() {
+        let _turn = TURN.lock().unwrap_or_else(|broken| broken.into_inner());
+        KEPT_OUT.store(false, Ordering::Relaxed);
+        let mut app = App::new();
+        app.init_resource::<DexFlow>().init_resource::<Hud>();
+        let window = app.world_mut().spawn((Window::default(), PrimaryWindow)).id();
+        let open = |app: &App| app.world().get::<Window>(window).unwrap().visible;
+        plugin(&mut app, true);
+        assert!(open(&app) && !still_kept_out(), "a film shows the game as it was made");
+        plugin(&mut app, false);
+        assert!(!open(&app) && still_kept_out());
+        let hud = app.world().resource::<Hud>();
+        assert!(hud.loading.is_none() && hud.opening.is_none(), "the curtain of main.rs is its page");
+        KEPT_OUT.store(false, Ordering::Relaxed);
+        open_the_gate();
+    }
+
+    #[test]
+    fn the_window_waits_only_for_what_the_page_needs() {
+        for label in ["ui_pipeline", "ui_material_pipeline", "tonemapping pipeline", "blit pipeline", "upscaling pipeline"] {
+            assert!(is_of_the_page(label), "{label}");
+        }
+        for label in ["pbr_opaque_mesh_pipeline", "prepass_pipeline", "skybox_pipeline", "build_uniforms"] {
+            assert!(!is_of_the_page(label), "{label}");
+        }
+    }
+}

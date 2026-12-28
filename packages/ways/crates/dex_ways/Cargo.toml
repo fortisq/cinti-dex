@@ -1,0 +1,10 @@
+[package]
+name = "dex_ways"
+version = "0.3.1"
+edition = "2021"
+description = "Everybody who moves on the ground gets where they were sent: ways, groups, right of way, following. For Bevy."
+license = "MIT"
+
+[dependencies]
+bevy = { version = "0.20", default-features = false }
+ways_core = { path = "../ways_core" }

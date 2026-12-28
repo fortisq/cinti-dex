@@ -1,0 +1,409 @@
+{
+  "schema": "cinti-dex.template-manifest/1",
+  "template_id": "TPL-unity-tps-rpg",
+  "name": "Unity Third-Person RPG - Outpost Kit",
+  "version": "0.1.0",
+  "status": "published",
+  "owner": "Cinti Labs",
+  "created_at": "2026-11-21T04:18:00Z",
+  "updated_at": "2026-11-21T04:25:00Z",
+  "published_at": "2026-11-21T04:25:00Z",
+  "engine": {
+    "name": "unity",
+    "version": "6000.0.32f1",
+    "render_pipeline": "URP",
+    "language": "C#",
+    "adapter_version": "0.1.0",
+    "toolchain": {
+      "unity": "6000.0.32f1",
+      "dotnet": "8.0.404",
+      "blender": "4.3.2",
+      "node": "22.11.0",
+      "python": "3.12.7"
+    }
+  },
+  "blueprint": {
+    "path": "blueprint.json",
+    "schema": "cinti-dex.game-blueprint/1",
+    "revision": 1,
+    "sha256": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+  },
+  "compatibility": {
+    "dex_min_version": "0.1.0",
+    "os": ["windows"],
+    "engine_versions": [
+      {
+        "version": "6000.0.32f1",
+        "status": "tested",
+        "notes": "Pilot build and both release targets passed on this exact editor patch."
+      },
+      {
+        "version": "6000.0.30f1",
+        "status": "supported",
+        "notes": "Expected to work; not part of the pilot evidence."
+      }
+    ],
+    "migrations": []
+  },
+  "requirements": {
+    "providers": [
+      {
+        "role": "planner",
+        "provider": "nvidia",
+        "model": "meta/llama-3.3-70b-instruct",
+        "mode": "free_preview"
+      },
+      {
+        "role": "designer",
+        "provider": "nvidia",
+        "model": "meta/llama-3.3-70b-instruct",
+        "mode": "free_preview"
+      },
+      {
+        "role": "vision_critic",
+        "provider": "nvidia",
+        "model": "meta/llama-3.2-90b-vision-instruct",
+        "mode": "free_preview"
+      },
+      {
+        "role": "coder",
+        "provider": "nvidia",
+        "model": "qwen/qwen2.5-coder-32b-instruct",
+        "mode": "free_preview"
+      },
+      {
+        "role": "image_generator",
+        "provider": "nvidia",
+        "model": "black-forest-labs/flux.1-dev",
+        "mode": "free_preview"
+      },
+      {
+        "role": "model_3d",
+        "provider": "nvidia",
+        "model": "microsoft/trellis",
+        "mode": "free_preview"
+      },
+      {
+        "role": "audio",
+        "provider": "local",
+        "model": "stable-audio-open-1.0",
+        "mode": "local"
+      }
+    ],
+    "local_tools": [
+      {
+        "name": "Unity Hub",
+        "version": "3.12.0",
+        "required": true,
+        "install_url": "https://unity.com/download"
+      },
+      {
+        "name": "Blender",
+        "version": "4.3.2",
+        "required": true,
+        "install_url": "https://www.blender.org/download/"
+      },
+      {
+        "name": "ffmpeg",
+        "version": "7.1",
+        "required": true,
+        "install_url": "https://ffmpeg.org/download.html"
+      }
+    ],
+    "disk_mb": 12000,
+    "licences": ["CC0-1.0", "CC-BY-4.0", "NVIDIA preview terms (example)", "Cinti authored licence"]
+  },
+  "artefacts": [
+    {
+      "path": "AGENTS.md",
+      "kind": "doc",
+      "required": true,
+      "description": "Agent rules, boundaries, lanes, and ownership."
+    },
+    {
+      "path": "opencode.jsonc",
+      "kind": "config",
+      "required": true,
+      "description": "Harness configuration, MCP servers, and permissions."
+    },
+    {
+      "path": "blueprint.json",
+      "kind": "config",
+      "required": true,
+      "description": "Approved Game Blueprint revision 1."
+    },
+    {
+      "path": "template.json",
+      "kind": "config",
+      "required": true,
+      "description": "This template manifest."
+    },
+    {
+      "path": "CHANGELOG.md",
+      "kind": "doc",
+      "required": true,
+      "description": "Template version history."
+    },
+    {
+      "path": "LICENSE",
+      "kind": "doc",
+      "required": true,
+      "description": "Template licence."
+    },
+    {
+      "path": ".env.example",
+      "kind": "config",
+      "required": true,
+      "description": "Environment variable template with no secrets."
+    },
+    {
+      "path": "LICENSES.md",
+      "kind": "doc",
+      "required": true,
+      "description": "Combined asset and tool licence ledger."
+    },
+    {
+      "path": "COSTS.md",
+      "kind": "doc",
+      "required": true,
+      "description": "Spend ledger and budget policy."
+    },
+    {
+      "path": "docs/TASK.md",
+      "kind": "doc",
+      "required": true,
+      "description": "Full task, scope, and acceptance tests."
+    },
+    {
+      "path": "docs/KICKOFF.md",
+      "kind": "doc",
+      "required": true,
+      "description": "Kickoff, resume, status, and wrap-up prompts."
+    },
+    {
+      "path": "docs/PLAN.md",
+      "kind": "doc",
+      "required": true,
+      "description": "Production plan derived from the blueprint."
+    },
+    {
+      "path": "docs/TODO.md",
+      "kind": "doc",
+      "required": true,
+      "description": "Ordered work queue."
+    },
+    {
+      "path": "docs/DEVLOG.md",
+      "kind": "doc",
+      "required": true,
+      "description": "Append-only development log."
+    },
+    {
+      "path": "docs/STATS.json",
+      "kind": "config",
+      "required": true,
+      "description": "Machine-readable progress statistics."
+    },
+    {
+      "path": "docs/DECISIONS.md",
+      "kind": "doc",
+      "required": true,
+      "description": "Decision register and rationale."
+    },
+    {
+      "path": "docs/DESIGN.md",
+      "kind": "doc",
+      "required": true,
+      "description": "Systems, loops, and feature design notes."
+    },
+    {
+      "path": "docs/STYLE_BIBLE.md",
+      "kind": "doc",
+      "required": true,
+      "description": "Art direction, palette, lighting, and approved targets."
+    },
+    {
+      "path": "docs/risks.md",
+      "kind": "doc",
+      "required": true,
+      "description": "Risk register with mitigations and owners."
+    },
+    {
+      "path": "docs/references/manifest.json",
+      "kind": "config",
+      "required": true,
+      "description": "Reference board index with rights notes."
+    },
+    {
+      "path": "docs/concepts/",
+      "kind": "directory",
+      "required": true,
+      "description": "Approved and candidate concept renders."
+    },
+    {
+      "path": "generated/",
+      "kind": "directory",
+      "required": true,
+      "description": "Generated asset metadata, previews, and review queue snapshots."
+    },
+    {
+      "path": "docs/assets/manifest.json",
+      "kind": "config",
+      "required": true,
+      "description": "Asset manifest with licences, import settings, and approval state."
+    },
+    {
+      "path": "docs/assets/pipeline.md",
+      "kind": "doc",
+      "required": true,
+      "description": "Generation, normalisation, validation, and approval pipeline."
+    },
+    {
+      "path": "docs/assets/LICENSES.md",
+      "kind": "doc",
+      "required": true,
+      "description": "Asset-specific licence records."
+    },
+    {
+      "path": "docs/milestones/",
+      "kind": "directory",
+      "required": true,
+      "description": "Milestone briefs, target renders, and reports."
+    },
+    {
+      "path": "Assets/",
+      "kind": "directory",
+      "required": true,
+      "description": "Unity project assets, scenes, prefabs, and scripts."
+    },
+    {
+      "path": "ProjectSettings/ProjectVersion.txt",
+      "kind": "config",
+      "required": true,
+      "description": "Pinned Unity editor version."
+    },
+    {
+      "path": "Packages/manifest.json",
+      "kind": "config",
+      "required": true,
+      "description": "Pinned Unity package set."
+    },
+    {
+      "path": "tools/doctor",
+      "kind": "script",
+      "required": true,
+      "description": "Detect engines, tools, versions, disk, and licences."
+    },
+    {
+      "path": "tools/build",
+      "kind": "script",
+      "required": true,
+      "description": "Build Windows and WebGL targets with pinned Unity."
+    },
+    {
+      "path": "tools/test",
+      "kind": "script",
+      "required": true,
+      "description": "Run the pilot acceptance suite."
+    },
+    {
+      "path": "tools/capture",
+      "kind": "script",
+      "required": true,
+      "description": "Capture screenshots, video, and timelapses for reports."
+    },
+    {
+      "path": "tools/report",
+      "kind": "script",
+      "required": true,
+      "description": "Generate milestone and final reports."
+    },
+    {
+      "path": "tools/release-gate",
+      "kind": "script",
+      "required": true,
+      "description": "Scan for placeholders, raw AI geometry, and untextured primitives."
+    },
+    {
+      "path": "scripts/installer",
+      "kind": "script",
+      "required": true,
+      "description": "Install or verify the kit prerequisites."
+    },
+    {
+      "path": "scripts/asset-normalize",
+      "kind": "script",
+      "required": true,
+      "description": "Blender normalisation entry point."
+    },
+    {
+      "path": "scripts/engine-import",
+      "kind": "script",
+      "required": true,
+      "description": "Import approved assets into the engine with pinned settings."
+    },
+    {
+      "path": "reports/milestones/",
+      "kind": "directory",
+      "required": true,
+      "description": "Milestone reports with target-versus-current media."
+    },
+    {
+      "path": "reports/final/",
+      "kind": "directory",
+      "required": true,
+      "description": "Final project report exports."
+    },
+    {
+      "path": "releases/",
+      "kind": "directory",
+      "required": true,
+      "description": "Packaged releases, checksums, notes, and release gate results."
+    }
+  ],
+  "kit": {
+    "path": "kit.zip",
+    "sha256": "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd",
+    "bytes": 18432000,
+    "format": "zip"
+  },
+  "previews": [
+    {
+      "kind": "image",
+      "path": "previews/cover.png",
+      "caption": "Courtyard outpost at dusk, release target."
+    },
+    {
+      "kind": "video",
+      "path": "previews/flythrough.mp4",
+      "caption": "Thirty-second flythrough of the playable slice."
+    },
+    {
+      "kind": "gif",
+      "path": "previews/combat.gif",
+      "caption": "Attack, hit, and death loop."
+    }
+  ],
+  "changelog_path": "CHANGELOG.md",
+  "license_path": "LICENSE",
+  "known_limitations": [
+    "Single-player only; no server stack in this version.",
+    "Windows and WebGL targets only; no mobile or console build.",
+    "One enemy and one quest are intentional pilot scope."
+  ],
+  "release_gate": {
+    "ruleset_version": "2026-11-21.1",
+    "scanner_version": "0.1.0",
+    "must_be_green": true
+  },
+  "provenance": {
+    "project_id": "outpost-7",
+    "blueprint_revision": 1,
+    "generated_at": "2026-11-21T04:18:00Z",
+    "generator_version": "0.1.0"
+  },
+  "checksums": {
+    "algorithm": "sha256",
+    "path": "SHA256SUMS"
+  }
+}

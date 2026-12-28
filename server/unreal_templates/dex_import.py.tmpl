@@ -1,0 +1,843 @@
+"""Cinti DEX - Unreal Editor asset import and authored-level builder.
+
+Runs inside UnrealEditor-Cmd via ``-run=pythonscript``. It imports the raw
+assets listed in ``dex_import.json``, creates textured materials, assembles the
+authored composition as a UE level, and writes ``dex_import_result.json``.
+
+This script never creates engine primitives: every actor is backed by an
+imported DEX mesh and every mesh surface is assigned a material that samples an
+imported DEX texture.
+"""
+
+import json
+import os
+import traceback
+
+import unreal
+
+SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
+CONFIG_PATH = os.path.join(SCRIPT_DIR, "dex_import.json")
+
+with open(CONFIG_PATH, "r", encoding="utf-8") as handle:
+    CONFIG = json.load(handle)
+
+RESULT_PATH = CONFIG["result_path"]
+CONTENT_ROOT = CONFIG.get("content_root") or "/Game/DEX"
+LEVEL_PATH = CONFIG.get("level_path") or "/Game/DEX/DexLevel"
+GROUND_SCALE = float(CONFIG.get("ground_scale") or 1.0)
+GROUND_SPAN_METERS = float(CONFIG.get("ground_span_meters") or 55.0)
+UNIT_SCALE = float(CONFIG.get("unit_scale") or 100.0)
+SUN_INTENSITY = float(CONFIG.get("sun_intensity") or 8.0)
+SKY_INTENSITY = float(CONFIG.get("sky_intensity") or 2.0)
+
+ERRORS = []
+WARNINGS = []
+COUNTS = {
+    "models": 0,
+    "textures": 0,
+    "animations": 0,
+    "usable_animations": 0,
+    "audio": 0,
+    "materials": 0,
+    "textured_materials": 0,
+    "anchors": 0,
+    "spawned": 0,
+    "skeletal_components": 0,
+    "static_components": 0,
+    "retargeted_animations": 0,
+    "ik_rigs": 0,
+    "ik_retargeters": 0,
+}
+ASSETS = {}
+
+
+def log(message):
+    unreal.log("DEX_UNREAL_IMPORT " + str(message))
+
+
+def warn(message):
+    WARNINGS.append(str(message))
+    unreal.log_warning("DEX_UNREAL_IMPORT " + str(message))
+
+
+def error(message):
+    ERRORS.append(str(message))
+    unreal.log_error("DEX_UNREAL_IMPORT " + str(message))
+
+
+def import_task(filename, destination_path, destination_name, options, factory):
+    task = unreal.AssetImportTask()
+    task.set_editor_property("filename", filename)
+    task.set_editor_property("destination_path", destination_path)
+    task.set_editor_property("destination_name", destination_name)
+    task.set_editor_property("factory", factory)
+    task.set_editor_property("options", options)
+    task.set_editor_property("automated", True)
+    task.set_editor_property("replace_existing", True)
+    task.set_editor_property("save", True)
+    unreal.AssetToolsHelpers.get_asset_tools().import_asset_tasks([task])
+    paths = list(task.get_editor_property("imported_object_paths") or [])
+    if not paths:
+        raise RuntimeError("import produced no object paths: " + filename)
+    return paths
+
+
+def load_first(paths, asset_type):
+    for path in paths:
+        asset = unreal.EditorAssetLibrary.load_asset(path)
+        if asset and isinstance(asset, asset_type):
+            return asset, path
+    asset = unreal.EditorAssetLibrary.load_asset(paths[0])
+    return asset, paths[0]
+
+
+def fbx_options(mesh_type, import_mesh, import_animations, skeletal=False, skeleton=None):
+    options = unreal.FbxImportUI()
+    options.set_editor_property("import_mesh", import_mesh)
+    options.set_editor_property("import_animations", import_animations)
+    options.set_editor_property("import_materials", False)
+    options.set_editor_property("import_textures", False)
+    options.set_editor_property("automated_import_should_detect_type", False)
+    options.set_editor_property("mesh_type_to_import", mesh_type)
+    options.set_editor_property("import_as_skeletal", bool(skeletal))
+    if skeleton is not None:
+        options.set_editor_property("skeleton", skeleton)
+    return options
+
+
+def import_texture(record):
+    paths = import_task(
+        record["path"], CONTENT_ROOT + "/Textures", record["dest_name"],
+        None, unreal.TextureFactory(),
+    )
+    asset, path = load_first(paths, unreal.Texture2D)
+    ASSETS[record["asset_id"]] = path
+    COUNTS["textures"] += 1
+    return asset
+
+
+def import_model(record, kind_override=None, suffix="", source_path=None,
+                 count=True):
+    kind = kind_override or record.get("mesh_kind") or "static"
+    if suffix:
+        previous = CONTENT_ROOT + "/Models/" + record["dest_name"] + suffix
+        try:
+            if unreal.EditorAssetLibrary.does_asset_exist(previous):
+                unreal.EditorAssetLibrary.delete_asset(previous)
+        except Exception as exc:  # noqa: BLE001
+            warn("could not refresh %s: %s" % (previous, exc))
+    if kind == "skeletal":
+        options = fbx_options(unreal.FBXImportType.FBXIT_SKELETAL_MESH,
+                              True, False, skeletal=True)
+    else:
+        options = fbx_options(unreal.FBXImportType.FBXIT_STATIC_MESH,
+                              True, False, skeletal=False)
+    paths = import_task(
+        source_path or record["path"], CONTENT_ROOT + "/Models",
+        record["dest_name"] + suffix,
+        options, unreal.FbxFactory(),
+    )
+    asset_type = unreal.SkeletalMesh if kind == "skeletal" else unreal.StaticMesh
+    asset, path = load_first(paths, asset_type)
+    if count:
+        ASSETS[record["asset_id"]] = path
+        COUNTS["models"] += 1
+    return asset, path
+
+
+def import_animation(record, skeleton):
+    options = fbx_options(unreal.FBXImportType.FBXIT_ANIMATION,
+                          False, True, skeletal=False, skeleton=skeleton)
+    paths = import_task(
+        record["path"], CONTENT_ROOT + "/Animations", record["dest_name"],
+        options, unreal.FbxFactory(),
+    )
+    asset, path = load_first(paths, unreal.AnimSequence)
+    ASSETS[record["asset_id"]] = path
+    return asset, path
+
+
+# -- IK Rig / IK Retargeter baking -----------------------------------------
+# Imported Synty clips can share bone names while using different rest poses.
+# DEX builds an IK Rig per distinct source/target skeleton and bakes every clip
+# through an IK Retargeter, so the spawned SkeletalMeshActor plays a sequence
+# authored for its own skeleton instead of a bind-pose static mesh.
+
+IK_ROOT = CONTENT_ROOT + "/IK"
+IK_RIGS = {}
+IK_RETARGETERS = {}
+
+
+def safe_name(value):
+    cleaned = "".join(ch if ch.isalnum() or ch == "_" else "_" for ch in str(value))
+    return cleaned.strip("_")[:60] or "asset"
+
+
+def object_path(asset):
+    try:
+        return asset.get_path_name()
+    except Exception:  # noqa: BLE001
+        return ""
+
+
+def asset_skeleton(asset):
+    try:
+        return asset.get_editor_property("skeleton")
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def clear_ik_assets():
+    try:
+        unreal.EditorAssetLibrary.make_directory(IK_ROOT)
+        for path in list(unreal.EditorAssetLibrary.list_assets(IK_ROOT, True, False) or []):
+            name = str(path).rsplit("/", 1)[-1]
+            if name.startswith("IK_") or name.startswith("RTG_"):
+                try:
+                    unreal.EditorAssetLibrary.delete_asset(path)
+                except Exception as exc:  # noqa: BLE001
+                    warn("could not refresh IK asset %s: %s" % (path, exc))
+    except Exception as exc:  # noqa: BLE001
+        warn("could not enumerate IK assets: %s" % exc)
+
+
+def create_ik_rig(key, mesh, label):
+    if key in IK_RIGS:
+        return IK_RIGS[key]
+    name = "IK_" + safe_name(label)
+    factory = unreal.IKRigDefinitionFactory()
+    rig = factory.create_new_ik_rig_asset(IK_ROOT, name)
+    controller = unreal.IKRigController.get_controller(rig)
+    if not controller.set_skeletal_mesh(mesh):
+        warn("IK Rig %s rejected mesh %s" % (name, object_path(mesh)))
+    auto = False
+    try:
+        auto = bool(controller.apply_auto_generated_retarget_definition())
+    except Exception as exc:  # noqa: BLE001
+        warn("IK Rig %s auto-definition failed: %s" % (name, exc))
+    if not auto:
+        warn("IK Rig %s has no recognised retarget template; chains may be empty" % name)
+    COUNTS["ik_rigs"] += 1
+    try:
+        chains = len(controller.get_retarget_chains() or [])
+    except Exception:  # noqa: BLE001
+        chains = 0
+    IK_RIGS[key] = (rig, controller, chains, auto)
+    return IK_RIGS[key]
+
+
+def create_retargeter(key, source_rig, target_rig, label):
+    if key in IK_RETARGETERS:
+        return IK_RETARGETERS[key]
+    name = "RTG_" + safe_name(label)
+    factory = unreal.IKRetargetFactory()
+    retargeter = unreal.AssetToolsHelpers.get_asset_tools().create_asset(
+        name, IK_ROOT, unreal.IKRetargeter, factory)
+    controller = unreal.IKRetargeterController.get_controller(retargeter)
+    controller.set_ik_rig(unreal.RetargetSourceOrTarget.SOURCE, source_rig)
+    controller.set_ik_rig(unreal.RetargetSourceOrTarget.TARGET, target_rig)
+    controller.add_default_ops()
+    try:
+        controller.auto_map_chains(unreal.AutoMapChainType.FUZZY, True)
+    except Exception as exc:  # noqa: BLE001
+        warn("IK Retargeter %s auto-map failed: %s" % (name, exc))
+    COUNTS["ik_retargeters"] += 1
+    IK_RETARGETERS[key] = retargeter
+    return retargeter
+
+
+def retarget_animation(record, animation, source_mesh, target_mesh, label):
+    """Bake one AnimSequence through an IK Retargeter. Returns None on failure."""
+    if source_mesh is None or target_mesh is None:
+        warn("retarget skipped for %s: missing source/target mesh"
+             % record.get("asset_id"))
+        return None
+    source_skeleton = asset_skeleton(animation) or asset_skeleton(source_mesh)
+    target_skeleton = asset_skeleton(target_mesh)
+    if source_skeleton is None or target_skeleton is None:
+        warn("retarget skipped for %s: missing skeleton" % record.get("asset_id"))
+        return None
+    source_key = object_path(source_skeleton)
+    target_key = object_path(target_skeleton)
+    try:
+        source_rig, source_ctl, source_chains, source_auto = create_ik_rig(
+            source_key, source_mesh, "src_" + safe_name(label))
+        target_rig, target_ctl, target_chains, target_auto = create_ik_rig(
+            target_key, target_mesh, "dst_" + safe_name(label))
+    except Exception as exc:  # noqa: BLE001
+        warn("IK Rig creation failed for %s: %s" % (record.get("asset_id"), exc))
+        return None
+    if source_chains <= 0 or target_chains <= 0:
+        warn("retarget skipped for %s: IK Rig has no chains" % record.get("asset_id"))
+        return None
+    try:
+        retargeter = create_retargeter(
+            source_key + "->" + target_key, source_rig, target_rig,
+            "src_" + safe_name(label))
+    except Exception as exc:  # noqa: BLE001
+        warn("IK Retargeter creation failed for %s: %s"
+             % (record.get("asset_id"), exc))
+        return None
+
+    asset_data = unreal.EditorAssetLibrary.find_asset_data(object_path(animation))
+    inputs = unreal.IKRetargetBatchOperationInputs()
+    inputs.set_editor_property("assets_to_retarget", [asset_data])
+    inputs.set_editor_property("ik_retarget_asset", retargeter)
+    inputs.set_editor_property("source_mesh", source_mesh)
+    inputs.set_editor_property("target_mesh", target_mesh)
+    inputs.set_editor_property("target_path", CONTENT_ROOT + "/Animations")
+    inputs.set_editor_property("use_source_path", False)
+    inputs.set_editor_property("overwrite_existing_files", True)
+    inputs.set_editor_property("include_referenced_assets", False)
+    inputs.set_editor_property("prefix", "RTG_" + safe_name(label) + "_")
+    try:
+        created = unreal.IKRetargetBatchOperation.run_batch_retarget(inputs)
+    except Exception as exc:  # noqa: BLE001
+        warn("batch retarget failed for %s: %s" % (record.get("asset_id"), exc))
+        return None
+    if not created:
+        warn("batch retarget returned no asset for %s" % record.get("asset_id"))
+        return None
+    baked = created[0].get_asset()
+    baked_skeleton = asset_skeleton(baked)
+    if baked_skeleton is None or object_path(baked_skeleton) != target_key:
+        warn("retargeted %s did not land on the target skeleton"
+             % record.get("asset_id"))
+        return None
+    try:
+        length = float(baked.get_editor_property("sequence_length") or 0.0)
+    except Exception:  # noqa: BLE001
+        length = 0.0
+    if length <= 0.0:
+        warn("retargeted %s has no usable tracks" % record.get("asset_id"))
+        return None
+    unreal.EditorAssetLibrary.save_asset(object_path(baked))
+    COUNTS["retargeted_animations"] += 1
+    return baked
+
+
+def import_audio(record):
+    factory = getattr(unreal, "SoundFactory", None)
+    try:
+        paths = import_task(
+            record["path"], CONTENT_ROOT + "/Audio", record["dest_name"],
+            None, factory() if factory else None,
+        )
+        asset = unreal.EditorAssetLibrary.load_asset(paths[0])
+        ASSETS[record["asset_id"]] = paths[0]
+        COUNTS["audio"] += 1
+        return asset
+    except Exception as exc:  # noqa: BLE001
+        warn("audio import skipped for %s: %s" % (record.get("asset_id"), exc))
+        return None
+
+
+def create_material(name, texture, tiling=1.0, uv_index=0):
+    material_path = CONTENT_ROOT + "/Materials"
+    full_path = material_path + "/" + name
+    if unreal.EditorAssetLibrary.does_asset_exist(full_path):
+        COUNTS["materials"] += 1
+        COUNTS["textured_materials"] += 1
+        return unreal.EditorAssetLibrary.load_asset(full_path)
+    factory = unreal.MaterialFactoryNew()
+    material = unreal.AssetToolsHelpers.get_asset_tools().create_asset(
+        name, material_path, unreal.Material, factory)
+    expression = unreal.MaterialEditingLibrary.create_material_expression(
+        material, unreal.MaterialExpressionTextureSample, -420, 0)
+    expression.set_editor_property("texture", texture)
+    if int(uv_index) != 0 or (tiling and float(tiling) != 1.0):
+        coordinates = unreal.MaterialEditingLibrary.create_material_expression(
+            material, unreal.MaterialExpressionTextureCoordinate, -760, 0)
+        coordinates.set_editor_property("u_tiling", float(tiling or 1.0))
+        coordinates.set_editor_property("v_tiling", float(tiling or 1.0))
+        coordinates.set_editor_property("coordinate_index", int(uv_index))
+        unreal.MaterialEditingLibrary.connect_material_expressions(
+            coordinates, "", expression, "UVs")
+    unreal.MaterialEditingLibrary.connect_material_property(
+        expression, "RGB", unreal.MaterialProperty.MP_BASE_COLOR)
+    unreal.MaterialEditingLibrary.recompile_material(material)
+    unreal.EditorAssetLibrary.save_loaded_asset(material)
+    COUNTS["materials"] += 1
+    COUNTS["textured_materials"] += 1
+    return material
+
+
+def apply_materials(component, materials):
+    applied = 0
+    errors = []
+    for index, material in enumerate(materials or []):
+        if material is None:
+            continue
+        try:
+            component.set_material(index, material)
+            applied += 1
+        except Exception as exc:  # noqa: BLE001
+            errors.append("component:%s" % exc)
+            break
+    if errors:
+        COUNTS.setdefault("assignment_errors", []).extend(errors)
+    return applied
+
+
+def material_key(value):
+    return "".join(ch for ch in (value or "").lower() if ch.isalnum())
+
+
+def slot_material_names(mesh, kind):
+    prop = "static_materials" if kind == "static" else "materials"
+    try:
+        slots = mesh.get_editor_property(prop) or []
+    except Exception:  # noqa: BLE001
+        return []
+    names = []
+    for slot in slots:
+        interface = None
+        try:
+            interface = slot.get_editor_property("material_interface")
+        except Exception:  # noqa: BLE001
+            interface = None
+        names.append(interface.get_name() if interface else "")
+    return names
+
+
+def materials_for_slots(mesh, kind, materials_by_key, default):
+    result = []
+    for name in slot_material_names(mesh, kind):
+        key = material_key(name)
+        chosen = None
+        for texture_key, material in (materials_by_key or {}).items():
+            if not texture_key:
+                continue
+            if texture_key == key or texture_key in key or key in texture_key:
+                chosen = material
+                break
+        result.append(chosen or default)
+    return result or [default]
+
+
+def assign_mesh_materials(mesh, materials):
+    errors = []
+    for index, material in enumerate(materials or []):
+        if material is None:
+            continue
+        try:
+            mesh.set_material(index, material)
+        except Exception as exc:  # noqa: BLE001
+            errors.append("mesh:%s" % exc)
+    if errors:
+        COUNTS.setdefault("assignment_errors", []).extend(errors)
+    return errors
+
+
+def spawn(cls, location, rotation=None):
+    rotation = rotation or unreal.Rotator(pitch=0.0, yaw=0.0, roll=0.0)
+    return unreal.EditorLevelLibrary.spawn_actor_from_class(cls, location, rotation)
+
+
+def create_level():
+    unreal.EditorAssetLibrary.make_directory(CONTENT_ROOT)
+    if unreal.EditorAssetLibrary.does_asset_exist(LEVEL_PATH):
+        try:
+            unreal.EditorLevelLibrary.load_level(LEVEL_PATH)
+        except Exception as exc:  # noqa: BLE001
+            warn("could not load existing level %s: %s" % (LEVEL_PATH, exc))
+        for actor in list(unreal.EditorLevelLibrary.get_all_level_actors() or []):
+            try:
+                unreal.EditorLevelLibrary.destroy_actor(actor)
+            except Exception:  # noqa: BLE001
+                pass
+        return
+    try:
+        unreal.EditorLevelLibrary.new_level(LEVEL_PATH)
+    except Exception as exc:  # noqa: BLE001
+        raise RuntimeError("could not create level %s: %s" % (LEVEL_PATH, exc))
+
+
+def spawn_ground(mesh, materials, dimensions):
+    span = max(float(dimensions[0] or 1.0), float(dimensions[1] or 1.0), 0.001)
+    scale = (GROUND_SPAN_METERS / span) * GROUND_SCALE * UNIT_SCALE
+    thickness = float(dimensions[2] or 0.02) * scale
+    actor = spawn(unreal.StaticMeshActor, unreal.Vector(0, 0, -thickness * 0.5))
+    actor.set_actor_label("DexGround")
+    actor.set_actor_scale3d(unreal.Vector(scale, scale, scale))
+    component = actor.get_editor_property("static_mesh_component")
+    component.set_static_mesh(mesh)
+    assign_mesh_materials(mesh, materials)
+    apply_materials(component, materials)
+    COUNTS["spawned"] += 1
+    COUNTS["static_components"] += 1
+    COUNTS["ground_scale"] = scale
+
+
+def spawn_static(mesh, materials, name, location, yaw, scale, tag=None):
+    actor = spawn(unreal.StaticMeshActor, location,
+                  unreal.Rotator(pitch=0.0, yaw=yaw, roll=0.0))
+    actor.set_actor_label(name)
+    if tag:
+        try:
+            actor.set_editor_property("tags", [unreal.Name(tag)])
+        except Exception:  # noqa: BLE001
+            pass
+    actor.set_actor_scale3d(unreal.Vector(scale * UNIT_SCALE,
+                                          scale * UNIT_SCALE,
+                                          scale * UNIT_SCALE))
+    component = actor.get_editor_property("static_mesh_component")
+    component.set_static_mesh(mesh)
+    assign_mesh_materials(mesh, materials)
+    apply_materials(component, materials)
+    if tag in ("DexPlayer", "DexEnemy"):
+        try:
+            component.set_editor_property("mobility", unreal.ComponentMobility.MOVABLE)
+        except Exception:  # noqa: BLE001
+            pass
+    COUNTS["spawned"] += 1
+    COUNTS["static_components"] += 1
+
+
+def spawn_skeletal(mesh, materials, animation, name, location, yaw, scale, enemy=False, tag=None):
+    actor = spawn(unreal.SkeletalMeshActor, location,
+                  unreal.Rotator(pitch=0.0, yaw=yaw, roll=0.0))
+    actor.set_actor_label(name)
+    tags = []
+    if tag:
+        tags.append(unreal.Name(tag))
+    if enemy and tag != "DexEnemy":
+        tags.append(unreal.Name("DexEnemy"))
+    if tags:
+        try:
+            actor.set_editor_property("tags", tags)
+        except Exception:  # noqa: BLE001
+            pass
+    # Characters are normalised in metres like props, so the same unit scale
+    # converts them to Unreal centimetres.
+    actor.set_actor_scale3d(unreal.Vector(scale * UNIT_SCALE,
+                                          scale * UNIT_SCALE,
+                                          scale * UNIT_SCALE))
+    component = actor.get_editor_property("skeletal_mesh_component")
+    try:
+        component.set_skeletal_mesh_asset(mesh)
+    except Exception:  # noqa: BLE001
+        component.set_skeletal_mesh(mesh)
+    apply_materials(component, materials)
+    if tag in ("DexPlayer", "DexEnemy") or enemy:
+        try:
+            component.set_editor_property("mobility", unreal.ComponentMobility.MOVABLE)
+        except Exception:  # noqa: BLE001
+            pass
+    if animation is not None:
+        try:
+            component.set_animation_mode(unreal.AnimationMode.ANIMATION_SINGLE_NODE)
+            component.set_animation(animation)
+            component.play(True)
+        except Exception as exc:  # noqa: BLE001
+            warn("animation playback skipped for %s: %s" % (name, exc))
+    COUNTS["spawned"] += 1
+    COUNTS["skeletal_components"] += 1
+
+
+def add_lighting():
+    try:
+        sun = spawn(unreal.DirectionalLight, unreal.Vector(0, 0, 1200),
+                    unreal.Rotator(pitch=-40.0, yaw=105.0, roll=0.0))
+        sun.set_actor_label("DexSun")
+        light = sun.get_editor_property("light_component")
+        light.set_editor_property("intensity", SUN_INTENSITY)
+        try:
+            light.set_editor_property("atmosphere_sun_light", True)
+        except Exception:  # noqa: BLE001
+            pass
+    except Exception as exc:  # noqa: BLE001
+        warn("directional light skipped: %s" % exc)
+    try:
+        sky = spawn(unreal.SkyLight, unreal.Vector(0, 0, 600))
+        sky.set_actor_label("DexSkyLight")
+        light = sky.get_editor_property("light_component")
+        light.set_editor_property("intensity", SKY_INTENSITY)
+        try:
+            light.set_editor_property("real_time_capture", True)
+        except Exception:  # noqa: BLE001
+            pass
+    except Exception as exc:  # noqa: BLE001
+        warn("sky light skipped: %s" % exc)
+    try:
+        atmosphere = spawn(unreal.SkyAtmosphere, unreal.Vector(0, 0, 0))
+        atmosphere.set_actor_label("DexSkyAtmosphere")
+    except Exception as exc:  # noqa: BLE001
+        warn("sky atmosphere skipped: %s" % exc)
+    try:
+        fog = spawn(unreal.ExponentialHeightFog, unreal.Vector(0, 0, 0))
+        fog.set_actor_label("DexFog")
+    except Exception as exc:  # noqa: BLE001
+        warn("height fog skipped: %s" % exc)
+    try:
+        camera = spawn(unreal.CameraActor, unreal.Vector(0, -2400, 1000),
+                       unreal.Rotator(pitch=-22.0, yaw=90.0, roll=0.0))
+        camera.set_actor_label("DexCamera")
+        camera.set_editor_property("tags", [unreal.Name("DexCamera")])
+        view = camera.get_editor_property("camera_component")
+        view.set_editor_property("field_of_view", 65.0)
+    except Exception as exc:  # noqa: BLE001
+        warn("camera staging skipped: %s" % exc)
+
+
+def run():
+    records = CONFIG.get("assets") or []
+    roles = CONFIG.get("roles") or {}
+    composition = CONFIG.get("composition") or {}
+    COUNTS["anchors"] = len(composition.get("anchors") or [])
+
+    textures = {}
+    texture_records = [r for r in records if r.get("type") == "texture"]
+    for record in texture_records:
+        try:
+            textures[record["asset_id"]] = import_texture(record)
+        except Exception as exc:  # noqa: BLE001
+            error("texture import failed for %s: %s" % (record.get("asset_id"), exc))
+
+    model_records = [r for r in records if r.get("type") == "model"]
+    models = {}
+    skeletons = {}
+    for record in model_records:
+        try:
+            asset, path = import_model(record)
+            models[record["asset_id"]] = (asset, record)
+            if record.get("mesh_kind") == "skeletal":
+                try:
+                    skeletons[record.get("role")] = asset.get_editor_property("skeleton")
+                except Exception:  # noqa: BLE001
+                    pass
+        except Exception as exc:  # noqa: BLE001
+            error("model import failed for %s: %s" % (record.get("asset_id"), exc))
+
+    # UE skeletal animation needs an IK-retargeted clip set (the Synty clips use
+    # a different rest pose); until that lands, characters are placed as static
+    # bind-pose meshes so the released level is textured and correctly scaled.
+    static_models = {}
+    for record in model_records:
+        if record.get("mesh_kind") != "skeletal":
+            continue
+        static_source = record.get("static_path") or record.get("path")
+        try:
+            asset, path = import_model(record, kind_override="static",
+                                       suffix="_static",
+                                       source_path=static_source,
+                                       count=False)
+            static_models[record["asset_id"]] = asset
+            COUNTS["static_character_meshes"] = (
+                COUNTS.get("static_character_meshes", 0) + 1)
+        except Exception as exc:  # noqa: BLE001
+            warn("static bind-pose import failed for %s: %s"
+                 % (record.get("asset_id"), exc))
+
+    animation_records = [r for r in records if r.get("type") == "animation"]
+    role_meshes = {}
+    meshes_by_skeleton = {}
+    for record in model_records:
+        if record.get("mesh_kind") != "skeletal":
+            continue
+        mesh, _ = models.get(record["asset_id"], (None, None))
+        if mesh is None:
+            continue
+        role = record.get("role") or "player"
+        role_meshes[role] = mesh
+        skeleton = skeletons.get(role) or asset_skeleton(mesh)
+        if skeleton is not None:
+            meshes_by_skeleton[object_path(skeleton)] = mesh
+
+    clear_ik_assets()
+
+    animations = {}
+    for record in animation_records:
+        target = record.get("target_role") or "player"
+        skeleton = skeletons.get(target)
+        if skeleton is None:
+            skeleton = next((value for value in skeletons.values() if value), None)
+        if skeleton is None:
+            warn("animation %s has no skeleton; skipped" % record.get("asset_id"))
+            continue
+        try:
+            asset, path = import_animation(record, skeleton)
+        except Exception as exc:  # noqa: BLE001
+            warn("animation %s could not bind to the %s skeleton: %s"
+                 % (record.get("asset_id"), target, exc))
+            continue
+        COUNTS["animations"] += 1
+        length = 0.0
+        try:
+            length = float(asset.get_editor_property("sequence_length") or 0.0)
+        except Exception:  # noqa: BLE001
+            length = 0.0
+        if length <= 0.0:
+            warn("animation %s imported without usable tracks; not played"
+                 % record.get("asset_id"))
+            continue
+        COUNTS["usable_animations"] += 1
+
+        source_skeleton = asset_skeleton(asset)
+        source_mesh = None
+        if source_skeleton is not None:
+            source_mesh = meshes_by_skeleton.get(object_path(source_skeleton))
+        target_mesh = role_meshes.get(target)
+        baked = retarget_animation(record, asset, source_mesh, target_mesh, target)
+        if baked is not None:
+            asset = baked
+            ASSETS[record["asset_id"]] = object_path(baked)
+        animations[record.get("role") or record["asset_id"]] = asset
+
+    for record in records:
+        if record.get("type") == "audio":
+            import_audio(record)
+
+    # Build one textured material per imported texture, preferring the atlas.
+    materials = {}
+    atlas_record = next((r for r in texture_records if r.get("role") == "atlas"), None)
+    if atlas_record is None and texture_records:
+        atlas_record = next((r for r in texture_records if r.get("role") != "ground"), texture_records[0])
+    for record in texture_records:
+        texture = textures.get(record["asset_id"])
+        if texture is None:
+            continue
+        try:
+            tiling = 40.0 if record.get("role") == "ground" else 1.0
+            materials[record["asset_id"]] = create_material(
+                "M_" + record["dest_name"], texture, tiling=tiling)
+        except Exception as exc:  # noqa: BLE001
+            error("material creation failed for %s: %s" % (record.get("asset_id"), exc))
+    default_material = None
+    if atlas_record is not None:
+        default_material = materials.get(atlas_record["asset_id"])
+    if default_material is None and materials:
+        default_material = next(iter(materials.values()))
+    ground_material = None
+    ground_texture = next((r for r in texture_records if r.get("role") == "ground"), None)
+    if ground_texture is not None:
+        ground_material = materials.get(ground_texture["asset_id"])
+    if ground_material is None:
+        ground_material = default_material
+    materials_by_key = {}
+    for record in texture_records:
+        material = materials.get(record["asset_id"])
+        if material is None:
+            continue
+        materials_by_key[material_key(record["dest_name"])] = material
+        materials_by_key[material_key("M_" + record["dest_name"])] = material
+        legacy = CONTENT_ROOT + "/Materials/M_" + record["dest_name"] + "_uv1"
+        try:
+            if unreal.EditorAssetLibrary.does_asset_exist(legacy):
+                unreal.EditorAssetLibrary.delete_asset(legacy)
+        except Exception:  # noqa: BLE001
+            pass
+    model_materials = {}
+    for record in model_records:
+        mesh, _ = models.get(record["asset_id"], (None, None))
+        if mesh is None:
+            continue
+        skeletal = record.get("mesh_kind") == "skeletal"
+        kind = "skeletal" if skeletal else "static"
+        fallback = ground_material if record.get("role") == "ground" else default_material
+        slots = materials_for_slots(mesh, kind, materials_by_key, fallback)
+        model_materials[record["asset_id"]] = slots
+        names = slot_material_names(mesh, kind)
+        if names:
+            COUNTS.setdefault("material_slots", {})[record["asset_id"]] = names
+        static_mesh = static_models.get(record["asset_id"])
+        if static_mesh is not None:
+            # The baked bind-pose FBX keeps the texture UVs on channel 0 (UE adds
+            # lightmap channels 1 and 2), so characters share the base material.
+            static_slots = materials_for_slots(static_mesh, "static",
+                                               materials_by_key, fallback)
+            model_materials["static:" + record["asset_id"]] = static_slots
+            static_names = slot_material_names(static_mesh, "static")
+            if static_names:
+                COUNTS.setdefault("material_slots", {})[
+                    "static:" + record["asset_id"]] = static_names
+
+    create_level()
+
+    ground_record = next((r for r in model_records if r.get("role") == "ground"), None)
+    if ground_record is not None and ground_material is not None:
+        mesh, _ = models.get(ground_record["asset_id"], (None, None))
+        if mesh is not None:
+            try:
+                dimensions = ((ground_record.get("normalisation") or {})
+                              .get("dimensions") or [1.0, 1.0, 0.02])
+                spawn_ground(mesh, model_materials.get(ground_record["asset_id"]),
+                             dimensions)
+            except Exception as exc:  # noqa: BLE001
+                error("ground spawn failed: %s" % exc)
+
+    add_lighting()
+
+    anchors = composition.get("anchors") or []
+    for anchor in anchors:
+        role = anchor.get("role")
+        record = next((r for r in model_records if r.get("role") == role), None)
+        if record is None:
+            warn("no imported model for composition role %s" % role)
+            continue
+        mesh, _ = models.get(record["asset_id"], (None, None))
+        if mesh is None:
+            continue
+        position = anchor.get("position") or [0, 0, 0]
+        location = unreal.Vector(
+            float(position[0] or 0) * UNIT_SCALE,
+            (float(position[2] or 0) * UNIT_SCALE) if len(position) > 2 else 0.0,
+            (float(position[1] or 0) * UNIT_SCALE) if len(position) > 1 else 0.0,
+        )
+        yaw = float(anchor.get("rotation_y") or 0)
+        scale = float(anchor.get("scale") or 1.0)
+        name = anchor.get("name") or role
+        tag = {
+            "player": "DexPlayer",
+            "enemy": "DexEnemy",
+            "crate": "DexCrate",
+            "banner": "DexQuestBoard",
+        }.get(role)
+        try:
+            if record.get("mesh_kind") == "skeletal":
+                animation = animations.get(role + "_idle") or animations.get("player_idle")
+                if role == "enemy":
+                    animation = animations.get("enemy_idle") or animations.get("player_idle")
+                spawn_skeletal(mesh, model_materials.get(record["asset_id"]),
+                               animation, name, location, yaw, scale,
+                               enemy=(role == "enemy"), tag=tag)
+            else:
+                spawn_static(mesh, model_materials.get(record["asset_id"]),
+                             name, location, yaw, scale, tag=tag)
+        except Exception as exc:  # noqa: BLE001
+            error("anchor spawn failed for %s: %s" % (name, exc))
+
+    try:
+        unreal.EditorLevelLibrary.save_current_level()
+        unreal.EditorAssetLibrary.save_directory(CONTENT_ROOT, True, True)
+    except Exception as exc:  # noqa: BLE001
+        error("could not save level or content: %s" % exc)
+
+
+def main():
+    try:
+        run()
+    except Exception as exc:  # noqa: BLE001
+        error("fatal import failure: %s" % exc)
+        unreal.log_error(traceback.format_exc())
+    result = {
+        "schema": "cinti-dex.unreal-import/1",
+        "ok": not ERRORS,
+        "engine": "unreal",
+        "product": CONFIG.get("project"),
+        "module": CONFIG.get("module"),
+        "level_path": LEVEL_PATH,
+        "counts": COUNTS,
+        "errors": ERRORS,
+        "warnings": WARNINGS,
+        "assets": ASSETS,
+    }
+    with open(RESULT_PATH, "w", encoding="utf-8") as handle:
+        json.dump(result, handle, indent=2)
+    if ERRORS:
+        unreal.log_error("DEX_UNREAL_IMPORT_FAILED " + RESULT_PATH)
+    else:
+        unreal.log("DEX_UNREAL_IMPORT_OK " + RESULT_PATH)
+
+
+main()

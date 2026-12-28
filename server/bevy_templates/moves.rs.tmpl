@@ -1,0 +1,974 @@
+//! How living things move. The game moves an actor and says what happens to it (`DexSwing`,
+//! `DexHit`, `DexFall`, `DexAct`); which movement plays when is decided here, and so is what
+//! they do while nobody tells them anything.
+
+use bevy::prelude::*;
+use bevy::world_serialization::{WorldAssetRoot, WorldInstance};
+use std::{any::TypeId, time::Duration};
+
+use crate::bodies::{act_here, at_the_bench, find_benches, suits, Bench};
+use crate::actors::{model_of, DexAssets, DexBody, DexModelIndex, DexNumber, DexSwing, DexTint};
+use crate::fx::{burst, DexEmitter};
+use crate::parts::{Travel, WRECK_COLOUR};
+use crate::scene::{DexActor, DexAnimationState, DexModel, MODELS};
+use crate::{DexForcedState, DexInput};
+
+const MAX_SWING_SECONDS: f32 = 1.1;
+/// Bodies lie this long before they sink into the ground; wrecks and trees longer.
+const LIE_SECONDS: f32 = 8.0;
+const WRECK_SECONDS: f32 = 14.0;
+/// So long a wreck burns with thick smoke.
+const SMOKE_SECONDS: f32 = 5.0;
+/// With more than this many bodies on the ground the oldest ones go first, but not before they
+/// have fallen and lain a moment.
+const MOST_BODIES: usize = 40;
+const EARLY_SECONDS: f32 = 3.0;
+/// Of many who fell together one goes after the other, within this time.
+const SPREAD_SECONDS: f32 = 5.0;
+const FALL_GRAVITY: f32 = 9.8;
+
+/// It was hit: people and animals wince, vehicles shake. The host removes it again.
+#[derive(Component, Default, Clone, Copy)]
+pub struct DexHit;
+
+/// It dies: insert this INSTEAD OF despawning. What the game put on the entity is gone at
+/// once, as if it had been despawned; the body falls, lies for a while, sinks away and is removed.
+#[derive(Component, Default, Clone, Copy)]
+pub struct DexFall;
+
+/// What somebody does while standing. It stays until you change or remove it. `Work` is upright, with the
+/// hands on the table, the counter or the car before him; on open ground he bends down to it. `Dig` is
+/// down at the ground: hoeing, harvesting, picking up; before a table he stays upright. `Sit` needs a seat
+/// below him; his hips come down a little behind his place, so the middle of the seat goes there.
+#[derive(Component, Clone, Copy, PartialEq, Eq, Debug)]
+pub enum DexAct {
+    Duck,
+    Look,
+    Talk,
+    Wave,
+    Work,
+    Dig,
+    Cheer,
+    Eat,
+    Sit,
+    Down,
+}
+
+/// Something loud happened: the host sends it for attacks, bursts and falls. Read it with
+/// `MessageReader<DexLoud>`, or send your own with `commands.write_message(DexLoud { .. })`.
+#[derive(Message, Clone, Copy, Debug)]
+pub struct DexLoud {
+    pub at: Vec3,
+    /// Who is nearer than this hears it.
+    pub radius: f32,
+}
+
+/// What was loud lately.
+#[derive(Resource, Default)]
+pub struct Noises(pub Vec<Noise>);
+
+#[derive(Clone, Copy)]
+pub struct Noise {
+    pub at: Vec3,
+    pub radius: f32,
+    /// Seconds since then.
+    pub age: f32,
+}
+
+const NOISE_SECONDS: f32 = 20.0;
+
+/// One animated character: which actor it belongs to and what it is playing.
+#[derive(Component)]
+pub struct DexAnimationPlayer {
+    pub actor: Entity,
+    /// 0 standing, 1 walking, 2 attacking, 3 running, more for everything else.
+    pub playing: Option<usize>,
+    node: Option<AnimationNodeIndex>,
+    dice: Dice,
+    /// Everybody is a little faster or slower than the others.
+    tempo: f32,
+    swing_until: f32,
+    swing_began: f32,
+    wince: Option<(AnimationNodeIndex, f32)>,
+    wince_after: f32,
+    act: Option<DexAct>,
+    show: Option<Show>,
+    show_after: f32,
+    fall: Option<AnimationNodeIndex>,
+    /// What the upper half does while the legs walk: its movement and its share, 0..1.
+    over: Option<(AnimationNodeIndex, f32)>,
+    /// When its player last had a movement in it.
+    full_at: f32,
+}
+
+/// A short scene somebody plays while standing.
+#[derive(Clone, Copy)]
+struct Show {
+    node: AnimationNodeIndex,
+    until: f32,
+    again: bool,
+}
+
+impl DexAnimationPlayer {
+    /// `luck`: the number of its actor (`DexNumber`).
+    pub fn new(actor: Entity, luck: u32) -> Self {
+        let mut dice = Dice::new(luck);
+        Self {
+            actor,
+            playing: None,
+            node: None,
+            tempo: dice.between(0.92, 1.08),
+            show_after: dice.between(1.0, 12.0),
+            dice,
+            swing_until: 0.0,
+            swing_began: 0.0,
+            wince: None,
+            wince_after: 0.0,
+            act: None,
+            show: None,
+            fall: None,
+            over: None,
+            full_at: 0.0,
+        }
+    }
+
+    /// What he does now: by the word of the game, or because of a bang near him or open ground before him.
+    pub fn act(&self) -> Option<DexAct> {
+        self.act
+    }
+
+    pub fn movement(&self) -> Option<AnimationNodeIndex> {
+        self.node
+    }
+}
+
+/// Luck without a crate: a xorshift generator.
+#[derive(Clone, Copy)]
+pub struct Dice(u32);
+
+impl Dice {
+    pub fn new(seed: u32) -> Self {
+        let mut dice = Self(seed.wrapping_mul(0x9E37_79B9) ^ 0x5DEE_CE66 | 1);
+        for _ in 0..4 {
+            dice.roll();
+        }
+        dice
+    }
+
+    /// 0 up to 1.
+    pub fn roll(&mut self) -> f32 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 17;
+        self.0 ^= self.0 << 5;
+        (self.0 >> 8) as f32 / (1u32 << 24) as f32
+    }
+
+    pub fn between(&mut self, low: f32, high: f32) -> f32 {
+        low + (high - low) * self.roll()
+    }
+
+    pub fn pick(&mut self, count: usize) -> usize {
+        ((self.roll() * count as f32) as usize).min(count.saturating_sub(1))
+    }
+}
+
+/// A body on its way into the ground.
+#[derive(Component)]
+pub struct Fallen {
+    pub age: f32,
+    /// Where it was pushed, in the world.
+    way: Vec3,
+    drift: Vec3,
+    speed_down: f32,
+    /// The height at which it comes to rest; `None` until somebody has looked.
+    ground: Option<f32>,
+    rest: Quat,
+    end: End,
+    dropped_actor: bool,
+    /// It makes room for others.
+    early: bool,
+    /// The fire of a wreck is out, it only smokes a little.
+    burnt_out: bool,
+}
+
+#[cfg(test)]
+impl Fallen {
+    pub fn lying() -> Self {
+        Fallen { age: 1.0, way: Vec3::Z, drift: Vec3::ZERO, speed_down: 0.0, ground: None, rest: Quat::IDENTITY, end: End::Sinks,
+                 dropped_actor: true, early: false, burnt_out: false }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum End {
+    /// Has a movement for it.
+    Plays,
+    /// A living thing without such a movement: rolls onto its side.
+    RollsOver,
+    Wreck,
+    /// A tree: the top goes over, the foot stays.
+    Topples,
+    Collapses,
+    Sinks,
+}
+
+/// Who swung or was hit in this frame; the marks are taken off at the end of it.
+#[derive(Resource, Default)]
+struct Seen(Vec<Entity>);
+
+pub fn plugin(app: &mut App) {
+    app.add_message::<DexLoud>()
+        .init_resource::<Noises>()
+        .init_resource::<Seen>()
+        .add_observer(begin_fall)
+        .add_systems(PreUpdate, hear)
+        .add_systems(PostUpdate, (
+            call_out,
+            find_benches,
+            drive_dex_animation.before(bevy::app::AnimationSystems),
+            settle_fallen.before(TransformSystems::Propagate),
+            drop_rifle.before(TransformSystems::Propagate),
+        ).chain())
+        .add_systems(Last, wipe_marks);
+}
+
+fn hear(time: Res<Time>, mut loud: MessageReader<DexLoud>, mut noises: ResMut<Noises>) {
+    for noise in &mut noises.0 {
+        noise.age += time.delta_secs();
+    }
+    noises.0.retain(|noise| noise.age < NOISE_SECONDS);
+    for sound in loud.read() {
+        // A machine gun is one noise, not six hundred.
+        noises.0.retain(|noise| noise.at.distance_squared(sound.at) > 4.0 || noise.radius > sound.radius);
+        noises.0.push(Noise { at: sound.at, radius: sound.radius, age: 0.0 });
+    }
+    let spare = noises.0.len().saturating_sub(64);
+    noises.0.drain(..spare);
+}
+
+/// Attacks are heard. The marks stay until the end of the frame, so other host code sees them.
+fn call_out(
+    mut seen: ResMut<Seen>,
+    mut loud: MessageWriter<DexLoud>,
+    swings: Query<(Entity, &GlobalTransform, Option<&DexModelIndex>), With<DexSwing>>,
+    hits: Query<Entity, With<DexHit>>,
+) {
+    for (actor, place, index) in &swings {
+        let model = index.map(|index| &MODELS[index.0]);
+        let radius = match model {
+            Some(model) if model.kind == "vehicle" => 60.0,
+            Some(model) if model.armed => 45.0,
+            _ => 12.0,
+        };
+        loud.write(DexLoud { at: place.translation(), radius });
+        seen.0.push(actor);
+    }
+    seen.0.extend(&hits);
+}
+
+fn wipe_marks(mut commands: Commands, mut seen: ResMut<Seen>) {
+    for actor in seen.0.drain(..) {
+        if let Ok(mut actor) = commands.get_entity(actor) {
+            actor.try_remove::<(DexSwing, DexHit)>();
+        }
+    }
+}
+
+/// How well a gait fits a speed: 0 is perfect, its feet then stand still on the ground.
+fn misfit(speed: f32, stride: f32) -> f32 {
+    (speed / stride.max(0.05)).ln().abs()
+}
+
+/// The gait whose feet slide least, with a little loyalty to the one that is playing.
+fn gait<T: Copy + PartialEq>(speed: f32, gaits: &[(T, f32)], now: Option<T>) -> Option<(T, f32)> {
+    gaits.iter().copied().min_by(|a, b| {
+        let cost = |gait: &(T, f32)| {
+            misfit(speed, gait.1) - if now == Some(gait.0) { 0.12 } else { 0.0 }
+        };
+        cost(a).total_cmp(&cost(b))
+    })
+}
+
+/// The movements that show an act, best first, and whether they go on without a break.
+fn shows(act: Option<DexAct>, person: bool) -> (&'static [&'static str], bool) {
+    match act {
+        None if person => (&["look", "look-2", "shift", "shift"], false),
+        None => (&["look", "eat", "eat", "call"], false),
+        Some(DexAct::Duck) => (&["duck"], true),
+        Some(DexAct::Look) => (&["look", "look-2"], false),
+        Some(DexAct::Talk) => (&["talk", "call"], false),
+        Some(DexAct::Wave) => (&["wave", "call"], false),
+        Some(DexAct::Work) if person => (&["work", "work-high", "talk"], true),
+        Some(DexAct::Work) => (&["eat"], true),
+        // An older import calls it "work" when somebody kneels on the ground.
+        Some(DexAct::Dig) => (&["dig", "work", "duck", "eat"], true),
+        Some(DexAct::Cheer) => (&["cheer", "call"], false),
+        Some(DexAct::Eat) => (&["eat"], true),
+        Some(DexAct::Sit) => (&["sit", "duck", "dig"], true),
+        Some(DexAct::Down) => (&["sleep", "fall-forward", "sit"], true),
+    }
+}
+
+/// Seconds between two of these.
+fn pause(act: Option<DexAct>, dice: &mut Dice) -> f32 {
+    match act {
+        None => dice.between(4.0, 14.0),
+        Some(DexAct::Talk) => dice.between(1.0, 3.5),
+        Some(DexAct::Cheer) => dice.between(0.1, 0.8),
+        _ => dice.between(0.5, 2.5),
+    }
+}
+
+/// Every character plays its own movements: standing, walking or running from how fast it
+/// really moves, and what the marks on the actor ask for.
+fn drive_dex_animation(
+    time: Res<Time>,
+    forced: Res<DexForcedState>,
+    input: Res<DexInput>,
+    assets: Res<DexAssets>,
+    actors: Query<(
+        &DexModelIndex, &DexAnimationState, &Transform, &Travel,
+        (Option<&DexAct>, Has<DexSwing>, Has<DexHit>, Option<&Fallen>, Option<&Bench>),
+    )>,
+    mut players: Query<(&mut DexAnimationPlayer, &mut AnimationPlayer, &mut AnimationTransitions)>,
+    //[real]
+    fx: Res<crate::fx::Fx>,
+    //[end]
+) {
+    let now = time.elapsed_secs();
+    let delta = time.delta_secs();
+    let forced = if input.takeover { None } else { forced.0 };
+    for (mut rig, mut player, mut transitions) in &mut players {
+        let rig = &mut *rig;
+        let Ok((index, state, body, travel, (act, swings, hit, fallen, bench))) = actors.get(rig.actor) else {
+            continue;
+        };
+        let model = &MODELS[index.0];
+        let clip = |name: &str| assets.clip(index.0, name);
+        let person = clip("fall-forward").is_some() || clip("talk").is_some();
+        let speed = travel.velocity.xz().length();
+        let walks = speed > 0.25;
+        //[plain]
+        let act = act.copied();
+        //[real]
+        let act = act.copied().or_else(|| {
+            (speed < 3.0 && ducks(model, body.translation, rig.tempo, fx.blasts())).then_some(DexAct::Duck)
+        });
+        //[end]
+        let act = if person { act_here(act, bench, body.translation) } else { act };
+        if act != rig.act {
+            rig.act = act;
+            rig.show = None;
+            rig.show_after = now;
+        }
+        // Whoever stands at a table cannot reel back from it: the blow of a sword is a start there, and no more.
+        let held = !walks && bench.is_some_and(|bench| bench.holds(body.translation));
+        let strikes = now < rig.swing_until;
+        if swings {
+            rig.swing_until = now + state.attack_seconds.clamp(0.2, MAX_SWING_SECONDS);
+            rig.show = None;
+            rig.show_after = rig.show_after.max(now + 4.0);
+        }
+        // Who strikes has no time to wince, and nobody winces ten times a second.
+        if hit && now > rig.wince_after && now >= rig.swing_until {
+            let name = if walks { "hit-walking" } else if rig.dice.roll() < 0.5 { "hit" } else { "hit-2" };
+            if let Some((node, seconds, _)) = clip(name).or_else(|| clip("hit").filter(|_| !walks)) {
+                rig.wince = Some((node, now + seconds.min(0.8)));
+                rig.wince_after = now + rig.dice.between(1.1, 1.9);
+            }
+        }
+
+        // What to play: number, movement, seconds of the change, tempo, does it repeat.
+        let still = (0, state.idle, 0.22, rig.tempo, true);
+        let mut over = None;
+        let (number, node, blend, tempo, repeats) = if let Some(number) = forced {
+            let node = [state.idle, state.walk, state.attack, state.run];
+            (number, node.get(number).copied().unwrap_or(state.idle), 0.0, 1.0, true)
+        } else if let Some(fallen) = fallen {
+            if rig.fall.is_none() {
+                let way = body.rotation.inverse() * fallen.way;
+                rig.fall = fall_names(way, &mut rig.dice).iter()
+                    .find_map(|name| clip(name)).map(|(node, ..)| node);
+            }
+            match rig.fall {
+                Some(node) => (5, node, 0.12, rig.tempo * 1.05, false),
+                None => (5, state.idle, 0.2, 0.0, true),
+            }
+        } else if now < rig.swing_until && !(walks && clip("attack-walking").is_some()) {
+            (2, state.attack, 0.08, (state.attack_seconds / MAX_SWING_SECONDS).max(1.0), false)
+        } else if let Some((node, _)) = rig.wince.filter(|(_, until)| now < *until && !walks && !held) {
+            (4, node, 0.07, 1.1, false)
+        } else if walks {
+            rig.show = None;
+            // The legs go on; the upper half strikes or winces.
+            if now < rig.swing_until {
+                over = clip("attack-walking").map(|(node, ..)| (node, 0.98));
+            } else if rig.wince.is_some_and(|(_, until)| now < until) {
+                over = clip("hit-walking").map(|(node, ..)| (node, 0.7));
+            }
+            let grown = model.height.max(0.2);
+            let or = |stride: f32, usual: f32| if stride > 0.05 { stride } else { usual * grown / 1.8 };
+            let mut gaits = [None; 3];
+            if act == Some(DexAct::Duck) {
+                gaits[0] = clip("sneak").map(|(node, _, stride)| ((1, node), or(stride, 1.45)));
+            }
+            if gaits[0].is_none() {
+                for (slot, (number, name, usual)) in
+                    [(1, "walk", 1.45), (3, "run", 2.6), (3, "sprint", 7.0)].into_iter().enumerate()
+                {
+                    gaits[slot] = clip(name).map(|(node, _, stride)| ((number, node), or(stride, usual)));
+                }
+            }
+            let known: Vec<_> = gaits.into_iter().flatten().collect();
+            let playing = rig.node.map(|node| (rig.playing.unwrap_or(0), node));
+            match gait(speed, &known, playing) {
+                Some(((number, node), stride)) => {
+                    (number, node, 0.2, (speed / stride).clamp(0.45, 1.7), true)
+                }
+                None => (1, state.walk, 0.2, (speed / or(0.0, 1.45)).clamp(0.45, 1.7), true),
+            }
+        } else {
+            if held && rig.wince.is_some_and(|(_, until)| now < until) {
+                over = clip("hit-walking").map(|(node, ..)| (node, 0.4));
+            }
+            if rig.show.is_some_and(|show| now >= show.until) {
+                rig.show = None;
+                rig.show_after = now + pause(act, &mut rig.dice);
+            }
+            if rig.show.is_none() && now >= rig.show_after {
+                let (names, goes_on) = shows(act, person);
+                // Of an act the first movement there is; of the little habits any.
+                let start = if act.is_none() || act == Some(DexAct::Look) { rig.dice.pick(names.len()) } else { 0 };
+                let at_hand = bench.filter(|_| act == Some(DexAct::Work))
+                    .and_then(|bench| at_the_bench(model, names, bench.top, body.scale.y.abs()));
+                let found = at_hand.and_then(|name| clip(name)).or_else(|| (0..names.len()).map(|step| names[(start + step) % names.len()])
+                    .filter(|name| suits(model, name, act)).find_map(|name| clip(name)));
+                rig.show = found.map(|(node, seconds, _)| Show {
+                    node,
+                    until: match act {
+                        _ if goes_on => f32::INFINITY,
+                        Some(DexAct::Talk) => now + rig.dice.between(3.0, 7.0),
+                        _ => now + seconds / rig.tempo,
+                    },
+                    // Who lies down does it once.
+                    again: (goes_on || act == Some(DexAct::Talk))
+                        && clip("fall-forward").is_none_or(|(fall, ..)| fall != node),
+                });
+                if rig.show.is_none() {
+                    rig.show_after = now + 5.0;
+                }
+            }
+            match rig.show {
+                Some(show) => (6, show.node, 0.3, rig.tempo, show.again),
+                None => still,
+            }
+        };
+
+        let first = rig.node.is_none();
+        // A game may lay the movements of those nobody sees aside for a few frames. What was begun
+        // in such a frame would be lost with it, and who had ducked would stay down for good.
+        if player.playing_animations().next().is_some() {
+            rig.full_at = now;
+        } else if laid_aside(first, now - rig.full_at) {
+            continue;
+        }
+        // A rifle stays at the cheek while it fires; a blow begins anew once it is half done.
+        let half = MAX_SWING_SECONDS.min(state.attack_seconds) * 0.5;
+        let again = swings && number == 2 && forced.is_none()
+            && !(strikes && (model.armed || rig.swing_began + half > now));
+        let lost = !first && player.playing_animations().next().is_none();
+        if rig.node != Some(node) || rig.playing != Some(number) || again || lost {
+            // From one gait to the next the same foot stays in front.
+            let steps = |number: Option<usize>| matches!(number, Some(1 | 3));
+            let phase = rig.node.filter(|_| steps(rig.playing) && steps(Some(number))).and_then(|old| {
+                Some(player.animation(old)?.seek_time() / assets.length(index.0, old))
+            });
+            rig.node = Some(node);
+            rig.playing = Some(number);
+            let blend = if first { 0.0 } else { blend };
+            let active = transitions.play(&mut player, node, Duration::from_secs_f32(blend));
+            active.replay();
+            if repeats {
+                active.repeat();
+            } else {
+                active.set_repeat(bevy::animation::RepeatAnimation::Never);
+            }
+            if forced.is_some() {
+                active.seek_to(0.35).pause();
+            } else if number == 0 || number == 1 || number == 3 {
+                // A squad neither breathes nor marches in step.
+                active.seek_to(phase.unwrap_or(rig.dice.roll()) * assets.length(index.0, node));
+            }
+        }
+        if again || !strikes {
+            rig.swing_began = if swings { now } else { rig.swing_began };
+        }
+        if forced.is_none() {
+            if let Some(active) = player.animation_mut(node) {
+                active.set_speed(tempo);
+            }
+        }
+        cover(rig, &mut player, over, swings && !(strikes && model.armed), delta);
+    }
+}
+
+//[real]
+/// A soldier near an explosion ducks, or goes on bent, until it is over: each a moment later than
+/// the next one, and for his own time. Not the figure the player steers: that one does what he is told.
+fn ducks(model: &DexModel, at: Vec3, tempo: f32, blasts: &[(Vec3, f32, f32)]) -> bool {
+    let luck = ((tempo - 0.92) / 0.16).clamp(0.0, 1.0);
+    model.armed && !["player", "hero"].iter().any(|word| model.role.contains(word))
+        && blasts.iter().any(|(place, size, age)| {
+            (0.08 + 0.30 * luck..1.6 + 2.4 * luck + 0.12 * size.min(12.0)).contains(age)
+                && place.distance_squared(at) < (size * 2.2 + 3.0).powi(2)
+        })
+}
+
+//[end]
+/// Nothing plays, though something did a moment ago. After that moment he begins anew whatever the reason was.
+fn laid_aside(first: bool, empty_for: f32) -> bool {
+    !first && empty_for < 0.5
+}
+
+/// Lets the upper half do something else than the legs: its movement holds only bones above
+/// the hips and outweighs the walk there.
+fn cover(
+    rig: &mut DexAnimationPlayer, player: &mut AnimationPlayer,
+    wanted: Option<(AnimationNodeIndex, f32)>, anew: bool, delta: f32,
+) {
+    if let Some((node, _)) = wanted {
+        if rig.over.is_none_or(|(old, _)| old != node) {
+            if let Some((old, _)) = rig.over {
+                player.stop(old);
+            }
+            player.start(node).set_weight(0.0);
+            rig.over = Some((node, 0.0));
+        } else if anew {
+            player.start(node);
+        }
+    }
+    let Some((node, share)) = rig.over else { return; };
+    let most = wanted.map_or(0.0, |wanted| wanted.1);
+    let share = share + (most - share).clamp(-6.0 * delta, 9.0 * delta);
+    if share <= 0.0 {
+        player.stop(node);
+        rig.over = None;
+        return;
+    }
+    rig.over = Some((node, share));
+    if let Some(active) = player.animation_mut(node) {
+        active.set_weight(share / (1.0 - share.min(0.985)));
+    }
+}
+
+/// The falls to try, best first, for a push in the body's own directions (+Z = forward).
+fn fall_names(push: Vec3, dice: &mut Dice) -> [&'static str; 5] {
+    let back = ["fall-back", "fall-back-2"];
+    let one = dice.pick(2);
+    let (first, second) = if push.length() < 0.1 {
+        let all = ["fall-back", "fall-back-2", "fall-forward", "fall-side"];
+        (all[dice.pick(4)], "fall-back")
+    } else if push.z > push.x.abs() {
+        ("fall-forward", "fall-side")
+    } else if push.z < -push.x.abs() {
+        (back[one], back[1 - one])
+    } else {
+        ("fall-side", back[one])
+    };
+    [first, second, "death", "fall-forward", "fall-back"]
+}
+
+// ---------------------------------------------------------------------------
+// Falling
+// ---------------------------------------------------------------------------
+
+fn begin_fall(fell: On<Add<DexFall>>, mut commands: Commands) {
+    let actor = fell.entity;
+    commands.queue(move |world: &mut World| let_go(world, actor));
+}
+
+/// Is this component one of the host's or the engine's, so that a dead body keeps it?
+fn stays_on_body(kind: Option<TypeId>, name: &str) -> bool {
+    let engine = [
+        TypeId::of::<Transform>(), TypeId::of::<GlobalTransform>(),
+        TypeId::of::<bevy::transform::components::TransformTreeChanged>(),
+        TypeId::of::<Visibility>(), TypeId::of::<InheritedVisibility>(),
+        TypeId::of::<ViewVisibility>(), TypeId::of::<ChildOf>(), TypeId::of::<Children>(),
+        TypeId::of::<Name>(), TypeId::of::<WorldAssetRoot>(), TypeId::of::<WorldInstance>(),
+        TypeId::of::<DexActor>(), TypeId::of::<DexModelIndex>(), TypeId::of::<DexTint>(),
+        TypeId::of::<DexAnimationState>(), TypeId::of::<DexFall>(), TypeId::of::<Travel>(),
+    ];
+    let own = module_path!().split("::").next().unwrap_or("");
+    let host = name.starts_with(own) && name[own.len()..].starts_with("::")
+        && !name[own.len()..].starts_with("::game::");
+    host || kind.is_some_and(|kind| engine.contains(&kind))
+}
+
+/// Takes everything of the game off a dying actor and lets the body fall.
+fn let_go(world: &mut World, actor: Entity) {
+    let Ok(body) = world.get_entity(actor) else { return; };
+    let Some(index) = body.get::<DexModelIndex>().map(|index| index.0) else {
+        // The game keeps its model as a child: the model falls, the rest is gone.
+        let mut below: Vec<Entity> = body.get::<Children>().map(|all| all.to_vec()).unwrap_or_default();
+        while let Some(child) = below.pop() {
+            let Ok(entity) = world.get_entity(child) else { continue; };
+            if entity.contains::<DexModelIndex>() {
+                let place = entity.get::<GlobalTransform>().map(|place| place.compute_transform());
+                world.entity_mut(child).remove::<ChildOf>()
+                    .insert((place.unwrap_or_default(), DexFall));
+            } else if let Some(more) = entity.get::<Children>() {
+                below.extend(more.iter());
+            }
+        }
+        world.despawn(actor);
+        return;
+    };
+    let strange: Vec<_> = body.archetype().iter_components().filter(|id| {
+        world.components().get_info(*id)
+            .is_some_and(|info| !stays_on_body(info.type_id(), &info.name().to_string()))
+    }).collect();
+    let extras: Vec<Entity> = body.get::<Children>().map(|all| {
+        all.iter().filter(|child| world.get::<DexBody>(*child).is_none()).collect()
+    }).unwrap_or_default();
+    let model = &MODELS[index];
+    let place = body.get::<Transform>().copied().unwrap_or_default();
+    let speed = body.get::<Travel>().map(|travel| travel.velocity).unwrap_or(Vec3::ZERO);
+    let way = push_from_noise(world, place.translation);
+    let end = end_of(model, |name| world.resource::<DexAssets>().clip(index, name).is_some());
+    for child in extras {
+        world.despawn(child);
+    }
+    let mut body = world.entity_mut(actor);
+    body.remove_by_ids(&strange);
+    body.remove::<(DexSwing, DexHit, DexAct, crate::actors::DexAim)>();
+    if end == End::Wreck {
+        // It burns out: smoke from its middle, thinner and thinner, until it is gone.
+        let smoke = DexEmitter::new("smoke", (0.35 * model.width.min(model.length)).clamp(0.15, 1.6));
+        body.insert(DexTint(WRECK_COLOUR)).with_child((
+            smoke, Visibility::default(), Transform::from_xyz(0.0, model.height * 0.6, 0.0)));
+    }
+    body.insert(Fallen {
+        age: 0.0,
+        way,
+        drift: speed,
+        speed_down: 0.0,
+        ground: None,
+        rest: place.rotation,
+        end,
+        dropped_actor: false,
+        early: false,
+        burnt_out: false,
+    });
+    let radius = match end {
+        End::Wreck | End::Collapses => 40.0,
+        End::Topples => 20.0,
+        _ => 12.0,
+    };
+    world.write_message(DexLoud { at: place.translation, radius });
+}
+
+fn end_of(model: &DexModel, has: impl Fn(&str) -> bool) -> End {
+    match model.kind {
+        _ if ["death", "fall-forward", "fall-back"].iter().any(|name| has(name)) => End::Plays,
+        "character" => End::RollsOver,
+        "vehicle" => End::Wreck,
+        "building" => End::Collapses,
+        "nature" if model.height > 2.5 => End::Topples,
+        _ => End::Sinks,
+    }
+}
+
+/// Away from what was loud near here a moment ago.
+fn push_from_noise(world: &World, place: Vec3) -> Vec3 {
+    let fresh = world.resource::<Messages<DexLoud>>();
+    let fresh = fresh.iter_current_update_messages().map(|loud| (loud.at, loud.radius));
+    let old = world.resource::<Noises>().0.iter().filter(|noise| noise.age < 1.0)
+        .map(|noise| (noise.at, noise.radius));
+    let nearest = fresh.chain(old)
+        .filter(|(at, radius)| (0.3..*radius).contains(&at.distance(place)))
+        .min_by(|a, b| a.0.distance(place).total_cmp(&b.0.distance(place)));
+    nearest.map(|(at, _)| ((place - at) * Vec3::new(1.0, 0.0, 1.0)).normalize_or_zero())
+        .unwrap_or(Vec3::ZERO)
+}
+
+/// Seconds after which a body sinks: `lies` is how long its kind lies, `luck` its number.
+fn goes_after(lies: f32, luck: u32, early: bool) -> f32 {
+    if lies <= 0.0 {
+        return 0.0;
+    }
+    let share = Dice::new(luck).roll();
+    if early { (EARLY_SECONDS + share * 2.0).min(lies) } else { lies + share * SPREAD_SECONDS }
+}
+
+/// Who makes room when too many lie on the ground: the oldest, and of those that fell in the
+/// same moment the ones that came into the game first.
+fn too_many(bodies: &mut Vec<(f32, u32)>) -> Vec<u32> {
+    bodies.sort_by(|a, b| b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
+    let spare = bodies.len().saturating_sub(MOST_BODIES);
+    bodies[..spare].iter().map(|body| body.1).collect()
+}
+
+fn settle_fallen(
+    mut commands: Commands,
+    time: Res<Time>,
+    mut ground: crate::actors::Ground,
+    mut bodies: Query<(Entity, &mut Fallen, &mut Transform, &DexModelIndex, Option<&DexNumber>)>,
+    parts: Query<&Children>,
+    mut smokes: Query<&mut DexEmitter>,
+) {
+    let delta = time.delta_secs().min(0.1);
+    let mut lying: Vec<(f32, u32)> = bodies.iter()
+        .filter(|body| !matches!(body.1.end, End::Collapses | End::Sinks))
+        .map(|body| (body.1.age, body.4.map_or(0, |number| number.0))).collect();
+    let early = too_many(&mut lying);
+    for (entity, mut fallen, mut place, index, number) in &mut bodies {
+        let luck = number.map_or(0, |number| number.0);
+        let model = model_of(index);
+        let size = model.height.max(model.length).max(0.1) * place.scale.y.abs().max(0.01);
+        fallen.age += delta;
+        if fallen.age > 0.3 && !fallen.dropped_actor {
+            // From now on nobody counts it as somebody.
+            fallen.dropped_actor = true;
+            commands.entity(entity).try_remove::<DexActor>();
+        }
+        let floor = match fallen.ground {
+            Some(floor) => floor,
+            None => {
+                let here = place.translation;
+                let found = ground.below(here + Vec3::Y * 0.3).unwrap_or(here.y.min(0.0));
+                // Whoever stands on something stays on it.
+                let floor = if here.y - found < 0.6 { here.y } else { found };
+                fallen.ground = Some(floor);
+                floor
+            }
+        };
+        let lies = match fallen.end {
+            End::Wreck | End::Topples => WRECK_SECONDS,
+            End::Collapses | End::Sinks => 0.0,
+            _ => LIE_SECONDS,
+        };
+        fallen.early |= early.contains(&luck);
+        let lies = goes_after(lies, luck, fallen.early);
+        // It keeps some of its speed for a moment.
+        let drift = fallen.drift.clamp_length_max(9.0) * Vec3::new(1.0, 0.0, 1.0);
+        place.translation += drift * delta;
+        fallen.drift *= (-5.0 * delta).exp();
+        if fallen.age < lies && place.translation.y > floor {
+            fallen.speed_down += FALL_GRAVITY * delta;
+            place.translation.y = (place.translation.y - fallen.speed_down * delta).max(floor);
+        }
+        let age = fallen.age;
+        if fallen.end == End::Wreck && age > SMOKE_SECONDS && !fallen.burnt_out {
+            fallen.burnt_out = true;
+            for part in parts.get(entity).into_iter().flatten() {
+                if let Ok(mut smoke) = smokes.get_mut(*part) {
+                    smoke.size *= 0.45;
+                }
+            }
+        }
+        dust_of_falling(&mut commands, &fallen, model, &place, floor, (age - delta)..age);
+        let side = if index.0 % 2 == 0 { 1.0 } else { -1.0 };
+        match fallen.end {
+            End::RollsOver => {
+                let part = (age / 0.7).clamp(0.0, 1.0);
+                place.rotation = fallen.rest * Quat::from_rotation_z(side * 1.45 * part * part);
+            }
+            End::Topples => {
+                let part = (age / 1.6).clamp(0.0, 1.0);
+                let way = if fallen.way == Vec3::ZERO { fallen.rest * Vec3::X } else { fallen.way };
+                let turn = Quat::from_axis_angle(Vec3::Y.cross(way).normalize_or(Vec3::X), 1.5 * part * part * part);
+                place.rotation = turn * fallen.rest;
+            }
+            End::Collapses => {
+                let shake = (age * 31.0).sin() * 0.012 * (1.0 - age / 3.0).max(0.0);
+                place.rotation = Quat::from_euler(EulerRot::XYZ, shake, 0.0, side * 0.03 * age) * fallen.rest;
+            }
+            _ => {}
+        }
+        if age > lies {
+            // Lying bodies are flat, everything else goes down by its height.
+            let deep = match fallen.end {
+                End::Plays | End::RollsOver => 0.4 * size.min(3.0),
+                _ => model.height * place.scale.y.abs() * 1.05,
+            }.max(0.3);
+            let seconds = if fallen.end == End::Sinks { 1.2 } else { 3.5 };
+            let part = ((age - lies) / seconds).min(1.0);
+            place.translation.y = floor - deep * part * part;
+            if part >= 1.0 {
+                commands.entity(entity).try_despawn();
+            }
+        }
+    }
+}
+
+/// A house goes down in a cloud, a tree throws up dust and leaves where its crown lands.
+fn dust_of_falling(
+    commands: &mut Commands, fallen: &Fallen, model: &DexModel, place: &Transform, floor: f32,
+    now: std::ops::Range<f32>,
+) {
+    let scale = place.scale.y.abs();
+    let foot = place.translation.with_y(floor + 0.3);
+    match fallen.end {
+        End::Collapses if [0.05, 0.8, 1.6, 2.4].iter().any(|at| now.contains(at)) => {
+            burst(commands, "dust", foot, (model.width.max(model.length) * scale).clamp(2.0, 20.0));
+        }
+        End::Topples if now.contains(&1.55) => {
+            let crown = place.rotation * Vec3::Y * model.height * scale * 0.8;
+            let size = (model.height * scale * 0.4).clamp(1.0, 5.0);
+            burst(commands, "dust", foot + crown.with_y(0.0), size);
+            burst(commands, "leaves", foot + crown.with_y(0.5), size);
+        }
+        _ => {}
+    }
+}
+
+/// The rifle of somebody who falls: it leaves the hand near the ground and comes to lie flat.
+#[derive(Component)]
+struct Dropped {
+    body: Entity,
+    in_hand: Transform,
+    /// How it lies, known from the moment it leaves the hand, and how far it is there, 0..1.
+    lies: Option<Quat>,
+    part: f32,
+}
+
+fn drop_rifle(
+    mut commands: Commands,
+    time: Res<Time>,
+    fresh: Query<Entity, Added<Fallen>>,
+    tree: Query<&Children>,
+    names: Query<(&Name, &Transform), (Without<Dropped>, Without<Fallen>)>,
+    bodies: Query<(&Fallen, &Transform), Without<Dropped>>,
+    hands: Query<&GlobalTransform>,
+    mut rifles: Query<(&mut Dropped, &mut Transform, &ChildOf), Without<Fallen>>,
+) {
+    for body in &fresh {
+        for part in tree.iter_descendants(body) {
+            if let Some((_, place)) = names.get(part).ok().filter(|(name, _)| name.as_str() == "dex_rifle") {
+                commands.entity(part).try_insert(Dropped { body, in_hand: *place, lies: None, part: 0.0 });
+            }
+        }
+    }
+    for (mut rifle, mut place, hand) in &mut rifles {
+        let (Ok((fallen, body)), Ok(hand)) = (bodies.get(rifle.body), hands.get(hand.parent())) else {
+            continue;
+        };
+        let held = hand.mul_transform(rifle.in_hand).compute_transform();
+        let floor = body.translation.y;
+        if rifle.lies.is_none() {
+            if fallen.age < 0.4 || (held.translation.y - floor > 0.35 && fallen.age < 2.2) {
+                continue;
+            }
+            rifle.lies = Some(flat_on_its_side(held.rotation * Vec3::Z, held.translation - body.translation));
+        }
+        let Some(lies) = rifle.lies else { continue; };
+        rifle.part = (rifle.part + time.delta_secs() / 0.35).min(1.0);
+        let part = rifle.part * rifle.part;
+        let down = held.translation.with_y(floor + 0.05);
+        let now = Transform {
+            translation: held.translation.lerp(down, part),
+            rotation: held.rotation.slerp(lies, part),
+            scale: held.scale,
+        };
+        *place = GlobalTransform::from(now).reparented_to(hand);
+    }
+}
+
+/// The turn of a rifle (barrel +Z, top +Y) that lies on its side and points the same way as before.
+fn flat_on_its_side(barrel: Vec3, aside: Vec3) -> Quat {
+    let level = |way: Vec3| way.with_y(0.0).try_normalize();
+    let barrel = level(barrel).filter(|_| barrel.y.abs() < 0.95)
+        .or_else(|| level(aside)).unwrap_or(Vec3::Z);
+    let top = barrel.cross(Vec3::Y);
+    Quat::from_mat3(&Mat3::from_cols(top.cross(barrel), top, barrel))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_movement_begins_when_the_player_is_there_again() {
+        assert!(laid_aside(false, 0.1) && !laid_aside(true, 0.1) && !laid_aside(false, 0.6));
+    }
+
+    #[test]
+    fn a_dropped_rifle_lies_flat_and_points_the_same_way() {
+        for barrel in [Vec3::new(1.0, 0.7, 0.2), Vec3::new(-0.3, -0.5, -0.9), Vec3::Y] {
+            let turn = flat_on_its_side(barrel, Vec3::new(0.2, 0.0, -1.0));
+            let (ahead, top) = (turn * Vec3::Z, turn * Vec3::Y);
+            assert!(ahead.y.abs() < 1e-4 && top.y.abs() < 1e-4, "{ahead} {top}");
+            assert!((ahead.length() - 1.0).abs() < 1e-4 && ahead.dot(barrel) > -1e-4);
+        }
+    }
+
+    //[real]
+    #[test]
+    fn soldiers_duck_near_a_blast_and_nobody_else() {
+        let model = |role: &'static str, armed: bool| DexModel {
+            role, name: role, kind: "character", height: 1.8, width: 0.7, length: 0.7, animated: true, path: "", texture: "", far: 0, far_points: 0,
+            materials: &[], look_of: role, used: "", map: "", moves: "walk", armed, clips: None,
+        };
+        let blast = |age: f32| [(Vec3::ZERO, 6.0, age)];
+        let (soldier, near, far) = (model("rifleman", true), Vec3::new(9.0, 0.0, 6.0), Vec3::new(30.0, 0.0, 0.0));
+        assert!(ducks(&soldier, near, 1.0, &blast(1.0)) && !ducks(&soldier, far, 1.0, &blast(1.0)));
+        // Not in the same moment, and not for ever.
+        assert!(!ducks(&soldier, near, 1.0, &blast(0.0)) && !ducks(&soldier, near, 1.0, &blast(7.0)));
+        let still = (0..5).filter(|who| ducks(&soldier, near, 0.92 + 0.04 * *who as f32, &blast(3.2))).count();
+        assert!((1..5).contains(&still), "{still}");
+        assert!(!ducks(&model("farmer", false), near, 1.0, &blast(1.0)) && !ducks(&model("player", true), near, 1.0, &blast(1.0)));
+    }
+
+    //[end]
+    #[test]
+    fn a_gait_is_kept_until_another_fits_clearly_better() {
+        let gaits = [('w', 1.45), ('r', 2.6), ('s', 7.0)];
+        assert_eq!(gait(1.0, &gaits, None).unwrap().0, 'w');
+        assert_eq!(gait(3.0, &gaits, None).unwrap().0, 'r');
+        assert_eq!(gait(6.5, &gaits, None).unwrap().0, 's');
+        assert_eq!(gait(2.0, &gaits, Some('w')).unwrap().0, 'w');
+        assert_eq!(gait(2.0, &gaits, Some('r')).unwrap().0, 'r');
+        assert!(gait::<char>(2.0, &[], None).is_none());
+    }
+
+    #[test]
+    fn a_body_falls_the_way_it_was_pushed() {
+        let mut dice = Dice::new(7);
+        assert_eq!(fall_names(Vec3::Z, &mut dice)[0], "fall-forward");
+        assert!(fall_names(-Vec3::Z, &mut dice)[0].starts_with("fall-back"));
+        assert_eq!(fall_names(Vec3::X, &mut dice)[0], "fall-side");
+    }
+
+    #[test]
+    fn the_game_loses_its_parts_and_the_host_keeps_its_own() {
+        let own = module_path!().split("::").next().unwrap();
+        assert!(!stays_on_body(None, &format!("{own}::game::units::Soldier")));
+        assert!(!stays_on_body(None, "avian3d::dynamics::RigidBody"));
+        assert!(stays_on_body(None, &format!("{own}::sound::DexQuiet")));
+        assert!(stays_on_body(Some(TypeId::of::<Transform>()), "anything"));
+    }
+
+    #[test]
+    fn sixty_who_fall_together_all_fall_and_go_one_by_one() {
+        let mut bodies: Vec<(f32, u32)> = (0..60).map(|number| (0.0, number)).collect();
+        let early = too_many(&mut bodies);
+        assert_eq!(early, (0..20).collect::<Vec<u32>>());
+        let mut ends: Vec<f32> = (0..60).map(|luck| goes_after(LIE_SECONDS, luck, early.contains(&luck))).collect();
+        assert!(ends.iter().all(|end| *end >= EARLY_SECONDS));
+        ends.sort_by(f32::total_cmp);
+        // Never more than a few in the same quarter of a second.
+        assert!(ends.windows(9).all(|some| some[8] - some[0] > 0.25), "{ends:?}");
+        // Older ones first, whatever their numbers are.
+        let mut bodies: Vec<(f32, u32)> = (0..45).map(|number| (number as f32, number)).collect();
+        assert_eq!(too_many(&mut bodies), [44, 43, 42, 41, 40]);
+        assert_eq!(goes_after(0.0, 3, true), 0.0);
+    }
+
+    #[test]
+    fn dice_are_spread_out() {
+        let mut dice = Dice::new(1);
+        let rolls: Vec<f32> = (0..1000).map(|_| dice.roll()).collect();
+        let mean = rolls.iter().sum::<f32>() / 1000.0;
+        assert!((0.45..0.55).contains(&mean) && rolls.iter().all(|roll| (0.0..1.0).contains(roll)));
+    }
+}

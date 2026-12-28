@@ -1,0 +1,182 @@
+{
+ "about": "Real countries, armies and offending signs on the shelf, looked at one by one on 2026-12-24. Boxes are left, top, right, bottom of the picture, 0 to 1. 'is' is the country, or hate / red cross, which never stay. 'as' says what comes in its place: cloth = plain cloth with a sign, patch = a small one, gone = the paint beside it goes on, aid = white cross on green, paper = an empty sheet.",
+ "pictures": [
+  {"pack": "Military Pack", "name": "PolygonMilitary_Texture_\\w+", "marks": [
+   {"is": "usa", "as": "patch", "box": [0.6851, 0.5854, 0.7312, 0.6147]},
+   {"is": "uk", "as": "patch", "box": [0.7383, 0.5854, 0.7847, 0.6147]},
+   {"is": "france", "as": "patch", "box": [0.7917, 0.5854, 0.8379, 0.6147]},
+   {"is": "italy", "as": "patch", "box": [0.6851, 0.6221, 0.7312, 0.6514]},
+   {"is": "canada", "as": "patch", "box": [0.7383, 0.6221, 0.7847, 0.6514]},
+   {"is": "new zealand", "as": "patch", "box": [0.7917, 0.6221, 0.8379, 0.6514]},
+   {"is": "china", "as": "patch", "box": [0.6851, 0.6587, 0.7312, 0.6877]},
+   {"is": "iraq", "as": "patch", "box": [0.7383, 0.6587, 0.7847, 0.6877]},
+   {"is": "germany", "as": "patch", "box": [0.7917, 0.6587, 0.8379, 0.6877]},
+   {"is": "iran", "as": "patch", "box": [0.6851, 0.6951, 0.7312, 0.7244]},
+   {"is": "afghanistan", "as": "patch", "box": [0.7383, 0.6951, 0.7847, 0.7244]},
+   {"is": "pakistan", "as": "patch", "box": [0.7917, 0.6951, 0.8379, 0.7244]}]},
+  {"pack": "Military Pack", "name": "Signs 1", "marks": [
+   {"is": "usa", "as": "cloth", "box": [0.745, 0.506, 1.0, 0.648]},
+   {"is": "syria", "as": "cloth", "box": [0.745, 0.648, 1.0, 0.828]},
+   {"is": "afghanistan", "as": "cloth", "box": [0.745, 0.828, 1.0, 1.0]},
+   {"is": "afghanistan", "as": "paper", "box": [0.155, 0.0, 0.263, 0.152]},
+   {"is": "iraq", "as": "paper", "box": [0.622, 0.0, 1.0, 0.245]},
+   {"is": "usa", "as": "paper", "box": [0.742, 0.352, 1.0, 0.497]}]},
+  {"pack": "Military Pack", "name": "Air_Vehicle_Master_01", "marks": [
+   {"is": "usa", "as": "gone", "box": [0.125, 0.155, 0.28, 0.24]},
+   {"is": "usa", "as": "gone", "box": [0.18, 0.495, 0.41, 0.625]}]},
+  {"pack": "Military Pack", "name": "Veh_Heli_01_\\w", "marks": [
+   {"is": "usa", "as": "gone", "box": [0.235, 0.04, 0.385, 0.13]},
+   {"is": "usa", "as": "gone", "box": [0.735, 0.05, 0.83, 0.17]}]},
+  {"pack": "Military Pack", "name": "Veh_Jet_01_\\w", "marks": [
+   {"is": "usa", "as": "gone", "box": [0.175, 0.06, 0.265, 0.22]},
+   {"is": "usa", "as": "gone", "box": [0.535, 0.785, 0.645, 0.845]}]},
+  {"pack": "Military Pack", "name": "Veh_Jet_02_\\w", "marks": [
+   {"is": "russia", "as": "gone", "box": [0.17, 0.085, 0.27, 0.19]},
+   {"is": "russia", "as": "gone", "box": [0.6, 0.195, 0.71, 0.3]}]},
+  {"pack": "Battle Royale Pack", "name": "PolygonBattleRoyale_Plane_\\w+", "marks": [
+   {"is": "usa", "as": "gone", "box": [0.125, 0.155, 0.28, 0.24]},
+   {"is": "usa", "as": "gone", "box": [0.18, 0.495, 0.41, 0.625]}]},
+  {"pack": "Battle Royale Pack", "name": "PolygonBattleRoyale_Texture_\\w+", "marks": [
+   {"is": "usa", "as": "patch", "box": [0.5483, 0.748, 0.5903, 0.7724]}]},
+  {"pack": "Apocalypse Pack", "name": "PolygonApocalypse_Texture_\\w+", "marks": [
+   {"is": "usa", "as": "cloth", "box": [0.5, 0.7695, 0.6248, 0.8413]}]},
+  {"pack": "Heist Pack", "name": "PolygonHeist_Texture_\\w+", "marks": [
+   {"is": "usa", "as": "cloth", "box": [0.7002, 0.499, 1.0, 0.666]}]},
+  {"pack": "Town Pack", "name": "PolygonTown_\\w+", "marks": [
+   {"is": "usa", "as": "cloth", "box": [0.75, 0.8569, 1.0, 1.0]}]},
+  {"pack": "Police Station", "name": "PolygonPoliceStation_Texture_\\w+", "marks": [
+   {"is": "new zealand", "as": "cloth", "box": [0.657, 0.0508, 0.8005, 0.3049]},
+   {"is": "new zealand", "as": "patch", "box": [0.5, 0.7576, 0.5723, 0.7979]}]},
+  {"pack": "Western Frontier Pack", "name": "PolygonWesternFrontier_Texture_\\w+", "marks": [
+   {"is": "hate", "as": "cloth", "box": [0.1621, 0.0, 0.3315, 0.2915]},
+   {"is": "usa", "as": "cloth", "box": [0.3315, 0.0, 0.4976, 0.2915]}]},
+  {"pack": "Pirate Pack", "name": "PolygonPirates_\\d\\d_\\w", "marks": [
+   {"is": "spain", "as": "cloth", "box": [0.0947, 0.0, 0.2852, 0.1113]},
+   {"is": "uk", "as": "cloth", "box": [0.5, 0.8547, 0.7178, 1.0]}]},
+  {"pack": "Street Racer", "name": "PolygonStreetRacer_Texture_Justin", "marks": [
+   {"is": "uk", "as": "paint", "box": [0.0, 0.0, 1.0, 0.5]}]},
+  {"pack": "Holiday Gnomes", "name": "PolygonXmasGnomes_Texture_\\w+", "marks": [
+   {"is": "vietnam", "as": "patch", "box": [0.6223, 0.5, 0.6875, 0.5625]}]},
+  {"pack": "War Pack", "name": "PolygonWar_Texture_\\w+", "marks": [
+   {"is": "red cross", "as": "aid", "box": [0.333, 0.7622, 0.4409, 0.8701]},
+   {"is": "hate", "as": "patch", "box": [0.333, 0.8701, 0.4409, 0.978]},
+   {"is": "usa", "as": "gone", "box": [0.262, 0.646, 0.302, 0.676]}]},
+  {"pack": "War Map - WWI", "name": "PolygonWar_Map_Texture_\\w+", "marks": [
+   {"is": "red cross", "as": "aid", "box": [0.333, 0.7622, 0.4409, 0.8701]},
+   {"is": "hate", "as": "patch", "box": [0.333, 0.8701, 0.4409, 0.978]},
+   {"is": "usa", "as": "gone", "box": [0.262, 0.646, 0.302, 0.676]}]},
+  {"pack": "War Pack", "name": "PolygonWar_PostersSignsFlags_\\w+", "marks": [
+   {"is": "france", "as": "cloth", "box": [0.0, 0.0, 0.167, 0.295]},
+   {"is": "hate", "as": "cloth", "box": [0.167, 0.0, 0.335, 0.295]},
+   {"is": "hate", "as": "cloth", "box": [0.335, 0.0, 0.503, 0.295]},
+   {"is": "soviet", "as": "cloth", "box": [0.503, 0.0, 0.667, 0.295]},
+   {"is": "uk", "as": "cloth", "box": [0.667, 0.0, 0.834, 0.295]},
+   {"is": "usa", "as": "cloth", "box": [0.834, 0.0, 1.0, 0.295]},
+   {"is": "hate", "as": "paper", "box": [0.0, 0.297, 0.225, 0.645]},
+   {"is": "hate", "as": "paper", "box": [0.232, 0.307, 0.452, 0.645]},
+   {"is": "hate", "as": "paper", "box": [0.527, 0.65, 0.767, 1.0]},
+   {"is": "hate", "as": "paper", "box": [0.767, 0.65, 1.0, 1.0]},
+   {"is": "usa", "as": "paper", "box": [0.235, 0.652, 0.465, 1.0]}]},
+  {"pack": "War Pack", "name": "German_Vehicle_\\w+", "marks": [
+   {"is": "germany", "as": "gone", "box": [0.445, 0.125, 0.515, 0.195]}]},
+  {"pack": "War Pack", "name": "American_Vehicle_\\w+", "marks": [
+   {"is": "usa", "as": "gone", "box": [0.43, 0.105, 0.53, 0.21]}]},
+  {"pack": "War Pack", "name": "Russian_Vehicle_\\w+", "marks": [
+   {"is": "soviet", "as": "gone", "box": [0.425, 0.1, 0.535, 0.2]},
+   {"is": "soviet", "as": "gone", "box": [0.4, 0.79, 0.51, 0.905]}]},
+  {"pack": "War Map - WWI", "name": "(German|British)_Vehicle_\\w+", "marks": [
+   {"is": "army", "as": "gone", "box": [0.43, 0.105, 0.53, 0.21]}]},
+  {"pack": "War Map - WWI", "name": "Plane_Texture_\\w+", "marks": [
+   {"is": "army", "as": "gone", "box": [0.07, 0.07, 0.29, 0.285]},
+   {"is": "army", "as": "gone", "box": [0.42, 0.07, 0.62, 0.285]},
+   {"is": "army", "as": "gone", "box": [0.72, 0.055, 0.95, 0.285]},
+   {"is": "army", "as": "gone", "box": [0.23, 0.365, 0.46, 0.595]},
+   {"is": "army", "as": "gone", "box": [0.48, 0.37, 0.71, 0.605]},
+   {"is": "army", "as": "gone", "box": [0.75, 0.365, 0.975, 0.59]},
+   {"is": "army", "as": "gone", "box": [0.31, 0.782, 0.535, 0.995]}]},
+  {"pack": "War Pack", "name": "German_Fighter_\\w+", "marks": [
+   {"is": "hate", "as": "gone", "box": [0.075, 0.025, 0.15, 0.095]},
+   {"is": "hate", "as": "gone", "box": [0.075, 0.19, 0.15, 0.265]},
+   {"is": "germany", "as": "gone", "box": [0.315, 0.092, 0.425, 0.205]},
+   {"is": "germany", "as": "gone", "box": [0.315, 0.26, 0.425, 0.375]},
+   {"is": "germany", "as": "gone", "box": [0.53, 0.525, 0.7, 0.692]}]},
+  {"pack": "War Pack", "name": "German_Dive_Bomber_\\w+", "marks": [
+   {"is": "hate", "as": "gone", "box": [0.07, 0.03, 0.158, 0.112]},
+   {"is": "hate", "as": "gone", "box": [0.07, 0.24, 0.158, 0.32]},
+   {"is": "germany", "as": "gone", "box": [0.333, 0.147, 0.406, 0.225]},
+   {"is": "germany", "as": "gone", "box": [0.333, 0.355, 0.406, 0.433]},
+   {"is": "germany", "as": "gone", "box": [0.548, 0.56, 0.657, 0.672]}]},
+  {"pack": "War Pack", "name": "German_Plane_Transport_\\w+", "marks": [
+   {"is": "germany", "as": "gone", "box": [0.105, 0.048, 0.165, 0.11]},
+   {"is": "hate", "as": "gone", "box": [0.093, 0.115, 0.205, 0.158]},
+   {"is": "germany", "as": "gone", "box": [0.108, 0.278, 0.17, 0.34]},
+   {"is": "hate", "as": "gone", "box": [0.093, 0.345, 0.205, 0.388]},
+   {"is": "germany", "as": "gone", "box": [0.28, 0.165, 0.353, 0.24]},
+   {"is": "germany", "as": "gone", "box": [0.28, 0.392, 0.353, 0.468]},
+   {"is": "germany", "as": "gone", "box": [0.567, 0.59, 0.707, 0.73]}]},
+  {"pack": "War Pack", "name": "American_Fighter_\\w+", "marks": [
+   {"is": "usa", "as": "gone", "box": [0.268, 0.133, 0.445, 0.235]},
+   {"is": "usa", "as": "gone", "box": [0.268, 0.348, 0.445, 0.45]},
+   {"is": "usa", "as": "gone", "box": [0.423, 0.578, 0.675, 0.712]}]},
+  {"pack": "War Pack", "name": "American_Fighter_Texture_02", "marks": [
+   {"is": "germany", "as": "gone", "box": [0.615, 0.14, 0.698, 0.19]},
+   {"is": "germany", "as": "gone", "box": [0.615, 0.355, 0.698, 0.405]}]},
+  {"pack": "War Pack", "name": "American_Plane_Transport_\\w+", "marks": [
+   {"is": "usa", "as": "gone", "box": [0.235, 0.168, 0.395, 0.255]},
+   {"is": "usa", "as": "gone", "box": [0.235, 0.39, 0.395, 0.477]},
+   {"is": "usa", "as": "gone", "box": [0.755, 0.18, 0.86, 0.257]},
+   {"is": "usa", "as": "gone", "box": [0.755, 0.402, 0.86, 0.48]},
+   {"is": "hate", "as": "gone", "box": [0.068, 0.108, 0.207, 0.157]},
+   {"is": "hate", "as": "gone", "box": [0.068, 0.33, 0.207, 0.382]},
+   {"is": "usa", "as": "gone", "box": [0.353, 0.592, 0.527, 0.678]}]},
+  {"pack": "War Pack", "name": "British_Fighter_\\w+", "marks": [
+   {"is": "uk", "as": "gone", "box": [0.32, 0.123, 0.437, 0.237]},
+   {"is": "uk", "as": "gone", "box": [0.393, 0.322, 0.587, 0.513]}]},
+  {"pack": "Pirate Realm", "name": "Flag_Country_(?:Clean|Torn)_0[12]", "marks": [{"is": "uk", "as": "paint", "box": [0, 0, 1, 1]}]},
+  {"pack": "Pirate Realm", "name": "Flag_Country_(?:Clean|Torn)_03", "marks": [{"is": "netherlands", "as": "paint", "box": [0, 0, 1, 1]}]},
+  {"pack": "Pirate Realm", "name": "Flag_Country_(?:Clean|Torn)_04", "marks": [{"is": "spain", "as": "paint", "box": [0, 0, 1, 1]}]},
+  {"pack": "Pirate Realm", "name": "Flag_Country_(?:Clean|Torn)_05", "marks": [{"is": "france", "as": "paint", "box": [0, 0, 1, 1]}]}],
+ "flags": [
+  {"pack": "Military Pack", "name": "SM_Prop_Flag_\\d+"},
+  {"pack": "War Pack", "name": "SM_Env_Flag_\\w+"},
+  {"pack": "Heist Pack", "name": "SM_Env_Flag_\\w+"},
+  {"pack": "Town Pack", "name": "SM_Prop_Flag_Wall_\\d+"},
+  {"pack": "Apocalypse Pack", "name": "SM_Prop_Flag_(Straight|Wall)_\\d+", "box": [0.5, 0.7695, 0.6248, 0.8413]},
+  {"pack": "Police Station", "name": "SM_Prop_Flag_(Hanging|Stand)_\\d+", "box": [0.657, 0.0508, 0.8005, 0.3049]},
+  {"pack": "Western Frontier Pack", "name": "SM_Prop_FlagPole_\\d+"},
+  {"pack": "Fantasy Kingdom Pack", "name": "SM_Prop_Flag_(Horizontal_)?\\d+", "whole": true, "art": {"own": "PolygonFantasyKingdom_Texture_Blue_Lion", "foe": "PolygonFantasyKingdom_Texture_Red_Lion", "other": "PolygonFantasyKingdom_Texture_Green_Lion"}},
+  {"pack": "Goblin War Camp", "name": "SM_Prop_Flag_0[234]", "part": "banner"},
+  {"pack": "Pirate Realm", "name": "SM_Prop_Flag_(Piece_)?\\d+", "sign": "skull"},
+  {"pack": "SIMPLE - Town", "name": "flag_mesh"}],
+ "never": ["War Pack|SM_Env_Poster_01", "War Pack|SM_Env_Poster_02", "War Pack|SM_Env_Poster_05", "War Pack|SM_Env_Poster_06", "Military Pack|SM_Prop_Sign_Poster_01", "Military Pack|SM_Prop_Sign_Poster_05", "Military Pack|SM_Prop_Poster_Girl_01", "Palm City|SM_Prop_Sky_Banner_01_Text_01", "Palm City|SM_Prop_Sky_Banner_01_Text_02", "SIMPLE - City|SC_Prop_AmericanFlag"],
+ "countries": {
+  "usa": {"says": "usa|u\\.s\\.(?:a\\.)?|united states|american?s?(?! (?:style|diner|football|breakfast|dream|cheese|bulldog|pie))|us army|us marines?", "crop": ["Military Pack", "PolygonMilitary_Texture_01_A", [0.6851, 0.5854, 0.7312, 0.6147]]},
+  "uk": {"says": "uk|united kingdom|great britain|british|britain|england", "crop": ["Military Pack", "PolygonMilitary_Texture_01_A", [0.7383, 0.5854, 0.7847, 0.6147]]},
+  "canada": {"says": "canada|canadians?", "crop": ["Military Pack", "PolygonMilitary_Texture_01_A", [0.7383, 0.6221, 0.7847, 0.6514]]},
+  "new zealand": {"says": "new zealand", "crop": ["Military Pack", "PolygonMilitary_Texture_01_A", [0.7917, 0.6221, 0.8379, 0.6514]]},
+  "china": {"says": "china(?! (?:cabinet|cup|plate|shop|doll|vase))|chinese(?! (?:food|takeaway|restaurant|lantern|new year))", "crop": ["Military Pack", "PolygonMilitary_Texture_01_A", [0.6851, 0.6587, 0.7312, 0.6877]]},
+  "iraq": {"says": "iraq|iraqis?", "crop": ["Military Pack", "PolygonMilitary_Texture_01_A", [0.7383, 0.6587, 0.7847, 0.6877]]},
+  "iran": {"says": "iran|iranians?", "crop": ["Military Pack", "PolygonMilitary_Texture_01_A", [0.6851, 0.6951, 0.7312, 0.7244]]},
+  "afghanistan": {"says": "afghanistan|afghans?", "crop": ["Military Pack", "PolygonMilitary_Texture_01_A", [0.7383, 0.6951, 0.7847, 0.7244]]},
+  "pakistan": {"says": "pakistan|pakistanis?", "crop": ["Military Pack", "PolygonMilitary_Texture_01_A", [0.7917, 0.6951, 0.8379, 0.7244]]},
+  "syria": {"says": "syria|syrians?", "crop": ["Military Pack", "Signs 1", [0.745, 0.65, 1.0, 0.79]]},
+  "soviet": {"says": "soviets?|ussr|red army", "crop": ["War Pack", "PolygonWar_PostersSignsFlags_02", [0.503, 0.003, 0.667, 0.292]], "lies": true},
+  "germany": {"says": "germany|germans?(?! (?:shepherd|language|text|words|voice))|wehrmacht|bundeswehr", "rows": ["#1a1a1c", "#c8102e", "#ffcc00"]},
+  "france": {"says": "france|french(?! (?:fries|toast|window|door|horn|press|bread|language))", "columns": ["#0055a4", "#f4f4f2", "#ef4135"]},
+  "italy": {"says": "italy|italians?(?! (?:food|restaurant|language))", "columns": ["#009246", "#f4f4f2", "#ce2b37"]},
+  "ireland": {"says": "ireland|irish(?! (?:setter|pub|coffee))", "columns": ["#169b62", "#f4f4f2", "#ff883e"]},
+  "belgium": {"says": "belgium|belgians?(?! (?:waffle|chocolate))", "columns": ["#1a1a1c", "#fae042", "#ed2939"]},
+  "romania": {"says": "romania|romanians?", "columns": ["#002b7f", "#fcd116", "#ce1126"]},
+  "netherlands": {"says": "netherlands|holland|dutch", "rows": ["#ae1c28", "#f4f4f2", "#21468b"]},
+  "russia": {"says": "russia|russians?(?! (?:roulette|doll|dolls))", "rows": ["#f4f4f2", "#0039a6", "#d52b1e"]},
+  "ukraine": {"says": "ukraine|ukrainians?", "rows": ["#0057b7", "#ffd700"]},
+  "poland": {"says": "poland|polish (?:army|soldiers?|troops|tanks?|flags?)|poles", "rows": ["#f4f4f2", "#dc143c"]},
+  "austria": {"says": "austria|austrians?", "rows": ["#ed2939", "#f4f4f2", "#ed2939"]},
+  "hungary": {"says": "hungary|hungarians?", "rows": ["#ce2939", "#f4f4f2", "#477050"]},
+  "spain": {"says": "spain|spanish(?! (?:language|moss))", "rows": ["#aa151b", "#f1bf00", "#f1bf00", "#aa151b"]},
+  "japan": {"says": "japan|japanese(?! (?:garden|maple|food|restaurant))", "disc": ["#f4f4f2", "#bc002d"]},
+  "sweden": {"says": "sweden|swedish|swedes?", "cross": ["#006aa7", "#fecc00"]},
+  "denmark": {"says": "denmark|danish(?! pastry)|danes?", "cross": ["#c8102e", "#f4f4f2"]},
+  "finland": {"says": "finland|finnish|finns?", "cross": ["#f4f4f2", "#002f6c"]},
+  "norway": {"says": "norway|norwegians?", "cross": ["#ba0c2f", "#f4f4f2", "#00205b"]}}
+}

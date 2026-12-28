@@ -1,0 +1,320 @@
+{
+  "schema": "cinti-dex.completeness-audit/1",
+  "audit_id": "AUD-2026-11-21-02",
+  "project_id": "outpost-7",
+  "blueprint_revision": 2,
+  "blueprint_sha256": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+  "generated_at": "2026-11-21T05:00:00Z",
+  "generated_by": "DEX completeness auditor 0.1.0",
+  "ruleset_version": "2026-12-02.1",
+  "status": "amber",
+  "checks": [
+    {
+      "id": "AUD-001",
+      "category": "features",
+      "title": "Every feature has a design note, owner, milestone, and acceptance test",
+      "severity": "blocking",
+      "status": "pass",
+      "subject": {
+        "type": "blueprint",
+        "id": "outpost-7"
+      },
+      "evidence": [
+        {
+          "kind": "record",
+          "ref": "blueprint.json#/game/features",
+          "note": "All features complete."
+        }
+      ]
+    },
+    {
+      "id": "AUD-002",
+      "category": "assets",
+      "title": "Every feature has cast assets or a generate/model/defer plan",
+      "severity": "blocking",
+      "status": "pass",
+      "subject": {
+        "type": "blueprint",
+        "id": "outpost-7"
+      },
+      "evidence": [
+        {
+          "kind": "record",
+          "ref": "blueprint.json#/assets",
+          "note": "Assets and gap resolutions present."
+        }
+      ]
+    },
+    {
+      "id": "AUD-003",
+      "category": "licences",
+      "title": "Every asset has a licence and engine import plan",
+      "severity": "blocking",
+      "status": "pass",
+      "subject": {
+        "type": "blueprint",
+        "id": "outpost-7"
+      },
+      "evidence": [
+        {
+          "kind": "record",
+          "ref": "blueprint.json#/assets/licences",
+          "note": "All licences resolve."
+        }
+      ]
+    },
+    {
+      "id": "AUD-004",
+      "category": "references",
+      "title": "Every visual pillar has approved references",
+      "severity": "blocking",
+      "status": "accepted_gap",
+      "subject": {
+        "type": "blueprint",
+        "id": "outpost-7"
+      },
+      "message": "Two new UI icons have no approved reference.",
+      "accepted_gap": {
+        "accepted_by": "Studio Owner",
+        "accepted_at": "2026-11-21T04:58:00Z",
+        "rationale": "Icons will be authored from the approved UI board before M-04; no visual pillar is unanchored.",
+        "review_date": "2026-11-28"
+      }
+    },
+    {
+      "id": "AUD-005",
+      "category": "levels",
+      "title": "Every level has a scene brief and asset list",
+      "severity": "blocking",
+      "status": "pass",
+      "subject": {
+        "type": "level",
+        "id": "LVL-outpost"
+      },
+      "evidence": [
+        {
+          "kind": "record",
+          "ref": "blueprint.json#/game/world/levels/0",
+          "note": "Brief and list present."
+        }
+      ]
+    },
+    {
+      "id": "AUD-006",
+      "category": "server",
+      "title": "Every server feature has a schema, reducer, client, and security plan",
+      "severity": "blocking",
+      "status": "not_applicable",
+      "subject": {
+        "type": "blueprint",
+        "id": "outpost-7"
+      },
+      "message": "engine.server_stack is 'none'."
+    },
+    {
+      "id": "AUD-007",
+      "category": "milestones",
+      "title": "Every milestone has a target render and definition of done",
+      "severity": "blocking",
+      "status": "pass",
+      "subject": {
+        "type": "blueprint",
+        "id": "outpost-7"
+      },
+      "evidence": [
+        {
+          "kind": "record",
+          "ref": "blueprint.json#/production/milestones",
+          "note": "All milestones complete."
+        }
+      ]
+    },
+    {
+      "id": "AUD-008",
+      "category": "providers",
+      "title": "Every required provider and model role is configured and approved",
+      "severity": "blocking",
+      "status": "pass",
+      "subject": {
+        "type": "blueprint",
+        "id": "outpost-7"
+      },
+      "evidence": [
+        {
+          "kind": "record",
+          "ref": "blueprint.json#/production/providers/roles",
+          "note": "All roles approved."
+        }
+      ]
+    },
+    {
+      "id": "AUD-009",
+      "category": "budgets",
+      "title": "Project and category caps are set; paid jobs cannot run uncapped",
+      "severity": "blocking",
+      "status": "pass",
+      "subject": {
+        "type": "blueprint",
+        "id": "outpost-7"
+      },
+      "evidence": [
+        {
+          "kind": "record",
+          "ref": "blueprint.json#/production/budget",
+          "note": "Free preview only; paid disabled."
+        }
+      ]
+    },
+    {
+      "id": "AUD-010",
+      "category": "toolchain",
+      "title": "Engine, adapter, server, and toolchain versions are pinned",
+      "severity": "blocking",
+      "status": "pass",
+      "subject": {
+        "type": "blueprint",
+        "id": "outpost-7"
+      },
+      "evidence": [
+        {
+          "kind": "record",
+          "ref": "blueprint.json#/engine",
+          "note": "All versions pinned."
+        }
+      ]
+    },
+    {
+      "id": "AUD-011",
+      "category": "custom_tools",
+      "title": "Every user tool request is captured with an availability and licence answer",
+      "severity": "blocking",
+      "status": "pass",
+      "subject": {
+        "type": "tool",
+        "id": "Blender"
+      },
+      "evidence": [
+        {
+          "kind": "record",
+          "ref": "blueprint.json#/custom/tools",
+          "note": "Tools captured."
+        }
+      ]
+    },
+    {
+      "id": "AUD-012",
+      "category": "tbd",
+      "title": "No unowned TBD remains in the blueprint",
+      "severity": "blocking",
+      "status": "pass",
+      "subject": {
+        "type": "blueprint",
+        "id": "outpost-7"
+      },
+      "evidence": [
+        {
+          "kind": "command",
+          "ref": "tools/validate --check tbd",
+          "note": "No matches."
+        }
+      ]
+    },
+    {
+      "id": "AUD-013",
+      "category": "release_gate",
+      "title": "Release-gate rules are configured for the project",
+      "severity": "blocking",
+      "status": "pass",
+      "subject": {
+        "type": "release",
+        "id": "REL-0.1.0"
+      },
+      "evidence": [
+        {
+          "kind": "record",
+          "ref": "template.json#/release_gate",
+          "note": "Ruleset pinned."
+        }
+      ]
+    },
+    {
+      "id": "AUD-014",
+      "category": "reports",
+      "title": "Project HQ, milestone, and final report outputs are configured",
+      "severity": "blocking",
+      "status": "pass",
+      "subject": {
+        "type": "report",
+        "id": "RPT-0.1.0"
+      },
+      "evidence": [
+        {
+          "kind": "record",
+          "ref": "blueprint.json#/reports/0",
+          "note": "Report paths configured."
+        }
+      ]
+    },
+    {
+      "id": "AUD-015",
+      "category": "design",
+      "title": "Every approved feature has a saved design brief",
+      "severity": "blocking",
+      "status": "pass",
+      "subject": {
+        "type": "feature",
+        "id": "F-001..F-008"
+      },
+      "evidence": [
+        {
+          "kind": "record",
+          "ref": "blueprint.json#/game/features",
+          "note": "All 8 implemented/verified features have design_brief_id, design_brief_revision, and design_skills."
+        }
+      ]
+    },
+    {
+      "id": "AUD-016",
+      "category": "assembly",
+      "title": "Every required gameplay capability has an engine module",
+      "severity": "blocking",
+      "status": "not_applicable",
+      "subject": {
+        "type": "blueprint",
+        "id": "outpost-7"
+      },
+      "message": "no gameplay assembly plan is recorded on this revision."
+    }
+  ],
+  "summary": {
+    "passed": 13,
+    "failed": 0,
+    "accepted": 1,
+    "not_applicable": 2,
+    "blocking_failures": 0,
+    "advisory_failures": 0
+  },
+  "accepted_gaps": [
+    {
+      "id": "AGAP-001",
+      "check_ids": [
+        "AUD-004"
+      ],
+      "description": "Two new UI icons have no approved reference yet.",
+      "accepted_by": "Studio Owner",
+      "accepted_at": "2026-11-21T04:58:00Z",
+      "rationale": "Icons will be authored from the approved UI board before M-04; no visual pillar is unanchored.",
+      "review_date": "2099-01-01",
+      "status": "active"
+    }
+  ],
+  "gate": {
+    "can_generate": true,
+    "can_publish_template": true,
+    "blocking_check_ids": [],
+    "accepted_gap_ids": [
+      "AGAP-001"
+    ]
+  },
+  "notes": "Illustrative amber state for UI and gate tests. The gap is active and reviewable; a user chose to proceed."
+}

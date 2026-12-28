@@ -1,0 +1,1405 @@
+//! The census: counts what stands, moves, sounds and is seen while DEX tests or films a game, so
+//! that "the same house sixteen times", "nobody moves" and "a silent minute" are numbers. GET
+//! /census tells them, a film gets census.json beside its frames, GET /maps names the maps.
+//!
+//! In a game somebody plays nothing of this works: `plugin` adds no system then, `offer_maps`
+//! keeps nothing, and what other host files call here ends at one question.
+
+use bevy::camera::primitives::Aabb;
+use bevy::light::NotShadowCaster;
+use bevy::prelude::*;
+use bevy::text::TextLayoutInfo;
+use bevy::ui::{CalculatedClip, ComputedStackIndex, OverflowAxis, UiGlobalTransform};
+use serde_json::{json, Map, Value};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex, MutexGuard};
+use std::time::Instant;
+
+use crate::actors::{DexAim, DexAssets, DexModelIndex, DexSwing, DexTextured};
+use crate::fx::DexEmitter;
+use crate::land::Road;
+use crate::look::DexAir;
+use crate::moves::{DexAct, DexHit, Fallen, Noises};
+use crate::parts::Travel;
+use crate::places::MAPS;
+use crate::scene::{DexActor, DexGround, DexModel, MODELS, SOUNDS};
+use crate::sound::{DexHeard, Voice};
+use crate::{DexFilm, DexPlaytest};
+
+/// Seconds between two looks.
+const PAUSE: f32 = 0.5;
+/// Everything that stands is counted at every eighth look; it does not change quickly.
+const SLOW: u32 = 8;
+/// Doubles stand together when each is this near to the next one, in metres.
+const CLOSE: f32 = 25.0;
+/// Turned less than this (radians) and this part larger or smaller: the same to the eye.
+const SAME_TURN: f32 = 0.10;
+const SAME_SIZE: f32 = 0.05;
+/// More doubles than this need no exact number.
+const MOST_ALIKE: usize = 400;
+/// Two houses or two cars stand inside each other when three quarters of the smaller one do so for
+/// this many counts. Less than that is a house built onto another, as in every old street.
+const INSIDE: f32 = 0.75;
+const INSIDE_LASTS: u32 = 3;
+/// Somebody who walks is sunk when this part of him is under the ground.
+const SUNK: f32 = 0.25;
+/// The ground is looked at in squares of this many metres.
+const CELL: f32 = 10.0;
+/// A square counts when it is at least this part of the picture's height.
+const CELL_SEEN: f32 = 0.08;
+/// Something is seen when it is at least this high or wide in the picture.
+const SEEN_PIXELS: f32 = 20.0;
+/// A shape without a picture is seen as one when it is this part of the picture's height, both ways.
+const PLAIN_SEEN: f32 = 0.025;
+/// Who stays within this many metres for so many seconds, although he has somewhere to go, is stuck.
+const STAYS: f32 = 1.5;
+const STUCK_SECONDS: f32 = 8.0;
+/// Metres per second from which somebody moves.
+const MOVES: f32 = 0.3;
+/// Somebody who heard something loud has this long to do something.
+const REACTS_WITHIN: f32 = 3.0;
+/// Only who was watched this long can be said to do nothing.
+const WATCHED: f32 = 20.0;
+/// Quieter than this nobody hears it.
+const HEARD: f32 = 0.008;
+/// Words count as covered or cut when it lasted this many looks.
+const LASTS: u32 = 6;
+/// The names under which a game tells the way that is left.
+const WAY_LEFT: [&str; 4] = ["metres_to_goal", "meters_to_goal", "distance_to_goal", "to_goal"];
+
+// ---------------------------------------------------------------------------
+// For game code
+// ---------------------------------------------------------------------------
+
+/// Where this one is going. Only the census reads it: who has a goal and does not get nearer is
+/// reported as stuck. Take it off when he has arrived or is to stay.
+#[derive(Component, Clone, Copy)]
+pub struct DexGoal(pub Vec3);
+
+/// Names the maps of the game and says how one of them begins, so that a test can look at every
+/// one of them without winning first. `start` gets the world and a name of the list and does what
+/// the menu does for an open map. In a game somebody plays this does nothing.
+///
+/// A game that calls `play_rounds` need not say it: the host knows its maps and begins its rounds.
+pub fn offer_maps(app: &mut App, names: &[&str], start: impl Fn(&mut World, &str) + Send + Sync + 'static) {
+    if !app.world().get_resource::<crate::flow::DexFlow>().is_some_and(|flow| flow.handed_over()) {
+        offer(app, names, start);
+    }
+}
+
+pub(crate) fn offer(app: &mut App, names: &[&str], start: impl Fn(&mut World, &str) + Send + Sync + 'static) {
+    if let Some(mut offer) = app.world_mut().get_resource_mut::<Offer>() {
+        offer.0 = Some(Box::new(start));
+        desk().names = names.iter().map(|name| name.to_string()).collect();
+    }
+}
+
+// ---------------------------------------------------------------------------
+// For the other parts of the host
+// ---------------------------------------------------------------------------
+
+static ON: AtomicBool = AtomicBool::new(false);
+static DESK: Mutex<Desk> = Mutex::new(Desk::new());
+
+/// What others leave here and what the test door tells.
+struct Desk {
+    names: Vec<String>,
+    wanted: Vec<String>,
+    map: Option<String>,
+    effects: Vec<String>,
+    told: String,
+}
+
+impl Desk {
+    const fn new() -> Self {
+        Desk { names: Vec::new(), wanted: Vec::new(), map: None, effects: Vec::new(), told: String::new() }
+    }
+}
+
+fn desk() -> MutexGuard<'static, Desk> {
+    DESK.lock().unwrap_or_else(|broken| broken.into_inner())
+}
+
+/// fx.rs: this burst was shown.
+pub fn effect(kind: &str) {
+    if ON.load(Ordering::Relaxed) {
+        desk().effects.push(kind.to_string());
+    }
+}
+
+/// land.rs: the game goes to this map.
+pub fn on_map(name: &str) {
+    if ON.load(Ordering::Relaxed) {
+        desk().map = Some(name.to_string());
+    }
+}
+
+/// main.rs: true when an action of a tester or a film was the start of a map.
+pub fn takes(action: &str) -> bool {
+    let Some(name) = action.strip_prefix("start_map:") else { return false; };
+    let mut desk = desk();
+    if let Some(name) = desk.names.iter().find(|known| plain(known) == plain(name)).cloned() {
+        desk.wanted.push(name);
+    } else {
+        warn!("DEX_CENSUS no map of this name is offered: {name:?}");
+    }
+    true
+}
+
+/// bridge.rs: what is wrong with this action, before it is taken.
+pub fn refuses(action: &str) -> Option<String> {
+    let name = action.strip_prefix("start_map:")?;
+    let desk = desk();
+    if desk.names.iter().any(|known| plain(known) == plain(name)) {
+        return None;
+    }
+    let why = if desk.names.is_empty() { "this game does not offer its maps" } else { "no map of this name" };
+    Some(json!({ "ok": false, "error": why, "maps": desk.names }).to_string())
+}
+
+/// bridge.rs: the answers of GET /census and GET /maps.
+pub fn told() -> String {
+    let told = desk().told.clone();
+    if told.is_empty() { "{\"schema\":\"cinti-dex.census/1\",\"seconds\":0}".into() } else { told }
+}
+
+pub fn maps() -> String {
+    let desk = desk();
+    let known: Vec<&str> = MAPS.iter().map(|map| map.name).collect();
+    let now = desk.map.clone().unwrap_or_default();
+    if desk.names.is_empty() {
+        json!({ "maps": known, "can_start": false, "now": now }).to_string()
+    } else {
+        json!({ "maps": desk.names, "can_start": true, "now": now }).to_string()
+    }
+}
+
+/// film.rs: the census of a film lies beside its frames.
+pub fn write_beside(folder: &Path) {
+    if let Err(error) = std::fs::write(folder.join("census.json"), told()) {
+        warn!("DEX_CENSUS cannot write census.json: {error}");
+    }
+}
+
+/// `on` = somebody tests, photographs or films. Nothing at all is added otherwise.
+pub fn plugin(app: &mut App, on: bool) {
+    if !on {
+        return;
+    }
+    ON.store(true, Ordering::Relaxed);
+    app.init_resource::<Offer>()
+        .init_resource::<Census>()
+        .add_observer(|deed: On<Insert<DexSwing>>, mut census: ResMut<Census>| census.deeds.push(deed.entity))
+        .add_observer(|deed: On<Insert<DexHit>>, mut census: ResMut<Census>| census.deeds.push(deed.entity))
+        .add_systems(PreUpdate, start_maps.after(crate::hear_the_tester).after(crate::finish_loading))
+        .add_systems(Last, (keep_time, (count_things, watch_ground, watch_actors, watch_bodies, watch_goals, watch_sounds,
+                                        watch_screen, tell).chain().run_if(|census: Res<Census>| census.look)).chain());
+}
+
+#[derive(Resource, Default)]
+#[allow(clippy::type_complexity)]
+struct Offer(Option<Box<dyn Fn(&mut World, &str) + Send + Sync>>);
+
+/// Starts the map a tester or a film asked for, with the game's own function.
+fn start_maps(world: &mut World) {
+    if !world.resource::<DexAssets>().ready || desk().wanted.is_empty() {
+        return;
+    }
+    let wanted = std::mem::take(&mut desk().wanted);
+    let Some(start) = world.resource_mut::<Offer>().0.take() else { return; };
+    for name in wanted {
+        info!("DEX_CENSUS starts the map {name:?}");
+        desk().map = Some(name.clone());
+        start(world, &name);
+        world.resource_mut::<Census>().fresh = true;
+    }
+    world.resource_mut::<Offer>().0 = Some(start);
+}
+
+// ---------------------------------------------------------------------------
+// The numbers
+// ---------------------------------------------------------------------------
+
+#[derive(Resource, Default)]
+struct Census {
+    /// This frame is one in which everything is looked at.
+    look: bool,
+    /// Seconds since the last look, and what they were at this one.
+    wait: f32,
+    step: f32,
+    began: Option<Instant>,
+    /// A map began: what was counted so far is put aside.
+    fresh: bool,
+    deeds: Vec<Entity>,
+    now: Count,
+    earlier: Vec<Value>,
+}
+
+/// Everything about one map.
+#[derive(Default)]
+struct Count {
+    map: String,
+    /// "" under the open sky, "indoors" or "under water": there an empty floor and silence are meant.
+    around: &'static str,
+    looks: u32,
+    /// Seconds of the wall clock, and of the clock of the game: that one stands in a pause.
+    seconds: f32,
+    played: f32,
+    /// How many frames took so many milliseconds.
+    frames: Vec<u32>,
+    /// Seconds the longest one took.
+    freeze: f32,
+    models: BTreeMap<usize, Crowd>,
+    things: usize,
+    shapes: usize,
+    /// Houses or cars that stand inside each other: in how many counts, and where.
+    inside: BTreeMap<(Entity, Entity), Inside>,
+    sunk: HashMap<Entity, u32>,
+    animals: usize,
+    people: usize,
+    actors: HashMap<Entity, Watched>,
+    bodies: crate::bodies::Bodies,
+    goals: HashMap<String, Way>,
+    stuck: BTreeMap<String, Value>,
+    /// The squares of ground that were in the picture, and whether something is on them.
+    ground: HashMap<IVec2, bool>,
+    effects: BTreeMap<String, u32>,
+    sounds: BTreeMap<String, u32>,
+    heard_before: Option<BTreeMap<String, u32>>,
+    silent: Stretch,
+    only_music: Stretch,
+    seen: HashSet<usize>,
+    /// Boxes, balls and the like of the game that wear no picture, by size and colour.
+    plain: BTreeMap<String, Plain>,
+    widgets: usize,
+    texts: HashMap<Entity, Words>,
+    /// Words that the host's own screen could not show whole, and in how many looks: "24 shells" and
+    /// "25 shells" are one, by the words without their numbers.
+    shortened: BTreeMap<String, (String, u32)>,
+    /// Where these words stand, whole, and how many letters of them had room.
+    cut_in: BTreeMap<String, (String, String, usize)>,
+    covered: HashMap<(Entity, Entity), u32>,
+    remembered: bool,
+    /// Milliseconds all looks took together, and the longest one.
+    cost: (f32, f32),
+    /// What the processors had done when this count began.
+    processors: Option<(u64, u64)>,
+}
+
+/// One model of the cast, at the moment when most of it stood there.
+#[derive(Default, Clone)]
+struct Crowd {
+    count: usize,
+    near: usize,
+    /// Equal ones side by side with no other house between them.
+    row: usize,
+    turns: usize,
+}
+
+/// Equal shapes without a picture: where one was, and how large in the picture.
+struct Plain {
+    name: String,
+    size: Vec3,
+    at: Vec2,
+    seen: f32,
+    all: HashSet<Entity>,
+}
+
+/// Lit, solid and of one colour: neither a light nor a mark nor glass, but a thing nobody has painted.
+fn is_plain(material: &StandardMaterial) -> bool {
+    !material.unlit && matches!(material.alpha_mode, AlphaMode::Opaque) && material.base_color_texture.is_none()
+        && material.emissive.red.max(material.emissive.green).max(material.emissive.blue) < 0.05
+}
+
+#[derive(Default, Clone, Copy)]
+struct Inside {
+    counts: u32,
+    one: usize,
+    other: usize,
+    at: Vec2,
+    other_at: Vec2,
+    part: f32,
+}
+
+/// The room a thing takes: its middle on the ground, both half sides, from where to where it is high.
+#[derive(Clone, Copy)]
+struct Room {
+    entity: Entity,
+    model: usize,
+    middle: Vec2,
+    side: Vec2,
+    ahead: Vec2,
+    from: f32,
+    to: f32,
+}
+
+impl Room {
+    fn of(entity: Entity, model: usize, place: &GlobalTransform) -> Self {
+        let (turn, size) = (place.affine(), &MODELS[model]);
+        let from = place.translation().y;
+        Room {
+            entity, model, middle: place.translation().xz(), from,
+            side: turn.transform_vector3(Vec3::X * size.width / 2.0).xz(),
+            ahead: turn.transform_vector3(Vec3::Z * size.length / 2.0).xz(),
+            to: from + turn.transform_vector3(Vec3::Y * size.height).y,
+        }
+    }
+
+    /// Which part of the smaller one is inside the other, from 0 to 1 and more.
+    fn inside(&self, other: &Room) -> f32 {
+        let narrow = |room: &Room| 2.0 * room.side.length().min(room.ahead.length());
+        let high = self.to.min(other.to) - self.from.max(other.from);
+        if high < 0.3 * (self.to - self.from).min(other.to - other.from) {
+            return 0.0;
+        }
+        let apart = other.middle - self.middle;
+        let deep = [self.side, self.ahead, other.side, other.ahead].into_iter().map(|axis| {
+            let axis = axis.normalize_or_zero();
+            let reach = |room: &Room| room.side.dot(axis).abs() + room.ahead.dot(axis).abs();
+            reach(self) + reach(other) - apart.dot(axis).abs()
+        }).fold(f32::MAX, f32::min);
+        (deep / narrow(self).min(narrow(other)).max(0.1)).max(0.0)
+    }
+}
+
+#[derive(Default)]
+struct Watched {
+    model: usize,
+    first: Vec3,
+    place: Vec3,
+    yaw: f32,
+    act: Option<DexAct>,
+    since: f32,
+    until: f32,
+    looks: u32,
+    moving: u32,
+    /// Went, turned, struck or did something at least once.
+    alive: bool,
+    struck: f32,
+    /// Something loud: when, and where he stood and looked then.
+    heard: Option<(f32, Vec3, f32)>,
+    could_react: bool,
+    reacted: bool,
+}
+
+/// Somebody on his way.
+struct Way {
+    goal: String,
+    /// The place around which he stays, or the way that was left there.
+    mark: Vec2,
+    since: f32,
+}
+
+#[derive(Default)]
+struct Stretch {
+    now: f32,
+    longest: f32,
+}
+
+impl Stretch {
+    fn add(&mut self, seconds: f32, goes_on: bool) {
+        self.now = if goes_on { self.now + seconds } else { 0.0 };
+        self.longest = self.longest.max(self.now);
+    }
+}
+
+struct Words {
+    text: String,
+    looks: u32,
+    cut: u32,
+}
+
+fn plain(name: &str) -> String {
+    name.chars().filter(|letter| letter.is_alphanumeric()).flat_map(char::to_lowercase).collect()
+}
+
+fn tenth(value: f32) -> f64 {
+    (f64::from(value) * 10.0).round() / 10.0
+}
+
+fn hundredth(value: f32) -> f64 {
+    (f64::from(value) * 100.0).round() / 100.0
+}
+
+fn yaw_of(turn: Quat) -> f32 {
+    let ahead = turn * Vec3::Z;
+    ahead.x.atan2(ahead.z)
+}
+
+fn turned(from: f32, to: f32) -> f32 {
+    use std::f32::consts::{PI, TAU};
+    ((to - from + PI).rem_euclid(TAU) - PI).abs()
+}
+
+/// "person", "animal" or "" for things.
+fn being(model: &DexModel) -> &'static str {
+    if model.kind != "character" {
+        return "";
+    }
+    let every = model.clips.as_ref().map(|clips| clips.every).unwrap_or_default();
+    let has = |names: &[&str]| every.iter().any(|clip| names.contains(&clip.0));
+    if !has(&["talk", "sneak", "shift", "fall-forward"]) && (has(&["eat"]) || matches!(model.moves, "hop" | "fly" | "swim")) {
+        "animal"
+    } else {
+        "person"
+    }
+}
+
+/// Every frame: the clocks. Twice a second it is time to look, and a new map begins a new count.
+#[allow(clippy::too_many_arguments)]
+fn keep_time(
+    mut census: ResMut<Census>,
+    real: Res<Time<Real>>,
+    game: Res<Time<Virtual>>,
+    assets: Res<DexAssets>,
+    film: Res<DexFilm>,
+    play: Res<DexPlaytest>,
+    heard: Res<DexHeard>,
+) {
+    let census = &mut *census;
+    census.look = false;
+    if !assets.ready {
+        census.deeds.clear();
+        return;
+    }
+    let step = real.delta_secs();
+    if census.now.processors.is_none() {
+        census.now.processors = processor_times();
+    }
+    census.wait += step;
+    census.now.seconds += step;
+    census.now.played += game.delta_secs();
+    if census.now.seconds > 2.0 && !film.filming {
+        let place = ((step * 1000.0).round() as usize).min(999);
+        if census.now.frames.is_empty() {
+            census.now.frames = vec![0; 1000];
+        }
+        census.now.frames[place] += 1;
+        census.now.freeze = census.now.freeze.max(step);
+    }
+    if census.wait < PAUSE && !census.fresh {
+        return;
+    }
+    census.step = std::mem::take(&mut census.wait);
+    census.look = true;
+    census.began = Some(Instant::now());
+    let map = {
+        let desk = desk();
+        // What the game says itself counts, as long as it is one of its maps.
+        let said = serde_json::from_str::<Value>(&play.state).ok()
+            .and_then(|state| Some(plain(state.get("map")?.as_str()?)));
+        let mut known = desk.names.iter().map(String::as_str).chain(MAPS.iter().map(|map| map.name));
+        said.and_then(|said| known.find(|name| plain(name) == said).map(str::to_string))
+            .or(desk.map.clone())
+            .or(MAPS.first().filter(|_| MAPS.len() == 1).map(|map| map.name.to_string()))
+            .unwrap_or_default()
+    };
+    if census.fresh || (map != census.now.map && !census.now.map.is_empty()) {
+        // What was looked at for a moment only, before a test chose its map, is worth nothing.
+        if census.now.seconds >= 10.0 {
+            let done = report(&census.now, film.filming);
+            census.earlier.push(done);
+            if census.earlier.len() > 8 {
+                census.earlier.remove(0);
+            }
+        }
+        census.fresh = false;
+        census.now = Count { heard_before: Some(heard.counts.clone()), processors: processor_times(), ..default() };
+    }
+    census.now.map = map;
+    census.now.looks += 1;
+    for kind in std::mem::take(&mut desk().effects) {
+        *census.now.effects.entry(kind).or_default() += 1;
+    }
+}
+
+/// How many equal ones stand together: same turn, same size, each near the next. (place, turn, size)
+fn together(all: &[(Vec2, f32, f32)]) -> usize {
+    let mut free: Vec<usize> = (0..all.len().min(MOST_ALIKE)).collect();
+    let mut most = 0;
+    while let Some(first) = free.pop() {
+        let (mut group, mut at) = (vec![first], 0);
+        while at < group.len() {
+            let (place, turn, size) = all[group[at]];
+            free.retain(|other| {
+                let (there, its_turn, its_size) = all[*other];
+                let joins = place.distance(there) <= CLOSE && turned(turn, its_turn) < SAME_TURN
+                    && (its_size / size - 1.0).abs() < SAME_SIZE;
+                if joins {
+                    group.push(*other);
+                }
+                !joins
+            });
+            at += 1;
+        }
+        most = most.max(group.len());
+    }
+    most
+}
+
+/// A house built of equal storeys is one house: what stands in the same place counts once.
+fn storeys_are_one(all: &mut Vec<(Vec2, f32, f32)>) {
+    let mut known = HashSet::new();
+    all.retain(|one| known.insert((one.0 / 1.5).round().as_ivec2()));
+}
+
+/// (model, place, turn, size)
+type House = (usize, Vec2, f32, f32);
+
+/// The longest rows of equal houses: linked when one is among the two nearest houses of the other.
+/// Where different ones are mixed, the nearest one is mostly another model, so nothing gets long.
+fn rows(houses: &[House]) -> BTreeMap<usize, usize> {
+    let same = |one: &House, other: &House| {
+        one.0 == other.0 && one.1.distance(other.1) <= CLOSE && turned(one.2, other.2) < SAME_TURN
+            && (one.3 / other.3 - 1.0).abs() < SAME_SIZE
+    };
+    let mut links: Vec<Vec<usize>> = vec![Vec::new(); houses.len()];
+    for (number, one) in houses.iter().enumerate() {
+        let (mut first, mut second) = ((f32::MAX, number), (f32::MAX, number));
+        for (at, other) in houses.iter().enumerate().filter(|(at, _)| *at != number) {
+            let far = one.1.distance_squared(other.1);
+            if far < first.0 {
+                (first, second) = ((far, at), first);
+            } else if far < second.0 {
+                second = (far, at);
+            }
+        }
+        for (_, at) in [first, second] {
+            if at != number && same(one, &houses[at]) {
+                links[number].push(at);
+                links[at].push(number);
+            }
+        }
+    }
+    let (mut known, mut out) = (vec![false; houses.len()], BTreeMap::new());
+    for start in 0..houses.len() {
+        let (mut open, mut count) = (vec![start], 0);
+        while let Some(at) = open.pop() {
+            if !std::mem::replace(&mut known[at], true) {
+                count += 1;
+                open.extend(&links[at]);
+            }
+        }
+        let longest: &mut usize = out.entry(houses[start].0).or_default();
+        *longest = count.max(*longest);
+    }
+    out
+}
+
+/// What stands there. The hills and the horizon of the host do not count: they hang on the ground.
+#[allow(clippy::type_complexity)]
+fn count_things(
+    mut census: ResMut<Census>,
+    air: Res<DexAir>,
+    things: Query<(Entity, &DexModelIndex, &GlobalTransform, Option<&ChildOf>), Without<Fallen>>,
+    grounds: Query<(), With<DexGround>>,
+    shapes: Query<&Aabb, (With<Mesh3d>, Without<DexTextured>, Without<DexGround>, Without<Road>)>,
+    emitters: Query<&DexEmitter, Added<DexEmitter>>,
+) {
+    let now = &mut census.now;
+    now.around = air.around;
+    for emitter in &emitters {
+        *now.effects.entry(emitter.name.clone()).or_default() += 1;
+    }
+    let (mut animals, mut people) = (0, 0);
+    let slow = now.looks % SLOW == 1;
+    let mut places: BTreeMap<usize, Vec<(Vec2, f32, f32)>> = BTreeMap::new();
+    let mut rooms: Vec<Room> = Vec::new();
+    let (mut houses, mut lots): (Vec<House>, HashSet<IVec2>) = (Vec::new(), HashSet::new());
+    for (entity, index, place, parent) in &things {
+        if parent.is_some_and(|parent| grounds.contains(parent.parent())) {
+            continue;
+        }
+        match being(&MODELS[index.0]) {
+            "animal" => animals += 1,
+            "person" => people += 1,
+            _ => {}
+        }
+        if slow {
+            let (size, turn, at) = place.to_scale_rotation_translation();
+            places.entry(index.0).or_default().push((at.xz(), yaw_of(turn), size.y.max(0.001)));
+            let model = &MODELS[index.0];
+            if model.kind == "building" && houses.len() < MOST_ALIKE && lots.insert((at.xz() / 1.5).round().as_ivec2()) {
+                houses.push((index.0, at.xz(), yaw_of(turn), size.y.max(0.001)));
+            }
+            if parent.is_none() && matches!(model.kind, "building" | "vehicle") && rooms.len() < 400 {
+                rooms.push(Room::of(entity, index.0, place));
+            }
+            // The ground of the host is flat, so who walks on it stands at height 0.
+            if air.land > 0.0 && parent.is_none() && being(model) != "" && matches!(model.moves, "" | "walk" | "hop")
+                && at.y < -SUNK * model.height * size.y && at.xz().abs().max_element() < air.land {
+                *now.sunk.entry(entity).or_default() += 1;
+            }
+        }
+    }
+    (now.animals, now.people) = (now.animals.max(animals), now.people.max(people));
+    if !slow {
+        return;
+    }
+    now.things = now.things.max(places.values().map(Vec::len).sum());
+    now.shapes = now.shapes.max(shapes.iter().filter(|bounds| bounds.half_extents.y > 0.1).count());
+    for (index, mut all) in places {
+        if MODELS[index].kind == "building" {
+            storeys_are_one(&mut all);
+        }
+        let turns: HashSet<i32> = all.iter().map(|one| ((one.1.to_degrees() / 30.0).round() as i32).rem_euclid(12)).collect();
+        let crowd = now.models.entry(index).or_default();
+        crowd.near = crowd.near.max(together(&all));
+        if all.len() > crowd.count {
+            (crowd.count, crowd.turns) = (all.len(), turns.len());
+        }
+    }
+    for (index, row) in rows(&houses) {
+        let crowd = now.models.entry(index).or_default();
+        crowd.row = crowd.row.max(row);
+    }
+    for (number, one) in rooms.iter().enumerate() {
+        for other in &rooms[number + 1..] {
+            // A car in a garage is where it belongs; a house in a house and a car in a car are not.
+            let part = if MODELS[one.model].kind == MODELS[other.model].kind { one.inside(other) } else { 0.0 };
+            if part >= INSIDE {
+                let pair = if one.entity < other.entity { (one.entity, other.entity) } else { (other.entity, one.entity) };
+                let known = now.inside.entry(pair).or_default();
+                *known = Inside { counts: known.counts + 1, one: one.model, other: other.model, at: one.middle, other_at: other.middle, part };
+            }
+        }
+    }
+}
+
+/// The camera whose picture the player sees.
+fn front<'a>(cameras: impl Iterator<Item = (&'a Camera, &'a GlobalTransform, &'a Projection)>)
+             -> Option<(&'a Camera, &'a GlobalTransform, &'a Projection)> {
+    cameras.filter(|(camera, ..)| camera.is_active).max_by_key(|(camera, ..)| camera.order)
+}
+
+/// How high something of one metre is at this place, as a part of the picture's height.
+fn part_of_picture(eye: &GlobalTransform, lens: &Projection, at: Vec3) -> f32 {
+    let deep = eye.forward().dot(at - eye.translation());
+    match lens {
+        Projection::Perspective(lens) if deep > 0.05 => 0.5 / (deep * (lens.fov / 2.0).tan()),
+        Projection::Orthographic(lens) if deep > 0.0 => 1.0 / lens.area.height().max(0.01),
+        _ => 0.0,
+    }
+}
+
+fn square(at: Vec2) -> IVec2 {
+    (at / CELL).floor().as_ivec2()
+}
+
+/// Marks the squares under a plate that lies around `middle`; its two half sides are given.
+fn fill(full: &mut HashSet<IVec2>, middle: Vec2, side: Vec2, ahead: Vec2) {
+    let steps = |way: Vec2| (way.length() * 2.0 / 4.0).ceil().clamp(1.0, 100.0) as i32;
+    let (wide, long) = (steps(side), steps(ahead));
+    let part = |step: i32, of: i32| step as f32 / of as f32 * 2.0 - 1.0;
+    for a in 0..=wide {
+        for b in 0..=long {
+            full.insert(square(middle + side * part(a, wide) + ahead * part(b, long)));
+        }
+    }
+}
+
+/// Which models were in the picture, and which squares of the ground there are bare.
+#[allow(clippy::type_complexity)]
+fn watch_ground(
+    mut census: ResMut<Census>,
+    air: Res<DexAir>,
+    cameras: Query<(&Camera, &GlobalTransform, &Projection), With<Camera3d>>,
+    things: Query<(&DexModelIndex, &GlobalTransform, &InheritedVisibility)>,
+    shapes: Query<(&Aabb, &GlobalTransform, &InheritedVisibility), (With<Mesh3d>, Without<DexTextured>, Without<DexGround>, Without<Road>)>,
+    roads: Query<&Road>,
+    // What throws no shadow is meant as light, as a mark or as grass.
+    made: Query<(Entity, &Aabb, &GlobalTransform, &InheritedVisibility, &MeshMaterial3d<StandardMaterial>, Option<&Name>),
+                (With<Mesh3d>, Without<DexTextured>, Without<DexGround>, Without<Road>, Without<NotShadowCaster>)>,
+    materials: Res<Assets<StandardMaterial>>,
+) {
+    let Some((camera, eye, lens)) = front(cameras.iter()) else { return; };
+    let Some(size) = camera.logical_viewport_size() else { return; };
+    let now = &mut census.now;
+    for (index, place, visible) in &things {
+        if now.seen.contains(&index.0) || !visible.get() {
+            continue;
+        }
+        let (model, scale) = (&MODELS[index.0], place.to_scale_rotation_translation().0.abs());
+        let large = (model.height * scale.y).max(model.width.min(model.length) * scale.x);
+        let middle = place.translation() + Vec3::Y * model.height * scale.y / 2.0;
+        let inside = camera.world_to_ndc(eye, middle).is_some_and(|at: Vec3| at.x.abs() < 1.0 && at.y.abs() < 1.0);
+        if inside && large * part_of_picture(eye, lens, middle) * size.y >= SEEN_PIXELS {
+            now.seen.insert(index.0);
+        }
+    }
+    if now.looks % SLOW == 3 {
+        for (entity, bounds, place, visible, material, name) in made.iter().take(6000) {
+            let Some(material) = materials.get(&material.0).filter(|material| visible.get() && is_plain(material)) else { continue; };
+            let size = Vec3::from(bounds.half_extents) * 2.0 * place.to_scale_rotation_translation().0.abs();
+            let middle = place.transform_point(bounds.center.into());
+            let mut sides = size.to_array();
+            sides.sort_by(f32::total_cmp);
+            // Thin poles, wires and marks on the ground are no things of their own.
+            let seen = sides[1] * part_of_picture(eye, lens, middle);
+            let inside = camera.world_to_ndc(eye, middle).is_some_and(|at: Vec3| at.x.abs() < 1.0 && at.y.abs() < 1.0);
+            let (half, turn) = (Vec3::from(bounds.half_extents), place.affine());
+            let high = [Vec3::X * half.x, Vec3::Y * half.y, Vec3::Z * half.z].iter().map(|side| turn.transform_vector3(*side).y.abs()).sum::<f32>() * 2.0;
+            if !inside || seen < PLAIN_SEEN || high < 0.1 {
+                continue;
+            }
+            let colour = material.base_color.to_srgba().to_hex();
+            let key = format!("{colour} {:.1} {:.1} {:.1}", size.x, size.y, size.z);
+            if now.plain.len() < 60 || now.plain.contains_key(&key) {
+                let plain = now.plain.entry(key).or_insert_with(|| Plain {
+                    name: name.map(|name| name.to_string()).unwrap_or_default(), size, at: middle.xz(), seen, all: HashSet::new() });
+                plain.seen = plain.seen.max(seen);
+                plain.all.insert(entity);
+            }
+        }
+    }
+    // Squares: only where the host has laid a ground, for nobody else says where it is.
+    if air.land <= 0.0 || now.looks % SLOW != 2 {
+        return;
+    }
+    let mut looked_at = HashSet::new();
+    for across in 0..24 {
+        for down in 0..14 {
+            let pixel = Vec2::new((across as f32 + 0.5) / 24.0, (down as f32 + 0.5) / 14.0) * size;
+            let Ok(ray) = camera.viewport_to_world(eye, pixel) else { continue; };
+            let Some(point) = ray.plane_intersection_point(Vec3::ZERO, InfinitePlane3d::new(Vec3::Y)) else { continue; };
+            if point.xz().abs().max_element() < air.land && CELL * part_of_picture(eye, lens, point) >= CELL_SEEN {
+                looked_at.insert(square(point.xz()));
+            }
+        }
+    }
+    if looked_at.is_empty() {
+        return;
+    }
+    let mut full: HashSet<IVec2> = HashSet::new();
+    for (index, place, visible) in &things {
+        let model = &MODELS[index.0];
+        if visible.get() && model.height > 0.0 {
+            let turn = place.affine();
+            fill(&mut full, place.translation().xz(), turn.transform_vector3(Vec3::X * model.width / 2.0).xz(),
+                 turn.transform_vector3(Vec3::Z * model.length / 2.0).xz());
+        }
+    }
+    for (bounds, place, visible) in shapes.iter().take(6000) {
+        if !visible.get() {
+            continue;
+        }
+        let turn = place.affine();
+        let half = Vec3::from(bounds.half_extents);
+        let (side, ahead) = (turn.transform_vector3(Vec3::X * half.x), turn.transform_vector3(Vec3::Z * half.z));
+        let up = turn.transform_vector3(Vec3::Y * half.y);
+        // A wide flat plate is ground, not something on it.
+        let high = side.y.abs() + ahead.y.abs() + up.y.abs();
+        let (long, wide) = (side.xz().length().max(up.xz().length()), ahead.xz().length().max(up.xz().length()));
+        if long.min(wide) > CELL && high < 1.0 {
+            continue;
+        }
+        let ahead = if ahead.xz().length() < 0.01 { up.xz() } else { ahead.xz() };
+        fill(&mut full, turn.transform_point3(bounds.center.into()).xz(), side.xz(), ahead);
+    }
+    for road in &roads {
+        for ends in road.points.windows(2) {
+            let (from, to) = (ends[0].xz(), ends[1].xz());
+            fill(&mut full, (from + to) / 2.0, (to - from) / 2.0,
+                 (to - from).perp().normalize_or_zero() * road.width / 2.0);
+        }
+    }
+    for cell in looked_at {
+        now.ground.insert(cell, full.contains(&cell));
+    }
+}
+
+/// Who moves, who only stands, and who does something when it gets loud.
+#[allow(clippy::type_complexity)]
+fn watch_actors(
+    mut census: ResMut<Census>,
+    game: Res<Time<Virtual>>,
+    noises: Res<Noises>,
+    actors: Query<(Entity, &DexModelIndex, &GlobalTransform, Option<&DexAct>, Has<DexAim>), (With<Travel>, Without<Fallen>)>,
+) {
+    let census = &mut *census;
+    let deeds: HashSet<Entity> = census.deeds.drain(..).collect();
+    let clock = census.now.played;
+    let now = &mut census.now;
+    if game.is_paused() || game.relative_speed() < 0.05 {
+        return;
+    }
+    for (entity, index, place, act, aims) in &actors {
+        let (at, yaw) = (place.translation(), yaw_of(place.rotation()));
+        let one = now.actors.entry(entity).or_insert_with(|| Watched {
+            model: index.0, first: at, place: at, yaw, act: act.copied(), since: clock, until: clock, struck: -99.0,
+            ..default()
+        });
+        let seconds = clock - one.until;
+        let moving = one.looks > 0 && at.distance(one.place) > MOVES * seconds.max(0.1);
+        let does = deeds.contains(&entity) || aims || act.copied() != one.act;
+        if does {
+            one.struck = clock;
+        }
+        // At work, talking, grazing: that is something. Sitting, lying and ducking is not.
+        let busy = act.is_some_and(|act| !matches!(act, DexAct::Duck | DexAct::Sit | DexAct::Down));
+        one.alive |= busy || does || moving || at.distance(one.first) > 0.5 || turned(one.yaw, yaw) > 0.35;
+        if let Some((when, there, looked)) = one.heard {
+            if does || at.distance(there) > 0.5 || turned(looked, yaw) > 0.35 {
+                (one.reacted, one.heard) = (true, None);
+            } else if clock - when > REACTS_WITHIN {
+                one.heard = None;
+            }
+        } else if !moving && !does {
+            // His own shot is no surprise to him.
+            let loud = noises.0.iter().any(|noise| {
+                noise.age < PAUSE * 1.2 && (1.5..noise.radius).contains(&noise.at.distance(at))
+            });
+            if loud {
+                (one.could_react, one.heard) = (true, Some((clock, at, yaw)));
+            }
+        }
+        one.looks += 1;
+        one.moving += u32::from(moving);
+        (one.place, one.yaw, one.act, one.until) = (at, yaw, act.copied(), clock);
+    }
+    if now.actors.len() > 3000 {
+        now.actors.retain(|entity, _| actors.contains(*entity));
+    }
+}
+
+/// Who is bent, stands in a table or walks above the ground (bodies.rs).
+fn watch_bodies(mut census: ResMut<Census>, game: Res<Time<Virtual>>, mut eyes: crate::bodies::Eyes) {
+    if !game.is_paused() && game.relative_speed() >= 0.05 {
+        let clock = census.now.played;
+        eyes.look(&mut census.now.bodies, clock);
+    }
+}
+
+/// Everything in the state of the game that has a way to go: (name, metres left, goal, place, busy).
+fn ways(value: &Value, name: &str, deep: u32, out: &mut Vec<(String, f32, String, Option<Vec2>, bool)>) {
+    if deep > 4 || out.len() >= 200 {
+        return;
+    }
+    match value {
+        Value::Array(all) => {
+            for (number, one) in all.iter().enumerate() {
+                ways(one, &format!("{name} {}", number + 1), deep + 1, out);
+            }
+        }
+        Value::Object(all) => {
+            let own = ["name", "id", "role", "who"].iter().find_map(|key| all.get(*key)?.as_str()).unwrap_or(name);
+            if let Some(left) = WAY_LEFT.iter().find_map(|key| all.get(*key)?.as_f64()) {
+                let place = ["position", "at", "place", "pos"].iter().find_map(|key| {
+                    let numbers: Vec<f32> = all.get(*key)?.as_array()?.iter()
+                        .filter_map(|one| Some(one.as_f64()? as f32)).collect();
+                    match numbers[..] {
+                        [x, z] | [x, _, z] => Some(Vec2::new(x, z)),
+                        _ => None,
+                    }
+                });
+                let goal = all.get("goal").or(all.get("to")).or(all.get("target"));
+                let goal = match goal {
+                    Some(Value::String(name)) => name.clone(),
+                    Some(Value::Array(place)) => place.iter().map(Value::to_string).collect::<Vec<_>>().join(", "),
+                    Some(other) if !other.is_null() => other.to_string(),
+                    _ => String::new(),
+                };
+                let busy = ["firing", "fighting", "attacking", "waiting", "paused"].iter()
+                    .any(|key| all.get(*key).and_then(Value::as_bool) == Some(true));
+                out.push((own.to_string(), left as f32, goal, place, busy));
+            }
+            for (key, one) in all {
+                ways(one, key, deep + 1, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Somebody with somewhere to go, at this look.
+struct Going {
+    key: String,
+    name: String,
+    left: f32,
+    goal: String,
+    at: Vec2,
+    busy: bool,
+    /// Nearer than this he is there.
+    near: f32,
+}
+
+/// Who has a goal and does not get there: by `DexGoal`, or by what the game itself reports.
+#[allow(clippy::type_complexity)]
+fn watch_goals(
+    mut census: ResMut<Census>,
+    game: Res<Time<Virtual>>,
+    play: Res<DexPlaytest>,
+    goers: Query<(Entity, &DexGoal, &GlobalTransform, Option<&DexActor>, Option<&DexModelIndex>, Option<&DexAct>, Has<DexAim>), Without<Fallen>>,
+) {
+    let clock = census.now.played;
+    if game.is_paused() || game.relative_speed() < 0.05 {
+        return;
+    }
+    let mut all: Vec<Going> = Vec::new();
+    for (entity, goal, place, actor, index, act, aims) in &goers {
+        let model = index.map(|index| &MODELS[index.0]);
+        let at = place.translation();
+        let name = actor.map(|actor| actor.name.to_string()).filter(|name| !name.is_empty())
+            .or(model.map(|model| model.name.to_string())).unwrap_or("somebody".into());
+        let struck = census.now.actors.get(&entity).is_some_and(|one| clock - one.struck < 4.0);
+        all.push(Going {
+            key: format!("{entity}"), name, left: at.xz().distance(goal.0.xz()),
+            goal: format!("{:.0}, {:.0}", goal.0.x, goal.0.z), at: at.xz(), busy: aims || act.is_some() || struck,
+            near: model.map_or(2.0, |model| model.length.max(model.width) * 0.75).max(2.0),
+        });
+    }
+    if all.is_empty() {
+        let state = serde_json::from_str::<Value>(&play.state).unwrap_or_default();
+        if state.get("paused").and_then(Value::as_bool) != Some(true) {
+            let mut told = Vec::new();
+            ways(&state, "", 0, &mut told);
+            all.extend(told.into_iter().map(|(name, left, goal, place, busy)| Going {
+                // Without a place the metres that are left say whether it moves.
+                key: name.clone(), name, left, goal, at: place.unwrap_or(Vec2::new(left, 0.0)), busy, near: 3.0,
+            }));
+        }
+    }
+    let now = &mut census.now;
+    let mut kept = HashMap::new();
+    for one in all {
+        let mut way = now.goals.remove(&one.key).filter(|way| way.goal == one.goal)
+            .unwrap_or(Way { goal: one.goal.clone(), mark: one.at, since: clock });
+        if one.busy || one.left <= one.near || way.mark.distance(one.at) > STAYS {
+            (way.mark, way.since) = (one.at, clock);
+        }
+        let seconds = clock - way.since;
+        let known = now.stuck.get(&one.key).and_then(|told| told["seconds"].as_f64()).unwrap_or(0.0);
+        if seconds >= STUCK_SECONDS && f64::from(seconds) > known && (now.stuck.len() < 40 || known > 0.0) {
+            now.stuck.insert(one.key.clone(), json!({
+                "who": one.name, "seconds": tenth(seconds), "to": one.goal, "metres": tenth(one.left),
+                "at": [tenth(one.at.x), tenth(one.at.y)],
+            }));
+        }
+        kept.insert(one.key, way);
+    }
+    now.goals = kept;
+}
+
+/// What is heard, and for how long nothing is.
+fn watch_sounds(mut census: ResMut<Census>, heard: Res<DexHeard>, voices: Query<&Voice>) {
+    let (step, now) = (census.step, &mut census.bypass_change_detection().now);
+    let before = now.heard_before.get_or_insert_with(BTreeMap::new);
+    let mut effects = false;
+    for (name, count) in &heard.counts {
+        let since = count.saturating_sub(before.get(name).copied().unwrap_or(0));
+        let known = now.sounds.get(name).copied().unwrap_or(0);
+        if since > known {
+            // A short one may come and go between two looks.
+            effects = true;
+            now.sounds.insert(name.clone(), since);
+        }
+    }
+    let mut anything = effects;
+    for voice in &voices {
+        let (name, loud, lasting, bed) = voice.heard();
+        if loud < HEARD {
+            continue;
+        }
+        anything = true;
+        effects |= !bed;
+        // At first what belongs to the map before still fades out.
+        if lasting && now.seconds > 2.0 {
+            now.sounds.entry(name.to_string()).or_insert(1);
+        }
+    }
+    now.silent.add(step, !anything);
+    now.only_music.add(step, !effects);
+    now.remembered |= crate::remember::keeps_something();
+}
+
+/// Something of the interface: where it is and what it is.
+struct Piece {
+    entity: Entity,
+    rect: Rect,
+    layer: u32,
+    painted: bool,
+    solid: bool,
+}
+
+/// Words on the screen: the letters themselves, not the box around them.
+struct Line {
+    entity: Entity,
+    rect: Rect,
+    layer: u32,
+    cut: bool,
+    text: String,
+}
+
+/// The interface: how many things are on it, words on top of words, words that are cut.
+#[allow(clippy::type_complexity)]
+fn watch_screen(
+    mut census: ResMut<Census>,
+    cameras: Query<(&Camera, &GlobalTransform, &Projection), With<Camera3d>>,
+    nodes: Query<(Entity, &ComputedNode, &UiGlobalTransform, &InheritedVisibility, &ComputedStackIndex,
+                  Option<&BackgroundColor>, Has<ImageNode>)>,
+    texts: Query<(&Text, &TextLayoutInfo, &TextColor, Option<&CalculatedClip>)>,
+    parents: Query<&ChildOf>,
+    boxes: Query<&Node>,
+    hud: Res<crate::hud::Hud>,
+) {
+    let Some((camera, ..)) = front(cameras.iter()) else { return; };
+    // The host's screen ends words that have no room with three dots: nothing hangs over an edge there, so
+    // only the screen itself can tell.
+    let without_numbers = |words: &str| words.chars().filter(|letter| !letter.is_ascii_digit()).collect::<String>();
+    for text in hud.seen.texts.iter().filter(|text| text.cut) {
+        let place = || (text.widget.clone(), text.full.chars().take(400).collect(), text.shown.chars().count());
+        if census.now.cut_in.len() < 200 {
+            census.now.cut_in.entry(without_numbers(&text.full)).or_insert_with(place);
+        }
+    }
+    for words in hud.cut_words() {
+        let plain = without_numbers(words);
+        if census.now.shortened.len() < 200 || census.now.shortened.contains_key(&plain) {
+            census.now.shortened.entry(plain).or_insert((words.to_string(), 0)).1 += 1;
+        }
+    }
+    let Some(screen) = camera.physical_target_size().map(|size| size.as_vec2()) else { return; };
+    let (mut pieces, mut lines) = (Vec::new(), Vec::new());
+    for (entity, node, place, visible, layer, back, picture) in &nodes {
+        let size = node.size();
+        if !visible.get() || size.x < 4.0 || size.y < 4.0 {
+            continue;
+        }
+        let solid = back.map_or(0.0, |back| back.0.to_srgba().alpha);
+        let text = texts.get(entity).ok().filter(|text| !text.0.0.trim().is_empty() && text.2.0.to_srgba().alpha > 0.15);
+        pieces.push(Piece {
+            entity, rect: Rect::from_center_size(place.transform_point2(Vec2::ZERO), size), layer: layer.0,
+            painted: solid > 0.05 || picture || text.is_some(), solid: solid >= 0.6,
+        });
+        let Some((text, layout, _, clip)) = text else { continue; };
+        let corner = node.content_box().min;
+        let letters = layout.glyphs.iter().fold(None::<Rect>, |all, glyph| {
+            let one = Rect::from_center_size(place.transform_point2(corner + glyph.position), glyph.atlas_info.rect.size());
+            Some(all.map_or(one, |all| all.union(one)))
+        });
+        let Some(rect) = letters else { continue; };
+        let scrolls = parents.iter_ancestors(entity).any(|above| {
+            boxes.get(above).is_ok_and(|node| {
+                matches!(node.overflow.y, OverflowAxis::Scroll) || matches!(node.overflow.x, OverflowAxis::Scroll)
+            })
+        });
+        let window = Rect::from_corners(Vec2::ZERO, screen).inflate(2.0);
+        let inner = rect.inflate(-3.0);
+        let clipped = clip.is_some_and(|clip| !clip.contains_point(inner.min) || !clip.contains_point(inner.max));
+        let cut = !scrolls && (clipped || !window.contains(rect.min) || !window.contains(rect.max));
+        lines.push(Line { entity, rect, layer: layer.0, cut, text: text.0.trim().to_string() });
+    }
+    let now = &mut census.now;
+    // One thing on the screen is what is painted and does not lie on something painted.
+    let whole = screen.x * screen.y;
+    let plates: HashSet<Entity> = pieces.iter()
+        .filter(|piece| piece.painted && piece.rect.size().element_product() < whole * 0.7).map(|piece| piece.entity).collect();
+    let single = plates.iter().filter(|piece| !parents.iter_ancestors(**piece).any(|above| plates.contains(&above))).count();
+    now.widgets = now.widgets.max(single);
+    if lines.len() > 300 || now.texts.len() > 3000 {
+        return; // that is no interface any more but a list or a crowd of labels
+    }
+    for line in &lines {
+        let known = now.texts.entry(line.entity).or_insert(Words { text: String::new(), looks: 0, cut: 0 });
+        known.text.clone_from(&line.text);
+        known.looks += 1;
+        known.cut += u32::from(line.cut);
+    }
+    for (number, one) in lines.iter().enumerate() {
+        for other in &lines[number + 1..] {
+            let both = one.rect.intersect(other.rect);
+            let smaller = one.rect.size().element_product().min(other.rect.size().element_product()).max(1.0);
+            // The same words twice, a little apart, are a shadow.
+            if both.is_empty() || both.size().element_product() < smaller * 0.15 || one.text == other.text {
+                continue;
+            }
+            let (low, high) = (one.layer.min(other.layer), one.layer.max(other.layer));
+            let hidden = pieces.iter().any(|piece| {
+                piece.solid && piece.layer > low && piece.layer <= high && piece.rect.contains(both.center())
+            });
+            if !hidden {
+                let pair = if one.entity < other.entity { (one.entity, other.entity) } else { (other.entity, one.entity) };
+                *now.covered.entry(pair).or_default() += 1;
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// The report
+// ---------------------------------------------------------------------------
+
+fn tell(mut census: ResMut<Census>, film: Res<DexFilm>) {
+    let took = census.began.take().map_or(0.0, |began| began.elapsed().as_secs_f32() * 1000.0);
+    census.now.cost = (census.now.cost.0 + took, census.now.cost.1.max(took));
+    let mut all = report(&census.now, film.filming);
+    if let Value::Object(all) = &mut all {
+        all.insert("earlier".into(), census.earlier.clone().into());
+    }
+    desk().told = all.to_string();
+}
+
+/// (idle, everything) of all processors since the computer was started.
+#[cfg(windows)]
+fn processor_times() -> Option<(u64, u64)> {
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetSystemTimes(idle: *mut u64, kernel: *mut u64, user: *mut u64) -> i32;
+    }
+    let (mut idle, mut kernel, mut user) = (0, 0, 0);
+    // Safe: Windows writes three numbers of 64 bits, and there is room for them.
+    let good = unsafe { GetSystemTimes(&mut idle, &mut kernel, &mut user) } != 0;
+    good.then_some((idle, kernel + user))
+}
+
+#[cfg(not(windows))]
+fn processor_times() -> Option<(u64, u64)> {
+    None
+}
+
+/// Which part of the computer worked since `before`, this game included. When it was all of it,
+/// something else ran too and the speed of the game says nothing.
+fn busy(before: Option<(u64, u64)>) -> Option<f32> {
+    let (before, now) = (before?, processor_times()?);
+    let all = now.1.checked_sub(before.1).filter(|all| *all > 0)?;
+    Some(1.0 - now.0.saturating_sub(before.0) as f32 / all as f32)
+}
+
+/// (mean, what 19 of 20 frames reach) in frames per second.
+fn frames(lengths: &[u32]) -> Option<(f32, f32)> {
+    let count: u32 = lengths.iter().sum();
+    if count < 60 {
+        return None;
+    }
+    let time: f64 = lengths.iter().enumerate().map(|(ms, many)| ms.max(1) as f64 * f64::from(*many)).sum();
+    let (mut slower, mut low) = (0, 1000.0);
+    for (ms, many) in lengths.iter().enumerate().rev() {
+        slower += many;
+        if slower * 20 >= count {
+            low = 1000.0 / ms.max(1) as f32;
+            break;
+        }
+    }
+    Some(((f64::from(count) * 1000.0 / time) as f32, low))
+}
+
+fn report(now: &Count, filmed: bool) -> Value {
+    let mut models: Vec<(&usize, &Crowd)> = now.models.iter().collect();
+    models.sort_by_key(|(_, crowd)| std::cmp::Reverse(crowd.count));
+    let models: Vec<Value> = models.into_iter().take(120).map(|(index, crowd)| {
+        let model = &MODELS[*index];
+        let looks = MODELS.iter().filter(|other| other.look_of == model.look_of && !model.look_of.is_empty()).count().max(1);
+        json!({ "name": model.name, "role": model.role, "kind": model.kind, "count": crowd.count, "near": crowd.near,
+                "row": crowd.row, "turns": crowd.turns, "look_of": model.look_of, "looks": looks,
+                "height": hundredth(model.height), "background": model.used == "life" })
+    }).collect();
+
+    // Cars and tanks that never did anything are parked: scenery, not somebody who is idle.
+    let acting: Vec<&Watched> = now.actors.values().filter(|one| one.alive || !being(&MODELS[one.model]).is_empty()).collect();
+    let moved = |cast_only: bool| acting.iter().filter(|one| !cast_only || MODELS[one.model].used != "life")
+        .fold((0, 0), |sum, one| (sum.0 + one.looks, sum.1 + one.moving));
+    let (looks, moving) = moved(false);
+    // Without the passers-by and animals that the host sets down by itself.
+    let (cast_looks, cast_moving) = moved(true);
+    let watched: Vec<&&Watched> = acting.iter().filter(|one| one.until - one.since >= WATCHED).collect();
+    let mut still: BTreeMap<&str, u32> = BTreeMap::new();
+    for one in watched.iter().filter(|one| !one.alive) {
+        *still.entry(MODELS[one.model].name).or_default() += 1;
+    }
+    let share = |part: u32, of: u32| if of == 0 { Value::Null } else { hundredth(part as f32 / of as f32).into() };
+    let mut stuck: Vec<Value> = now.stuck.values().cloned().collect();
+    stuck.sort_by(|a, b| b["seconds"].as_f64().unwrap_or(0.0).total_cmp(&a["seconds"].as_f64().unwrap_or(0.0)));
+    stuck.truncate(12);
+
+    let lasts = |looks: u32, of: u32| looks >= LASTS && looks * 2 >= of;
+    let words = |entity: &Entity| now.texts.get(entity).map(|words| words.text.chars().take(60).collect::<String>()).unwrap_or_default();
+    let looks_of = |entity: &Entity| now.texts.get(entity).map_or(u32::MAX, |words| words.looks);
+    let covered: Vec<[String; 2]> = now.covered.iter()
+        .filter(|((one, other), looks)| lasts(**looks, looks_of(one).min(looks_of(other))))
+        .map(|((one, other), _)| [words(one), words(other)]).collect();
+    let mut cut: Vec<String> = now.texts.iter().filter(|(_, words)| lasts(words.cut, words.looks))
+        .map(|(entity, _)| words(entity)).collect();
+    cut.extend(now.shortened.values().filter(|(_, looks)| *looks >= LASTS)
+        .map(|(words, _)| words.chars().take(60).collect::<String>()));
+    let cut_in: Vec<Value> = now.shortened.iter().filter(|(_, (_, looks))| *looks >= LASTS)
+        .filter_map(|(plain, _)| now.cut_in.get(plain))
+        .map(|(id, text, fits)| json!({ "id": id, "text": text, "fits": fits })).take(8).collect();
+
+    let bare = now.ground.values().filter(|full| !**full).count() as u32;
+    let mut seen: Vec<&str> = now.seen.iter().map(|index| MODELS[*index].name).collect();
+    seen.sort_unstable();
+    seen.dedup();
+    let mut seen_roles: Vec<&str> = now.seen.iter().map(|index| MODELS[*index].role).collect();
+    seen_roles.sort_unstable();
+    let fps = frames(&now.frames).filter(|_| !filmed);
+    let mut all = Map::new();
+    let mut put = |name: &str, value: Value| all.insert(name.into(), value);
+    put("schema", "cinti-dex.census/1".into());
+    put("map", now.map.clone().into());
+    put("around", now.around.into());
+    put("seconds", tenth(now.seconds).into());
+    put("played", tenth(now.played).into());
+    put("filmed", filmed.into());
+    put("fps", fps.map_or(Value::Null, |(mean, low)| json!({ "mean": tenth(mean), "low": tenth(low), "freeze": tenth(now.freeze) })));
+    put("machine_busy", busy(now.processors).map_or(Value::Null, |part| hundredth(part).into()));
+    put("look_ms", json!({ "mean": tenth(now.cost.0 / now.looks.max(1) as f32), "most": tenth(now.cost.1) }));
+    put("models", models.into());
+    put("models_in_game", MODELS.len().into());
+    put("things", now.things.into());
+    put("shapes", now.shapes.into());
+    let mut plain: Vec<(&String, &Plain)> = now.plain.iter().collect();
+    plain.sort_by(|one, other| other.1.seen.total_cmp(&one.1.seen));
+    put("plain_shapes", plain.into_iter().take(12).map(|(key, one)| json!({
+        "name": one.name, "colour": key.split(' ').next(), "size": [tenth(one.size.x), tenth(one.size.y), tenth(one.size.z)],
+        "count": one.all.len(), "seen": hundredth(one.seen), "at": [tenth(one.at.x), tenth(one.at.y)] })).collect::<Vec<_>>().into());
+    let mut places = HashSet::new();
+    let inside: Vec<Value> = now.inside.values().filter(|pair| pair.counts >= INSIDE_LASTS)
+        .filter(|pair| places.insert((pair.one, pair.other, (pair.at / 1.5).round().as_ivec2()))).map(|pair| {
+        let (one, other) = (&MODELS[pair.one], &MODELS[pair.other]);
+        json!({ "one": one.name, "one_role": one.role, "other": other.name, "other_role": other.role, "kind": one.kind,
+                "at": [tenth(pair.at.x), tenth(pair.at.y)], "other_at": [tenth(pair.other_at.x), tenth(pair.other_at.y)],
+                "part": hundredth(pair.part) })
+    }).collect();
+    put("inside_each_other", json!({ "count": inside.len(), "where": inside.iter().take(8).collect::<Vec<_>>() }));
+    put("sunk", now.sunk.values().filter(|counts| **counts >= INSIDE_LASTS).count().into());
+    put("people", now.people.into());
+    put("bodies", now.bodies.tell());
+    put("animals", now.animals.into());
+    put("actors", json!({
+        "total": acting.len(), "parked": now.actors.len() - acting.len(),
+        "moving_share": share(moving, looks), "cast_moving_share": share(cast_moving, cast_looks), "watched": watched.len(),
+        "idle_still_share": share(watched.iter().filter(|one| !one.alive).count() as u32, watched.len() as u32),
+        "still": still, "could_react": acting.iter().filter(|one| one.could_react).count(),
+        "reacted": acting.iter().filter(|one| one.reacted).count(), "stuck": stuck,
+    }));
+    put("bare", if now.ground.len() < 9 { Value::Null } else { share(bare, now.ground.len() as u32) });
+    put("ground_seen", now.ground.len().into());
+    put("effects", json!(now.effects));
+    put("sounds", json!(now.sounds));
+    put("sounds_in_game", SOUNDS.len().into());
+    put("silent_seconds", tenth(now.silent.longest).into());
+    put("only_music_seconds", tenth(now.only_music.longest).into());
+    put("hud", json!({
+        "widgets": now.widgets, "overlaps": covered.len(), "cut_text": cut.len(), "texts": now.texts.len(),
+        "covered": covered.iter().take(8).collect::<Vec<_>>(), "cut": cut.iter().take(8).collect::<Vec<_>>(),
+        "cut_in": cut_in,
+    }));
+    put("saved", now.remembered.into());
+    put("seen_models", json!(seen));
+    put("seen_roles", json!(seen_roles));
+    Value::Object(all)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_row_is_counted_whole_and_others_are_left_out() {
+        let row = |count: usize, step: f32, turn: f32, size: f32| {
+            (0..count).map(move |number| (Vec2::new(number as f32 * step, 0.0), turn, size)).collect::<Vec<_>>()
+        };
+        assert_eq!(together(&row(12, 15.0, 0.0, 1.0)), 12);
+        assert_eq!(together(&row(12, 26.0, 0.0, 1.0)), 1);
+        let mut mixed = row(5, 10.0, 0.0, 1.0);
+        mixed.extend(row(4, 10.0, 1.6, 1.0)); // turned another way
+        mixed.extend(row(3, 10.0, 0.0, 1.3)); // larger
+        assert_eq!(together(&mixed), 5);
+        assert_eq!(together(&[]), 0);
+        let mut tower = row(3, 10.0, 0.0, 1.0);
+        tower.extend(row(3, 10.0, 0.0, 1.0)); // their second storeys
+        storeys_are_one(&mut tower);
+        assert_eq!(tower.len(), 3);
+        // Almost a whole turn is no turn.
+        assert_eq!(together(&[(Vec2::ZERO, 3.12, 1.0), (Vec2::X, -3.12, 1.0)]), 2);
+    }
+
+    #[test]
+    fn a_row_of_equal_houses_is_long_and_a_mixed_street_is_not() {
+        let street = |looks: &[usize]| -> Vec<House> {
+            looks.iter().enumerate().map(|(at, look)| (*look, Vec2::new(at as f32 * 8.0, 0.0), 0.0, 1.0)).collect()
+        };
+        assert_eq!(rows(&street(&[1; 12]))[&1], 12);
+        let mixed = rows(&street(&[1, 2, 1, 3, 1, 1, 2, 3, 3, 2, 1, 2, 1, 1, 3, 2]));
+        assert!(mixed.values().all(|row| *row <= 2), "{mixed:?}");
+        assert!(rows(&[]).is_empty());
+    }
+
+    #[test]
+    fn most_of_it_in_a_house_is_inside_and_beside_it_is_not() {
+        let room = |x: f32, turn: f32, from: f32| {
+            let turn = Vec2::from_angle(turn);
+            Room { entity: Entity::PLACEHOLDER, model: 0, middle: Vec2::new(x, 0.0), from, to: from + 5.0,
+                   side: turn.rotate(Vec2::X * 5.0), ahead: turn.rotate(Vec2::Y * 4.0) }
+        };
+        let house = room(0.0, 0.0, 0.0);
+        assert_eq!(house.inside(&room(10.5, 0.0, 0.0)), 0.0);
+        assert!(house.inside(&room(8.0, 0.0, 0.0)) < INSIDE); // two walls touch a little
+        assert!(house.inside(&room(5.0, 0.0, 0.0)) < INSIDE); // built onto it
+        assert!(house.inside(&room(1.0, 0.8, 0.0)) > INSIDE);
+        assert_eq!(house.inside(&room(3.0, 0.0, 5.0)), 0.0); // on its roof
+    }
+
+    #[test]
+    fn a_painted_wall_a_light_and_a_ring_are_no_plain_shapes() {
+        let grey = StandardMaterial { base_color: Color::srgb(0.5, 0.5, 0.5), ..default() };
+        assert!(is_plain(&grey));
+        assert!(!is_plain(&StandardMaterial { base_color_texture: Some(Handle::default()), ..grey.clone() }));
+        assert!(!is_plain(&StandardMaterial { unlit: true, ..grey.clone() }));
+        assert!(!is_plain(&StandardMaterial { emissive: LinearRgba::rgb(4.0, 2.0, 0.0), ..grey.clone() }));
+        assert!(!is_plain(&StandardMaterial { alpha_mode: AlphaMode::Blend, ..grey }));
+    }
+
+    #[test]
+    fn words_the_screen_cut_itself_are_counted_when_they_stay() {
+        let mut now = Count::default();
+        now.shortened = [("Hold", LASTS), ("Gone at once", LASTS - 1)]
+            .map(|(words, looks)| (words.to_string(), (format!("{words} Control Tower"), looks))).into();
+        now.cut_in = ["Hold", "Gone at once"].map(|words| (words.to_string(), ("goal".to_string(), format!("{words} Control Tower"), 9))).into();
+        let hud = &report(&now, false)["hud"];
+        assert_eq!((&hud["cut_text"], &hud["cut"]), (&json!(1), &json!(["Hold Control Tower"])));
+        assert_eq!(hud["cut_in"], json!([{ "id": "goal", "text": "Hold Control Tower", "fits": 9 }]));
+    }
+
+    #[test]
+    fn frames_per_second_from_their_lengths() {
+        let mut lengths = vec![0; 1000];
+        lengths[17] = 950;
+        lengths[50] = 50;
+        let (mean, low) = frames(&lengths).unwrap();
+        assert!((mean - 53.5).abs() < 0.5 && low == 20.0, "{mean} {low}");
+        assert!(frames(&[0; 1000]).is_none());
+    }
+
+    #[test]
+    fn ways_are_found_anywhere_in_the_state() {
+        let state = json!({ "map": "City", "squads": [
+            { "name": "Squad 2", "metres_to_goal": 119.0, "position": [0.1, 67.7], "goal": "Village", "firing": false },
+            { "name": "Squad 3", "metres_to_goal": null },
+        ], "drone": { "distance_to_goal": 4.0 } });
+        let mut found = Vec::new();
+        ways(&state, "", 0, &mut found);
+        found.sort_by(|a, b| a.0.cmp(&b.0));
+        assert_eq!(found.len(), 2);
+        assert_eq!((found[0].0.as_str(), found[0].3), ("Squad 2", Some(Vec2::new(0.1, 67.7))));
+        assert_eq!((found[1].0.as_str(), found[1].1), ("drone", 4.0));
+    }
+
+    #[test]
+    fn stretches_keep_the_longest() {
+        let mut silent = Stretch::default();
+        for look in 0..20 {
+            silent.add(0.5, look != 12);
+        }
+        assert_eq!(silent.longest, 6.0);
+    }
+
+    #[test]
+    fn a_door_that_is_shut_says_so() {
+        assert!(refuses("fire").is_none());
+        assert!(refuses("start_map:Moon").unwrap().contains("does not offer"));
+        assert!(!takes("fire"));
+    }
+}

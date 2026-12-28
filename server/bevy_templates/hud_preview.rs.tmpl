@@ -1,0 +1,486 @@
+//! Draws hud.json with its sample values into a picture, without a window and without a game:
+//!
+//! --hud-preview OUT.png [--hud-dir FOLDER] [--hud-file hud.json] [--hud-screen play|controls|pause...]
+//! [--hud-backdrop PICTURE] [--hud-layout OUT.json] [--film-size WxH]
+//!
+//! or --hud-jobs FILE: many pictures in one go. FILE is {"dir", "file", "jobs": [{"screen", "size",
+//! "backdrop", "png", "layout", "everything", "words"}]}. A job without "png" only measures and needs
+//! no graphics card. "everything": also the widgets that are hidden at first. "words": another hud.json
+//! of the same look for this job alone, such as one with the longest names that will come. "step": one of the first steps
+//! of a new player lies on the play screen, {"text", "keys", "slot", "number", "of", "praise"}.
+
+use bevy::app::ScheduleRunnerPlugin;
+use bevy::asset::{AssetEventSystems, RenderAssetUsages};
+use bevy::audio::AudioPlugin;
+use bevy::camera::{ImageRenderTarget, RenderTarget};
+use bevy::image::{CompressedImageFormats, ImageSampler, ImageType};
+use bevy::prelude::*;
+use bevy::render::render_resource::TextureFormat;
+use bevy::render::view::screenshot::{Screenshot, ScreenshotCaptured};
+use bevy::render::RenderPlugin;
+use bevy::ui::UiSystems;
+use bevy::window::ExitCondition;
+use bevy::winit::WinitPlugin;
+use serde_json::{json, Value};
+use std::path::{Path, PathBuf};
+use std::{collections::VecDeque, fs, time::Duration};
+
+use crate::hud::Hud;
+use crate::hud_draw::{design_scale, load_skin, paint, Nodes, Paper, Pools};
+use crate::hud_paint::{Drawing, MarkSpot, Seen};
+use crate::hud_ending;
+use crate::hud_settings::{dress, show_group, Offers};
+use crate::hud_skin::{self, Skin, Strokes};
+use crate::hud_spec::Spec;
+
+/// Pictures and letters need a moment to reach the graphics card.
+const FRAMES_BEFORE_PHOTO: u32 = 4;
+/// Nothing takes this many frames: the graphics card does not answer.
+const MOST_FRAMES: u32 = 4000;
+
+pub struct Plan {
+    folder: PathBuf,
+    file: PathBuf,
+    jobs: VecDeque<Job>,
+}
+
+#[derive(Clone, Default)]
+struct Job {
+    screen: String,
+    size: UVec2,
+    backdrop: Option<PathBuf>,
+    png: Option<PathBuf>,
+    layout: Option<PathBuf>,
+    everything: bool,
+    words: Option<PathBuf>,
+    spec: Option<Spec>,
+    step: Option<crate::hud_steps::Shown>,
+    /// What flies in the moment after a win, and the sentences of the ending.
+    sign: String,
+    lines: Vec<String>,
+}
+
+fn step_of(said: &Value) -> crate::hud_steps::Shown {
+    let word = |name: &str| said[name].as_str().unwrap_or("").to_string();
+    crate::hud_steps::Shown {
+        text: word("text"), slot: word("slot"), praise: word("praise"), solid: 1.0, since: 9.0, again: false,
+        keys: said["keys"].as_array().into_iter().flatten().filter_map(|key| key.as_str().map(str::to_string)).collect(),
+        number: said["number"].as_u64().unwrap_or(0) as usize, of: said["of"].as_u64().unwrap_or(1) as usize,
+    }
+}
+
+/// Reads the arguments; `None` when no preview is asked for.
+pub fn plan(args: &[String]) -> Option<Plan> {
+    let value = |name: &str| {
+        let at = args.iter().position(|arg| arg == name)?;
+        args.get(at + 1).cloned()
+    };
+    let usual = || crate::closed::folder().join("hud");
+    let folder = value("--hud-dir").map_or_else(usual, PathBuf::from);
+    let file = value("--hud-file").map_or_else(|| folder.join("hud.json"), PathBuf::from);
+    if let Some(path) = value("--hud-jobs") {
+        let list: Value = fs::read_to_string(&path).ok()
+            .and_then(|text| serde_json::from_str(&text).ok()).unwrap_or_default();
+        let path_of = |value: &Value| value.as_str().map(PathBuf::from);
+        let jobs = list["jobs"].as_array().into_iter().flatten().map(|job| Job {
+            screen: job["screen"].as_str().unwrap_or("play").to_string(),
+            size: UVec2::new(job["size"][0].as_u64().unwrap_or(1920) as u32,
+                             job["size"][1].as_u64().unwrap_or(1080) as u32),
+            backdrop: path_of(&job["backdrop"]),
+            step: job["step"].is_object().then(|| step_of(&job["step"])),
+            png: path_of(&job["png"]),
+            layout: path_of(&job["layout"]),
+            everything: job["everything"].as_bool().unwrap_or(false),
+            words: path_of(&job["words"]),
+            spec: None,
+            sign: job["sign"].as_str().unwrap_or("").to_string(),
+            lines: job["lines"].as_array().into_iter().flatten().filter_map(|line| line.as_str().map(str::to_string)).collect(),
+        }).collect();
+        return Some(Plan {
+            folder: path_of(&list["dir"]).unwrap_or(folder),
+            file: path_of(&list["file"]).unwrap_or(file),
+            jobs,
+        });
+    }
+    let png = value("--hud-preview").map(PathBuf::from);
+    let layout = value("--hud-layout").map(PathBuf::from);
+    if png.is_none() && layout.is_none() {
+        return None;
+    }
+    let size = value("--film-size").and_then(|text| {
+        let (width, height) = text.split_once('x')?;
+        Some(UVec2::new(width.parse().ok()?, height.parse().ok()?))
+    }).unwrap_or(UVec2::new(1920, 1080));
+    let screen = value("--hud-screen").unwrap_or_else(|| "play".into());
+    let everything = args.iter().any(|arg| arg == "--hud-everything");
+    let backdrop = value("--hud-backdrop").map(PathBuf::from);
+    let job = Job { screen, size, backdrop, png, layout, everything, ..default() };
+    Some(Plan { folder, file, jobs: VecDeque::from([job]) })
+}
+
+/// Does all jobs. The last word on the output says how it went.
+pub fn run(mut plan: Plan) -> AppExit {
+    let read = |file: &Path| fs::read_to_string(file)
+        .map_err(|error| format!("cannot read {}: {error}", file.display()))
+        .and_then(|text| Spec::parse(&text));
+    let spec = match read(&plan.file) {
+        Ok(spec) => spec,
+        Err(problem) => return fail(&problem),
+    };
+    if plan.jobs.is_empty() {
+        return fail("there is nothing to draw");
+    }
+    crate::words::speak_like(&spec);
+    let skin = Skin::read(&plan.folder, &spec.colors);
+    for job in &mut plan.jobs {
+        job.size = job.size.clamp(UVec2::splat(64), UVec2::splat(8192));
+        if let Some(words) = &job.words {
+            match read(words) {
+                Ok(own) => job.spec = Some(own),
+                Err(problem) => return fail(&problem),
+            }
+        }
+        let known = matches!(job.screen.as_str(), "play" | "controls" | "") || [hud_ending::PAGE, MOMENT].contains(&page_and_group(&job.screen).0);
+        if !known && !spec.screens.contains_key(page_and_group(&job.screen).0) {
+            return fail(&format!("hud.json has no screen \"{}\"", job.screen));
+        }
+        let (_, seen) = sheet_of(&spec, &skin, job);
+        if let Some(path) = &job.layout {
+            if let Err(problem) = write_to(path, layout(&seen, job).to_string().as_bytes()) {
+                return fail(&problem);
+            }
+        }
+    }
+    plan.jobs.retain(|job| job.png.is_some());
+    if plan.jobs.is_empty() {
+        println!("DEX_HUD_PREVIEW ok");
+        return AppExit::Success;
+    }
+    draw_all(plan.jobs, spec, skin)
+}
+
+fn fail(problem: &str) -> AppExit {
+    println!("DEX_HUD_PREVIEW failed: {problem}");
+    AppExit::error()
+}
+
+fn write_to(path: &Path, data: &[u8]) -> Result<(), String> {
+    if let Some(folder) = path.parent() {
+        let _ = fs::create_dir_all(folder);
+    }
+    fs::write(path, data).map_err(|error| format!("cannot write {}: {error}", path.display()))
+}
+
+/// "moment/victory": the seconds between the end of a round and that page.
+const MOMENT: &str = "moment";
+
+/// "settings/Picture" is the page of settings with that group open, "the_end/names" the ending with its names.
+fn page_and_group(screen: &str) -> (&str, &str) {
+    screen.split_once('/').unwrap_or((screen, ""))
+}
+
+/// The drawings of one job, with the sample values of hud.json.
+fn sheet_of(spec: &Spec, skin: &Skin, job: &Job) -> (Vec<Drawing>, Seen) {
+    let spec = job.spec.as_ref().unwrap_or(spec);
+    let mut hud = Hud::default();
+    // As in the running game: the pages the host makes itself use every sign that lies there.
+    let mut own = spec.clone();
+    own.icons.extend(skin.icon_names().filter(|name| !spec.icons.contains(name)).cloned());
+    hud.begin(own);
+    // The page of settings is the host's own in a game that hands its rounds over; hud.json says then what it needs to know.
+    if spec.settings.is_some() {
+        dress(&mut hud, &Offers::planned(spec));
+    }
+    crate::hud_levels::fill(&mut hud);
+    crate::carry_on::fill(&mut hud);
+    let (page, group) = page_and_group(&job.screen);
+    if page == hud_ending::PAGE {
+        hud_ending::fill(&mut hud, group, job.lines.clone());
+    }
+    if page == MOMENT {
+        let result = spec.screens.get(group);
+        hud.moment = Some(crate::hud_moment::Shown {
+            sign: job.sign.clone(),
+            won: group != "defeat",
+            title: result.map(|page| page.title.clone()).unwrap_or_default(),
+            tone: result.map(|page| page.tone.clone()).unwrap_or_default(),
+            since: 1.6,
+        });
+    }
+    if hud.spec.as_ref().is_some_and(|spec| spec.screens.contains_key(page)) {
+        show_group(&mut hud, group);
+        hud.screen(page);
+    }
+    hud.controls_open = job.screen == "controls";
+    hud.fill_with_samples(job.everything);
+    let scale = design_scale(job.size.as_vec2());
+    let size = job.size.as_vec2() / scale;
+    let marks: Vec<MarkSpot> = spec.marks.iter().map(|mark| MarkSpot {
+        at: mark.at * size,
+        away: None,
+        name: mark.name.clone(),
+        note: mark.note.clone(),
+        icon: mark.icon.clone(),
+        tone: mark.tone.clone(),
+        ..default()
+    }).collect();
+    if job.step.is_some() {
+        // Where the slots are it knows from the picture before.
+        hud.hots = paint(&hud, skin, size, scale, &marks, &[]).hots;
+        hud.step = job.step.clone();
+    }
+    let sheet = paint(&hud, skin, size, scale, &marks, &[]);
+    (sheet.drawings, sheet.seen)
+}
+
+/// Where everything is and what can be read, in real pixels.
+fn layout(seen: &Seen, job: &Job) -> Value {
+    let scale = design_scale(job.size.as_vec2());
+    let tidy = |number: f32| f64::from((number * 10.0).round()) / 10.0;
+    let place = |rect: Rect| {
+        let rect = Rect { min: rect.min * scale, max: rect.max * scale };
+        json!([tidy(rect.min.x), tidy(rect.min.y), tidy(rect.width()), tidy(rect.height())])
+    };
+    let hex = |color: Srgba| color.with_alpha(1.0).to_hex().to_lowercase()[..7].to_string();
+    let missing: std::collections::BTreeSet<&str> = seen.icons.iter()
+        .filter(|icon| !icon.found).map(|icon| icon.icon.as_str()).collect();
+    json!({
+        "schema": "dex-hud-layout/1",
+        "size": [job.size.x, job.size.y],
+        "scale": scale,
+        "screen": if job.screen.is_empty() { "play" } else { &job.screen },
+        "widgets": seen.widgets.iter().map(|widget| json!({
+            "id": widget.id, "type": widget.kind, "anchor": widget.anchor,
+            "rect": place(widget.rect), "plate": widget.plate,
+        })).collect::<Vec<_>>(),
+        "plates": seen.plates.iter().map(|plate| place(*plate)).collect::<Vec<_>>(),
+        "texts": seen.texts.iter().map(|text| json!({
+            "widget": text.widget, "text": text.shown, "full": text.full, "cut": text.cut,
+            "px": tidy(text.size * scale), "rect": place(text.rect), "color": hex(text.color),
+            "behind": text.behind.map(|(color, _)| hex(color)),
+            "behind_opacity": text.behind.map(|(_, opacity)| f64::from((opacity * 100.0).round()) / 100.0),
+        })).collect::<Vec<_>>(),
+        "icons": seen.icons.iter().map(|icon| json!({
+            "widget": icon.widget, "icon": icon.icon, "found": icon.found, "rect": place(icon.rect),
+        })).collect::<Vec<_>>(),
+        "missing_icons": missing,
+        "missing_letters": seen.missing.iter().collect::<String>(),
+    })
+}
+
+// ---------------------------------------------------------------------------
+// The picture
+// ---------------------------------------------------------------------------
+
+#[derive(Resource)]
+struct Studio {
+    spec: Spec,
+    jobs: VecDeque<Job>,
+    now: Option<Shot>,
+    camera: Entity,
+    backdrop: Entity,
+    frames: u32,
+}
+
+struct Shot {
+    target: Handle<Image>,
+    drawings: Option<Vec<Drawing>>,
+    paper: Paper,
+    age: u32,
+    asked: bool,
+}
+
+/// The result of the last photo, or what went wrong.
+#[derive(Resource, Default)]
+struct Developed(Option<Result<(), String>>);
+
+fn draw_all(jobs: VecDeque<Job>, spec: Spec, skin: Skin) -> AppExit {
+    let mut app = App::new();
+    app.add_plugins(
+        DefaultPlugins
+            .set(WindowPlugin {
+                primary_window: None,
+                exit_condition: ExitCondition::DontExit,
+                ..default()
+            })
+            .set(RenderPlugin { synchronous_pipeline_compilation: true, ..default() })
+            .disable::<WinitPlugin>()
+            .disable::<AudioPlugin>(),
+    )
+    .add_plugins(ScheduleRunnerPlugin::run_loop(Duration::ZERO))
+    .insert_resource(ClearColor(Color::srgb(0.33, 0.38, 0.40)));
+    hud_skin::plugin(&mut app);
+    let camera = app.world_mut().spawn((Camera2d, Camera { is_active: false, ..default() })).id();
+    let backdrop = app.world_mut()
+        .spawn((Node { position_type: PositionType::Absolute, ..default() }, UiTargetCamera(camera)))
+        .id();
+    app.insert_resource(skin)
+        .insert_resource(Studio { spec, jobs, now: None, camera, backdrop, frames: 0 })
+        .init_resource::<Pools>()
+        .init_resource::<Developed>()
+        .add_systems(PreStartup, load_skin)
+        .add_systems(Update, next_job)
+        .add_systems(PostUpdate, show.before(UiSystems::Prepare).before(AssetEventSystems));
+    app.run()
+}
+
+/// Sets up the next picture, or ends when all are done.
+#[allow(clippy::too_many_arguments)]
+fn next_job(
+    mut commands: Commands,
+    mut studio: ResMut<Studio>,
+    mut developed: ResMut<Developed>,
+    skin: Res<Skin>,
+    mut images: ResMut<Assets<Image>>,
+    mut cameras: Query<(&mut Camera, &mut RenderTarget)>,
+    mut exit: MessageWriter<AppExit>,
+) {
+    let studio = &mut *studio;
+    studio.frames += 1;
+    if studio.frames > MOST_FRAMES {
+        exit.write(fail("the graphics card does not answer"));
+        return;
+    }
+    match developed.0.take() {
+        Some(Err(problem)) => {
+            exit.write(fail(&problem));
+            return;
+        }
+        Some(Ok(())) => {
+            studio.now = None;
+            studio.jobs.pop_front();
+        }
+        None => {}
+    }
+    if studio.now.is_some() {
+        return;
+    }
+    let Some(job) = studio.jobs.front() else {
+        println!("DEX_HUD_PREVIEW ok");
+        exit.write(AppExit::Success);
+        return;
+    };
+    let target = images.add(Image::new_target_texture(
+        job.size.x, job.size.y, TextureFormat::Rgba8UnormSrgb, None));
+    if let Ok((mut camera, mut goal)) = cameras.get_mut(studio.camera) {
+        camera.is_active = true;
+        *goal = RenderTarget::Image(ImageRenderTarget { handle: target.clone(), scale_factor: 1.0 });
+    }
+    let size = job.size.as_vec2();
+    let mut back = commands.entity(studio.backdrop);
+    back.remove::<ImageNode>();
+    if let Some(image) = job.backdrop.as_deref().and_then(read_picture) {
+        // It fills the picture; what is too much on two sides falls away.
+        let own = image.size_f32();
+        let shown = own * (size / own).max_element();
+        back.insert((
+            Node {
+                position_type: PositionType::Absolute,
+                left: px((size.x - shown.x) / 2.0),
+                top: px((size.y - shown.y) / 2.0),
+                width: px(shown.x),
+                height: px(shown.y),
+                ..default()
+            },
+            ImageNode { image: images.add(image), image_mode: NodeImageMode::Stretch, ..default() },
+        ));
+    }
+    let (drawings, _) = sheet_of(&studio.spec, &skin, job);
+    let scale = design_scale(size);
+    studio.now = Some(Shot {
+        target, drawings: Some(drawings), paper: Paper { scale, real: scale }, age: 0, asked: false,
+    });
+}
+
+fn read_picture(path: &Path) -> Option<Image> {
+    let data = fs::read(path).map_err(|error| warn!("cannot read {path:?}: {error}")).ok()?;
+    let kind = if data.starts_with(b"\x89PNG") { "png" } else { "jpg" };
+    Image::from_buffer(&data, ImageType::Extension(kind), CompressedImageFormats::NONE, true,
+                       ImageSampler::linear(), RenderAssetUsages::default())
+        .map_err(|error| warn!("cannot read {path:?}: {error}")).ok()
+}
+
+fn show(
+    mut commands: Commands,
+    mut studio: ResMut<Studio>,
+    skin: Res<Skin>,
+    mut pools: ResMut<Pools>,
+    mut nodes: Nodes,
+    mut materials: ResMut<Assets<Strokes>>,
+) {
+    let camera = studio.camera;
+    let png = studio.jobs.front().and_then(|job| job.png.clone());
+    let (Some(shot), Some(png)) = (studio.now.as_mut(), png) else { return; };
+    if let Some(drawings) = shot.drawings.take() {
+        pools.show(&mut commands, &mut nodes, &mut materials, &skin, drawings, shot.paper,
+                   Some(camera));
+    }
+    shot.age += 1;
+    if shot.asked || shot.age < FRAMES_BEFORE_PHOTO {
+        return;
+    }
+    shot.asked = true;
+    commands.spawn(Screenshot::image(shot.target.clone())).observe(
+        move |mut captured: On<ScreenshotCaptured>, mut developed: ResMut<Developed>| {
+            let image = std::mem::take(&mut captured.event_mut().image);
+            let saved = image.try_into_dynamic().map_err(|error| error.to_string())
+                .and_then(|image| {
+                    if let Some(folder) = png.parent() {
+                        let _ = fs::create_dir_all(folder);
+                    }
+                    image.to_rgb8().save(&png).map_err(|error| error.to_string())
+                });
+            developed.0 = Some(saved);
+        },
+    );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn args(text: &str) -> Vec<String> {
+        text.split_whitespace().map(str::to_string).collect()
+    }
+
+    #[test]
+    fn reads_the_arguments() {
+        assert!(plan(&args("game --film-out x")).is_none());
+        let plan = plan(&args("game --hud-preview a.png --hud-dir art --hud-screen pause \
+                               --film-size 1280x720")).unwrap();
+        assert_eq!(plan.file, Path::new("art").join("hud.json"));
+        assert_eq!((plan.jobs[0].screen.as_str(), plan.jobs[0].size), ("pause", UVec2::new(1280, 720)));
+    }
+
+    #[test]
+    fn measures_without_a_graphics_card() {
+        let spec = Spec::parse(r##"{"colors":{"panel":"#102030"},"play":[{"id":"hp","type":"vital",
+            "title":"Life","icon":"nothing","sample":{"value":0.5,"text":"50"}},
+            {"id":"boss","type":"boss","title":"\u0416","hidden":true,"sample":{"value":1}}],
+            "marks":[{"at":[0.5,0.5],"name":"Mill","note":"9 m"}]}"##).unwrap();
+        let skin = Skin::read(Path::new("no/theme"), &spec.colors);
+        let job = Job { size: UVec2::new(1280, 720), ..default() };
+        let (_, seen) = sheet_of(&spec, &skin, &job);
+        let layout = layout(&seen, &job);
+        assert_eq!(layout["scale"], json!(2.0f32 / 3.0));
+        assert_eq!(layout["missing_icons"], json!(["nothing"]));
+        let life = &layout["texts"].as_array().unwrap().iter()
+            .find(|text| text["full"] == "LIFE").unwrap().clone();
+        assert_eq!((&life["cut"], &life["behind"]), (&json!(false), &json!("#102030")));
+        // 18 of 1080 lines would be 12 pixels here: small letters stay larger than that.
+        assert_eq!(life["px"], json!(15.0));
+        assert!(layout["widgets"].as_array().unwrap().iter()
+            .any(|widget| widget["type"] == "mark" && widget["id"] == "Mill"));
+        // What is hidden at first is only measured when that is asked for.
+        assert!(!layout["widgets"].to_string().contains("boss"));
+        assert_eq!(layout["missing_letters"], json!(""));
+        // One job may have other words: the longest names that will come.
+        let long = Spec::parse(r##"{"play":[{"id":"hp","type":"vital","title":"The old mill by the river"}]}"##).unwrap();
+        let own = super::layout(&sheet_of(&spec, &skin, &Job { spec: Some(long), ..job.clone() }).1, &job);
+        assert!(own["texts"].to_string().contains("THE OLD MILL"));
+        let job = Job { everything: true, ..job };
+        let layout = super::layout(&sheet_of(&spec, &skin, &job).1, &job);
+        assert!(layout["widgets"].to_string().contains("boss"));
+        assert_eq!(layout["missing_letters"], json!("\u{416}"));
+    }
+}

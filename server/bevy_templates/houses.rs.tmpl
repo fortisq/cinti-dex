@@ -1,0 +1,272 @@
+//! Houses of a realistic game. Finished models wrap one picture of plaster around walls and roof
+//! alike, and often much too large, so from above they look like boxes in blotchy paper. Here
+//!
+//! * a picture that repeats itself along a wall does so at least every `TILE` metres, and its large
+//!   stains are weakened, for the same stain again and again is what the eye finds first;
+//! * whatever looks up has lain in sun, rain and dust for years: it is greyer and cooler than the
+//!   walls below, and the farther a wall is from the ground, the less mud has splashed on it.
+//!
+//! All of it happens once, when a model is loaded; a frame costs nothing more.
+
+use bevy::image::{ImageAddressMode, ImageSampler};
+use bevy::mesh::VertexAttributeValues;
+use bevy::prelude::*;
+use bevy::render::render_resource::TextureFormat;
+use std::collections::HashSet;
+
+use crate::actors::{DexModelIndex, DexTextured, DexTinting};
+use crate::scene::MODELS;
+
+/// Metres after which plaster, bricks or planks may begin anew.
+const TILE: f32 = 2.6;
+/// What the sky leaves of the colour of a roof, and what the ground leaves of that of a wall.
+const ROOF: Vec3 = Vec3::new(0.62, 0.70, 0.84);
+const FOOT: Vec3 = Vec3::new(0.74, 0.70, 0.66);
+/// So many metres up a wall is as dirty as the ground.
+const SPLASH: f32 = 0.9;
+
+#[derive(Resource, Default)]
+struct Coated {
+    shapes: HashSet<AssetId<Mesh>>,
+    surfaces: HashSet<AssetId<StandardMaterial>>,
+}
+
+pub fn plugin(app: &mut App) {
+    if MODELS.iter().any(|model| model.kind == "building") {
+        app.init_resource::<Coated>().add_systems(PostUpdate, coat.before(DexTinting));
+    }
+}
+
+fn coat(
+    mut done: ResMut<Coated>,
+    mut meshes: ResMut<Assets<Mesh>>,
+    mut surfaces: ResMut<Assets<StandardMaterial>>,
+    fresh: Query<(Entity, &Mesh3d, &MeshMaterial3d<StandardMaterial>), Added<DexTextured>>,
+    actors: Query<&DexModelIndex>,
+    tree: Query<(&ChildOf, &Transform)>,
+) {
+    for (part, mesh, surface) in &fresh {
+        // From the part up to its actor, which stands on the ground.
+        let (mut next, mut place) = (part, Mat4::IDENTITY);
+        while let (false, Ok((parent, own))) = (actors.contains(next), tree.get(next)) {
+            place = own.to_matrix() * place;
+            next = parent.parent();
+        }
+        if !actors.get(next).is_ok_and(|index| MODELS[index.0].kind == "building") || !done.shapes.insert(mesh.id()) {
+            continue;
+        }
+        let Some(solid) = surfaces.get(&surface.0).filter(|surface| matches!(surface.alpha_mode, AlphaMode::Opaque)) else { continue; };
+        // A painted surface without a picture says itself which colour each side has.
+        if solid.base_color_texture.is_none() {
+            continue;
+        }
+        let Some(mut shape) = meshes.get_mut(&mesh.0) else { continue; };
+        let finer = repeats(&shape, place).map_or(1.0, |metres| (metres / TILE).round().clamp(1.0, 3.0));
+        paint(&mut shape, place);
+        if finer > 1.0 && done.surfaces.insert(surface.0.id()) {
+            if let Some(mut surface) = surfaces.get_mut(&surface.0) {
+                surface.uv_transform = surface.uv_transform * bevy::math::Affine2::from_scale(Vec2::splat(finer));
+            }
+        }
+    }
+}
+
+/// How much of its large stains a picture loses that is made to be repeated. Its cracks and its
+/// grain stay. A picture that is not made for that (its opposite edges do not fit together, or
+/// are empty) shows a whole thing and stays as it is.
+const EVEN: f32 = 0.62;
+/// So many fields across tell where it is light and where dark. Fewer miss the stains of a plaster.
+const FIELDS: usize = 64;
+
+pub fn even_out(image: &mut Image) {
+    let (wide, high) = (image.width() as usize, image.height() as usize);
+    if image.texture_descriptor.format != TextureFormat::Rgba8UnormSrgb || wide < 256 || high < 256 || is_sheet(image) {
+        return;
+    }
+    let Some(data) = image.data.as_mut().filter(|data| data.len() == wide * high * 4) else { return; };
+    if !goes_on(data, wide, high) {
+        return;
+    }
+    // How light each field is, and the whole picture.
+    let mut fields = vec![Vec3::ZERO; FIELDS * FIELDS];
+    let mut count = vec![0.0f32; FIELDS * FIELDS];
+    for y in (0..high).step_by(3) {
+        for x in (0..wide).step_by(3) {
+            let (at, field) = ((y * wide + x) * 4, y * FIELDS / high * FIELDS + x * FIELDS / wide);
+            fields[field] += Vec3::new(data[at] as f32, data[at + 1] as f32, data[at + 2] as f32);
+            count[field] += 1.0;
+        }
+    }
+    for (field, count) in fields.iter_mut().zip(&count) {
+        *field /= count.max(1.0);
+    }
+    let mean = fields.iter().sum::<Vec3>() / fields.len() as f32;
+    let gains: Vec<Vec3> = fields.iter()
+        .map(|field| Vec3::ONE.lerp((mean / field.max(Vec3::ONE)).clamp(Vec3::splat(0.5), Vec3::splat(2.0)), EVEN)).collect();
+    // From the middle of one field to the middle of the next, and over the edge to the other side.
+    let between = |at: usize, whole: usize| {
+        let spot = (at as f32 + 0.5) / whole as f32 * FIELDS as f32 + FIELDS as f32 - 0.5;
+        (spot as usize % FIELDS, (spot as usize + 1) % FIELDS, spot.fract())
+    };
+    let columns: Vec<_> = (0..wide).map(|x| between(x, wide)).collect();
+    for (y, line) in data.chunks_exact_mut(wide * 4).enumerate() {
+        let (above, below, part) = between(y, high);
+        let row: Vec<Vec3> = (0..FIELDS).map(|x| gains[above * FIELDS + x].lerp(gains[below * FIELDS + x], part)).collect();
+        for (pixel, (left, right, part)) in line.chunks_exact_mut(4).zip(&columns) {
+            let gain = row[*left].lerp(row[*right], *part);
+            for (value, gain) in pixel.iter_mut().zip(gain.to_array()) {
+                *value = (*value as f32 * gain + 0.5).min(255.0) as u8;
+            }
+        }
+    }
+}
+
+/// Whether the model file itself says that this picture ends at its edges: a sheet with all the parts of
+/// one thing side by side. Evened out, the snow on a roof gets dark squares from the walls beside it.
+fn is_sheet(image: &Image) -> bool {
+    matches!(&image.sampler, ImageSampler::Descriptor(how) if how.address_mode_u == ImageAddressMode::ClampToEdge)
+}
+
+/// Whether a picture fits to itself when it is laid side by side: from its last column to its first
+/// one it changes no more than from one column to the next, and there is something to be seen there.
+fn goes_on(data: &[u8], wide: usize, high: usize) -> bool {
+    let light = |x: usize, y: usize| {
+        let at = (y * wide + x) * 4;
+        data[at] as f32 + data[at + 1] as f32 + data[at + 2] as f32
+    };
+    let fits = |long: usize, light: &dyn Fn(usize) -> [f32; 3]| {
+        let (mut seam, mut usual, mut rough) = (0.0, 0.0, 0.0);
+        for at in 1..long {
+            let [last, first, second] = light(at);
+            seam += (last - first).abs();
+            usual += (second - first).abs();
+            rough += (first - light(at - 1)[1]).abs();
+        }
+        rough > long as f32 * 3.0 && seam < usual * 1.3 + long as f32
+    };
+    fits(high, &|y| [light(wide - 1, y), light(0, y), light(1, y)])
+        && fits(wide, &|x| [light(x, high - 1), light(x, 0), light(x, 1)])
+}
+
+/// How many metres one picture covers, if it goes on and on in both directions. A picture that
+/// shows a whole house, or a strip of it, has every spot only once and must stay as it is.
+fn repeats(shape: &Mesh, place: Mat4) -> Option<f32> {
+    let (Some(VertexAttributeValues::Float32x3(corners)), Some(VertexAttributeValues::Float32x2(spots))) =
+        (shape.attribute(Mesh::ATTRIBUTE_POSITION), shape.attribute(Mesh::ATTRIBUTE_UV_0)) else { return None; };
+    let (mut low, mut high) = (Vec2::MAX, Vec2::MIN);
+    for spot in spots {
+        (low, high) = (low.min(Vec2::from(*spot)), high.max(Vec2::from(*spot)));
+    }
+    if (high - low).min_element() < 1.3 {
+        return None;
+    }
+    let (mut metres, mut pictures) = (0.0, 0.0);
+    let order: Vec<usize> = shape.indices()?.iter().collect();
+    for side in order.chunks_exact(3) {
+        let [a, b, c] = [side[0], side[1], side[2]].map(|at| place.transform_point3(Vec3::from(corners[at])));
+        let [u, v, w] = [side[0], side[1], side[2]].map(|at| Vec2::from(spots[at]));
+        metres += (b - a).cross(c - a).length();
+        pictures += (v - u).perp_dot(w - u).abs();
+    }
+    (pictures > 0.0).then(|| f32::sqrt(metres / pictures))
+}
+
+/// Colours the corners of a shape by where they look and how high they are.
+fn paint(shape: &mut Mesh, place: Mat4) {
+    if shape.contains_attribute(Mesh::ATTRIBUTE_COLOR) {
+        return;
+    }
+    let (Some(VertexAttributeValues::Float32x3(corners)), Some(VertexAttributeValues::Float32x3(looks))) =
+        (shape.attribute(Mesh::ATTRIBUTE_POSITION), shape.attribute(Mesh::ATTRIBUTE_NORMAL)) else { return; };
+    let colors: Vec<[f32; 4]> = corners.iter().zip(looks).map(|(corner, look)| {
+        let up = place.transform_vector3(Vec3::from(*look)).normalize_or_zero().y;
+        let high = place.transform_point3(Vec3::from(*corner)).y;
+        weathered(up, high).extend(1.0).to_array()
+    }).collect();
+    shape.insert_attribute(Mesh::ATTRIBUTE_COLOR, colors);
+}
+
+fn weathered(up: f32, high: f32) -> Vec3 {
+    let part = |from: f32, to: f32, value: f32| ((value - from) / (to - from)).clamp(0.0, 1.0);
+    let wall = FOOT.lerp(Vec3::ONE, part(0.0, SPLASH, high));
+    wall.lerp(ROOF, part(0.45, 0.80, up))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bevy::asset::RenderAssetUsages;
+    use bevy::mesh::{Indices, PrimitiveTopology};
+    use bevy::render::render_resource::{Extent3d, TextureDimension};
+
+    /// A wall of 10 by 5 metres whose picture is laid out like this.
+    fn wall(spots: [Vec2; 4]) -> Mesh {
+        let corners = [Vec3::ZERO, Vec3::X * 10.0, Vec3::new(10.0, 5.0, 0.0), Vec3::Y * 5.0];
+        Mesh::new(PrimitiveTopology::TriangleList, RenderAssetUsages::default())
+            .with_inserted_attribute(Mesh::ATTRIBUTE_POSITION, corners.to_vec())
+            .with_inserted_attribute(Mesh::ATTRIBUTE_NORMAL, vec![Vec3::Z; 4])
+            .with_inserted_attribute(Mesh::ATTRIBUTE_UV_0, spots.to_vec())
+            .with_inserted_indices(Indices::U32(vec![0, 1, 2, 0, 2, 3]))
+    }
+
+    #[test]
+    fn only_a_picture_that_goes_on_and_on_is_made_finer() {
+        let laid = |wide: f32, high: f32| wall([Vec2::ZERO, Vec2::new(wide, 0.0), Vec2::new(wide, high), Vec2::new(0.0, high)]);
+        assert!((repeats(&laid(4.0, 2.0), Mat4::IDENTITY).unwrap() - 2.5).abs() < 0.01);
+        assert!((repeats(&laid(4.0, 2.0), Mat4::from_scale(Vec3::splat(2.0))).unwrap() - 5.0).abs() < 0.01);
+        assert_eq!(repeats(&laid(1.0, 1.0), Mat4::IDENTITY), None, "the picture of a whole house");
+        assert_eq!(repeats(&laid(4.0, 0.5), Mat4::IDENTITY), None, "a strip");
+    }
+
+    #[test]
+    fn stains_fade_only_in_a_picture_that_is_made_to_be_repeated() {
+        let side = 256;
+        // Grain everywhere and one large dark stain in the middle.
+        let plaster = |x: usize, y: usize| {
+            let stain = Vec2::new(x as f32 - 128.0, y as f32 - 128.0).length() < 60.0;
+            (if stain { 80 } else { 170 }) + ((x * 7 + y * 7) % 11 * 4) as u8
+        };
+        let of = |shade: &dyn Fn(usize, usize) -> u8| {
+            let data = (0..side * side).flat_map(|at| { let v = shade(at % side, at / side); [v, v, v, 255] }).collect();
+            Image::new(Extent3d { width: side as u32, height: side as u32, depth_or_array_layers: 1 }, TextureDimension::D2, data,
+                       TextureFormat::Rgba8UnormSrgb, RenderAssetUsages::default())
+        };
+        let light = |image: &Image, x: usize, y: usize| {
+            let data = image.data.as_ref().unwrap();
+            (0..11).map(|step| data[((y + step) * side + x + step) * 4] as f32).sum::<f32>() / 11.0
+        };
+        let mut wall = of(&plaster);
+        let before = light(&wall, 10, 10) - light(&wall, 125, 125);
+        even_out(&mut wall);
+        let after = light(&wall, 10, 10) - light(&wall, 125, 125);
+        assert!(before > 80.0 && after < before * 0.55 && after > 0.0, "{before} {after}");
+        assert_eq!(wall.data.as_ref().unwrap()[3], 255);
+        // The same picture as a sheet with parts of one thing: nothing in it is a stain.
+        let mut sheet = of(&plaster);
+        sheet.sampler = ImageSampler::linear();
+        let whole = sheet.data.clone();
+        even_out(&mut sheet);
+        assert!(sheet.data == whole);
+        // The picture of a whole thing: left and right have nothing to do with each other, or the edge is empty.
+        for thing in [&(|x: usize, y: usize| plaster(x, y) / 2 + (x / 3) as u8) as &dyn Fn(usize, usize) -> u8,
+                      &|x: usize, y: usize| if x.min(y) < 9 || x.max(y) > 246 { 30 } else { plaster(x, y) }] {
+            let mut image = of(thing);
+            let whole = image.data.clone();
+            even_out(&mut image);
+            assert!(image.data == whole);
+        }
+    }
+
+    #[test]
+    fn roofs_are_greyer_and_cooler_than_walls() {
+        let (roof, wall, foot) = (weathered(1.0, 6.0), weathered(0.0, 6.0), weathered(0.0, 0.0));
+        assert_eq!(wall, Vec3::ONE);
+        assert!(roof.z > roof.y && roof.y > roof.x && roof.max_element() < 0.9);
+        assert!(foot.max_element() < 0.8 && foot.x > foot.z);
+        // It counts how the model stands in the game, not how it lies in its file.
+        let mut shape = super::tests::wall([Vec2::ZERO; 4]);
+        paint(&mut shape, Mat4::from_rotation_x(-std::f32::consts::FRAC_PI_2));
+        let Some(VertexAttributeValues::Float32x4(colors)) = shape.attribute(Mesh::ATTRIBUTE_COLOR) else { panic!() };
+        assert!((Vec4::from(colors[0]).xyz() - ROOF).length() < 0.01);
+    }
+}

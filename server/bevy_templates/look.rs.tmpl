@@ -1,0 +1,1393 @@
+//! Sun, sky, fog and shadows: what makes any scene look good without game code. The ground is
+//! in land.rs, rain and snow in weather.rs.
+
+use bevy::asset::RenderAssetUsages;
+use bevy::camera::visibility::NoFrustumCulling;
+use bevy::camera::Exposure;
+use bevy::core_pipeline::tonemapping::Tonemapping;
+use bevy::image::Image;
+use bevy::light::{CascadeShadowConfig, CascadeShadowConfigBuilder, DirectionalLightShadowMap,
+                  EnvironmentMapLight, NotShadowCaster, NotShadowReceiver, Skybox};
+use bevy::mesh::{Indices, MeshVertexBufferLayoutRef, PrimitiveTopology};
+use bevy::pbr::{DistanceFog, FogFalloff, MaterialPipeline, MaterialPipelineKey};
+use bevy::post_process::bloom::Bloom;
+use bevy::prelude::*;
+use bevy::render::render_resource::{AsBindGroup, Extent3d, RenderPipelineDescriptor, ShaderType,
+                                    SpecializedMeshPipelineError, TextureDimension, TextureFormat};
+use bevy::shader::ShaderRef;
+
+use crate::fx::FxLight;
+use crate::weather::DexWeather;
+//[real]
+
+pub mod card;
+mod press;
+mod real;
+pub mod steady;
+pub use real::{share_pictures, OfModel};
+//[end]
+//[plain]
+
+/// The graphics card has no room left: the player reads it in words, and the game ends.
+pub mod card {
+    use bevy::prelude::*;
+    use bevy::render::error_handler::{ErrorType, RenderError, RenderErrorHandler, RenderErrorPolicy};
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    static RAN_OUT: AtomicBool = AtomicBool::new(false);
+
+    pub fn plugin(app: &mut App) {
+        app.insert_resource(RenderErrorHandler(give_up));
+    }
+
+    /// The engine hears of every fault of the card. After one it cannot draw any more.
+    fn give_up(error: &RenderError, game: &mut World, _: &mut World) -> RenderErrorPolicy {
+        // Any other fault is one of the game: guard.rs writes it down and says so.
+        // When there is no room even for a small thing, the driver gives the whole card up and says so in words.
+        let full = matches!(error.ty, ErrorType::OutOfMemory) || error.description.to_lowercase().contains("out of memory");
+        assert!(full, "the graphics card, {:?}: {}", error.ty, error.description);
+        RAN_OUT.store(true, Ordering::Relaxed);
+        game.write_message(AppExit::error());
+        RenderErrorPolicy::StopRendering
+    }
+
+    /// Whether the game ended for that reason. Called once, when its window is gone.
+    pub fn was_full(nobody_plays: bool) -> bool {
+        let full = RAN_OUT.swap(false, Ordering::Relaxed);
+        if full {
+            crate::program::tell(crate::words::word("card_full"), nobody_plays);
+        }
+        full
+    }
+}
+//[end]
+
+/// Light from the whole sky: how bright shadows are next to the sun.
+const AMBIENT: f32 = 1.35;
+//[plain]
+/// So much more of it comes from a closed sky.
+const CLOUDS: f32 = 0.45;
+//[end]
+/// How slowly the light goes over to a new `DexSky`; a new map has its own light at once.
+const LIGHT_SECONDS: f32 = 0.9;
+
+/// The host's one camera. Game code moves it; a second 3D camera is not needed.
+#[derive(Component)]
+pub struct DexCamera;
+
+/// The host's sun. `DexSky` sets its colour, strength and direction.
+#[derive(Component)]
+pub struct DexSun;
+
+/// Put this in with `app.insert_resource(DexOwnSky)`, in the plugin of the game and for the whole game, when a system of
+/// it paints sun, sky, clouds and exposure itself, as the ocean does with `OceanLight::Ocean`. The host then sets
+/// no sun, no sky, no fog and no light at any camera. `DexSky` follows the sun of that system by itself, so that lamps,
+/// effects and films know how dark it is; nobody else sets it.
+#[derive(Resource, Default)]
+pub struct DexOwnSky;
+
+/// The mood of the whole scene. Change it at any time: `*sky = DexSky::sunset();`
+#[derive(Resource, Clone, Reflect)]
+pub struct DexSky {
+    pub top: Color,
+    /// Also the colour of the fog.
+    pub horizon: Color,
+    /// Light that comes back from the ground into the shadows.
+    pub ground: Color,
+    pub sun: Color,
+    /// Strength of the sun in lux.
+    pub sun_lux: f32,
+    /// Points from the scene towards the sun.
+    pub sun_direction: Vec3,
+    /// 0 = clear sky, 1 = closed clouds.
+    pub clouds: f32,
+    /// Distances in metres where the fog begins and where it hides everything.
+    pub fog_start: f32,
+    pub fog_end: f32,
+}
+
+impl DexSky {
+    pub fn day() -> Self {
+        DexSky {
+            top: Color::srgb(0.24, 0.47, 0.80),
+            horizon: Color::srgb(0.72, 0.82, 0.90),
+            ground: Color::srgb(0.42, 0.40, 0.34),
+            sun: Color::srgb(1.0, 0.94, 0.83),
+            sun_lux: 6_000.0,
+            //[plain]
+            sun_direction: Vec3::new(-0.55, 0.78, 0.42),
+            //[real]
+            // Lower, so that everything throws a shadow one can read.
+            sun_direction: Vec3::new(-0.55, 0.52, 0.42),
+            //[end]
+            clouds: 0.45,
+            fog_start: 70.0,
+            fog_end: 620.0,
+        }
+    }
+
+    /// The first light: pink and cool, long shadows, thin mist.
+    pub fn dawn() -> Self {
+        DexSky {
+            top: Color::srgb(0.30, 0.42, 0.66),
+            horizon: Color::srgb(0.92, 0.74, 0.66),
+            ground: Color::srgb(0.36, 0.32, 0.31),
+            sun: Color::srgb(1.0, 0.78, 0.60),
+            sun_lux: 4_200.0,
+            sun_direction: Vec3::new(0.78, 0.30, 0.45),
+            clouds: 0.4,
+            fog_start: 50.0,
+            fog_end: 520.0,
+        }
+    }
+
+    pub fn sunset() -> Self {
+        DexSky {
+            top: Color::srgb(0.31, 0.35, 0.58),
+            horizon: Color::srgb(0.95, 0.67, 0.47),
+            ground: Color::srgb(0.48, 0.40, 0.37),
+            sun: Color::srgb(1.0, 0.81, 0.60),
+            sun_lux: 8_500.0,
+            sun_direction: Vec3::new(-0.80, 0.34, 0.42),
+            clouds: 0.5,
+            fog_start: 90.0,
+            fog_end: 750.0,
+        }
+    }
+
+    pub fn overcast() -> Self {
+        DexSky {
+            top: Color::srgb(0.56, 0.62, 0.68),
+            horizon: Color::srgb(0.76, 0.79, 0.81),
+            ground: Color::srgb(0.42, 0.42, 0.40),
+            sun: Color::srgb(0.95, 0.96, 1.0),
+            sun_lux: 3_200.0,
+            sun_direction: Vec3::new(-0.45, 0.88, 0.30),
+            clouds: 0.95,
+            fog_start: 60.0,
+            fog_end: 520.0,
+        }
+    }
+
+    /// Blue, with a full moon: one sees what one plays with.
+    pub fn night() -> Self {
+        DexSky {
+            top: Color::srgb(0.045, 0.080, 0.19),
+            horizon: Color::srgb(0.15, 0.22, 0.37),
+            ground: Color::srgb(0.12, 0.14, 0.20),
+            sun: Color::srgb(0.62, 0.76, 1.0),
+            sun_lux: 2_700.0,
+            sun_direction: Vec3::new(0.50, 0.74, 0.38),
+            clouds: 0.25,
+            fog_start: 50.0,
+            fog_end: 430.0,
+        }
+    }
+
+    /// The light a sentence speaks of: "Low evening sun over the dunes". Day without any word.
+    pub fn named(text: &str) -> Self {
+        // "Warm afternoon, later sunset" begins with the afternoon.
+        let text = text.to_lowercase();
+        let begins = [" later ", " then ", " turning ", " turns ", " until "].iter()
+            .filter_map(|word| text.find(word)).filter(|at| *at > 0).min().unwrap_or(text.len());
+        let text = &text[..begins];
+        let says = |words: &[&str]| words.iter().any(|word| text.contains(word));
+        let mut sky = if says(&["night", "moon", "stars", "starry", "darkness"]) {
+            DexSky::night()
+        } else if says(&["sunset", "evening", "dusk", "golden hour", "twilight", "low sun"]) {
+            DexSky::sunset()
+        } else if says(&["dawn", "sunrise", "daybreak", "morning"]) {
+            DexSky::dawn()
+        } else if says(&["overcast", "grey", "gray", "cloudy", "gloom", "dull", "leaden", "storm"]) {
+            DexSky::overcast()
+        } else {
+            DexSky::day()
+        };
+        if says(&["winter", "pale", "cold", "frost", "arctic"]) {
+            let paler = |color: Color, part: f32| color.mix(&Color::srgb(0.80, 0.87, 0.95), part);
+            if sky.darkness() < 0.9 {
+                (sky.top, sky.horizon) = (paler(sky.top, 0.25), paler(sky.horizon, 0.40));
+                sky.sun_direction.y *= 0.62;
+            }
+            sky.sun = sky.sun.mix(&Color::srgb(0.90, 0.95, 1.0), 0.6);
+        }
+        if says(&["desert", "hot", "blazing", "scorching", "glaring", "harsh", "heat"]) && sky.sun_lux > 5_600.0 {
+            sky.top = Color::srgb(0.22, 0.45, 0.76);
+            sky.horizon = Color::srgb(0.88, 0.83, 0.72);
+            sky.ground = Color::srgb(0.52, 0.44, 0.33);
+            sky.sun = Color::srgb(1.0, 0.92, 0.76);
+            sky.sun_lux = 7_200.0;
+            sky.clouds = 0.12;
+        }
+        if says(&["clear sky", "cloudless", "clear night", "blue sky"]) {
+            sky.clouds = 0.1;
+        }
+        //[real]
+        let sky = real::settle(sky, text);
+        //[end]
+        sky
+    }
+
+    /// The sky between this one and another, `part` from 0 to 1: how a day turns to evening.
+    pub fn towards(&self, other: &DexSky, part: f32) -> DexSky {
+        let part = if part.is_finite() { part.clamp(0.0, 1.0) } else { 1.0 };
+        let mix = |from: f32, to: f32| from + (to - from) * part;
+        let way = |sky: &DexSky| sky.sun_direction.normalize_or(Vec3::Y);
+        DexSky {
+            top: self.top.mix(&other.top, part),
+            horizon: self.horizon.mix(&other.horizon, part),
+            ground: self.ground.mix(&other.ground, part),
+            sun: self.sun.mix(&other.sun, part),
+            sun_lux: mix(self.sun_lux, other.sun_lux),
+            sun_direction: way(self).lerp(way(other), part).normalize_or(way(other)),
+            clouds: mix(self.clouds, other.clouds),
+            fog_start: mix(self.fog_start, other.fog_start),
+            fog_end: mix(self.fog_end, other.fog_end),
+        }
+    }
+
+    /// How dark it is, 0 by day to 1 at night: a low sun or black clouds already count a little.
+    pub fn darkness(&self) -> f32 {
+        let part = |low: f32, high: f32, value: f32| ((value - low) / (high - low)).clamp(0.0, 1.0);
+        let light = self.horizon.to_linear().luminance();
+        let height = self.sun_direction.normalize_or(Vec3::Y).y;
+        (1.0 - part(0.05, 0.40, light)).max(0.55 * (1.0 - part(0.30, 0.55, height)))
+    }
+
+    /// The light of a map without a sky. In a crypt or a cave it is dark and the lamps of the game
+    /// make the light; a lit room is bright and only the space behind its walls is black.
+    fn inside(&self) -> DexSky {
+        let dark = self.darkness() > 0.5;
+        let far = if dark { Color::srgb(0.030, 0.034, 0.045) } else { Color::srgb(0.10, 0.105, 0.115) };
+        DexSky {
+            top: far,
+            horizon: far,
+            ground: if dark { Color::srgb(0.10, 0.10, 0.11) } else { Color::srgb(0.46, 0.44, 0.40) },
+            sun: if dark { Color::srgb(0.74, 0.82, 1.0) } else { Color::srgb(1.0, 0.95, 0.87) },
+            sun_lux: if dark { 900.0 } else { 3_600.0 },
+            sun_direction: Vec3::new(0.22, 1.0, 0.16),
+            clouds: 0.0,
+            fog_start: if dark { 26.0 } else { 60.0 },
+            fog_end: if dark { 130.0 } else { 300.0 },
+        }
+    }
+
+    /// The light on the ground of the sea: blue from all sides, and not far to see.
+    fn under_water(&self) -> DexSky {
+        let deep = self.darkness() * 0.7;
+        let darker = |r: f32, g: f32, b: f32| Color::srgb(r, g, b).mix(&Color::srgb(0.01, 0.03, 0.08), deep);
+        DexSky {
+            top: darker(0.16, 0.50, 0.62),
+            horizon: darker(0.05, 0.30, 0.42),
+            ground: darker(0.10, 0.26, 0.30),
+            sun: Color::srgb(0.62, 0.95, 1.0),
+            sun_lux: 3_800.0 * (1.0 - deep * 0.7),
+            sun_direction: Vec3::new(0.18, 1.0, -0.25),
+            clouds: 0.0,
+            fog_start: 6.0,
+            fog_end: 85.0,
+        }
+    }
+
+    /// This sky with the weather in it: greyer, darker, nearer fog.
+    fn in_weather(&self, weather: &DexWeather) -> DexSky {
+        let linear = |color: Color| Vec3::from(color.to_linear().to_f32_array_no_alpha());
+        let (mut top, mut horizon) = (linear(self.top), linear(self.horizon));
+        let (mut ground, mut sun) = (linear(self.ground), linear(self.sun));
+        let bright = horizon.dot(Vec3::new(0.2126, 0.7152, 0.0722));
+        // The same colour as bright as this sky: a wet night does not turn into a grey day.
+        let toned = |r: f32, g: f32, b: f32, part: f32| {
+            let color = Vec3::new(r, g, b);
+            color * (bright * part / color.dot(Vec3::new(0.2126, 0.7152, 0.0722)))
+        };
+        let mut sky = self.clone();
+        let mut veil = |strength: f32, far: Vec3, high: Vec3, sun_left: f32, start: f32, end: f32| {
+            if strength <= 0.0 {
+                return;
+            }
+            let much = strength.clamp(0.0, 1.0).sqrt();
+            horizon = horizon.lerp(far, much * 0.9);
+            top = top.lerp(high, much * 0.9);
+            sun = sun.lerp(Vec3::splat(sun.max_element()) * Vec3::new(0.92, 0.96, 1.0), much * 0.6);
+            sky.sun_lux *= 1.0 - (1.0 - sun_left) * much;
+            sky.fog_start += (start.min(sky.fog_start) - sky.fog_start) * much;
+            sky.fog_end += (end.min(sky.fog_end) - sky.fog_end) * much;
+        };
+        let storm = weather.storm.clamp(0.0, 1.0) * 0.3;
+        // Grey, but light: a green tank in the rain is still a green tank.
+        veil(weather.rain, toned(0.60, 0.67, 0.74, 0.93 - storm), toned(0.46, 0.53, 0.62, 0.74 - storm * 0.7),
+             0.39, 26.0, 340.0);
+        veil(weather.snow, toned(0.84, 0.90, 0.97, 0.92), toned(0.64, 0.72, 0.82, 0.70), 0.42, 14.0, 210.0);
+        veil(weather.dust, toned(0.86, 0.66, 0.42, 0.85), toned(0.72, 0.55, 0.36, 0.60), 0.50, 6.0, 150.0);
+        veil(weather.fog, toned(0.80, 0.85, 0.89, 0.95), toned(0.72, 0.78, 0.84, 0.85), 0.40, 4.0, 95.0);
+        if weather.snow > 0.0 {
+            // Fresh snow sends the light back up.
+            ground = ground.lerp(Vec3::new(0.86, 0.92, 1.0) * bright * 0.8, weather.snow.sqrt() * 0.7);
+        }
+        let closed = weather.rain.max(weather.snow).max(weather.fog * 0.8).max(weather.dust * 0.7).max(weather.storm);
+        sky.clouds += (1.0 - sky.clouds).max(0.0) * closed.clamp(0.0, 1.0).powf(0.35);
+        let color = |color: Vec3| Color::linear_rgb(color.x, color.y, color.z);
+        (sky.top, sky.horizon, sky.ground, sky.sun) = (color(top), color(horizon), color(ground), color(sun));
+        sky
+    }
+}
+
+/// What the air is like right now: `DexSky` with `DexWeather` in it, and what that does to
+/// the ground. Made anew every frame by the host.
+#[derive(Resource, Clone)]
+pub struct DexAir {
+    pub sky: DexSky,
+    /// The weather on its way to what `DexWeather` asks for.
+    pub weather: DexWeather,
+    pub wind: Vec2,
+    /// How wet the ground is and how much snow lies on it, 0 to 1.
+    pub wet: f32,
+    pub snow: f32,
+    /// Half the size of the play area; the hills begin beyond it. 0 = there is no ground.
+    pub land: f32,
+    /// Which hills: every map has its own.
+    pub hills: f32,
+    /// "" = open sky, "indoors" or "under water".
+    pub around: &'static str,
+    /// The name of the map, "" when the ground belongs to none.
+    pub map: &'static str,
+    /// Colour (linear) and kind of the ground: "snow", "sand", "grass"...
+    pub tone: Vec3,
+    pub kind: &'static str,
+    /// Lightning, 0 to 1.
+    pub flash: f32,
+    /// True: change at once instead of slowly.
+    pub at_once: bool,
+}
+
+impl Default for DexAir {
+    fn default() -> Self {
+        DexAir {
+            sky: DexSky::default(), weather: DexWeather::clear(), wind: Vec2::ZERO, wet: 0.0, snow: 0.0,
+            land: 0.0, hills: 0.0, around: "", map: "", tone: Vec3::new(0.15, 0.14, 0.10), kind: "", flash: 0.0, at_once: true,
+        }
+    }
+}
+
+impl DexAir {
+    /// Light from above, from the side and from the ground. A red sky does not dye the
+    /// shadows red: they stay cool, and the warm light of the sun shows. And a night lets
+    /// one see what one plays with.
+    fn around(&self) -> [Color; 3] {
+        let cool = |color: Color| {
+            let (now, grey) = (color.to_srgba(), color.to_srgba().luminance());
+            let warm = ((now.red - now.blue) * 2.2).clamp(0.0, 0.75);
+            let cold = if grey < 0.3 { 0.45 } else { 0.0 };
+            let blue = if grey < 0.3 { Color::srgb(grey * 0.72, grey * 0.96, grey * 1.45) } else { Color::srgb(grey * 0.92, grey * 0.97, grey * 1.14) };
+            let color = color.mix(&blue, warm.max(cold)).to_srgba();
+            //[plain]
+            let lift = (0.30 / grey.max(0.02)).max(1.0).powf(0.6);
+            //[real]
+            let lift = (0.36 / grey.max(0.02)).max(1.0).powf(0.75);
+            //[end]
+            Color::srgb(color.red * lift, color.green * lift, color.blue * lift)
+        };
+        let sky = &self.sky;
+        if self.around == "indoors" && sky.sun_lux > 2_000.0 {
+            // A lit room: its light comes back from walls and floor, not from the black behind them.
+            return [Color::srgb(0.62, 0.62, 0.64), Color::srgb(0.56, 0.55, 0.54), sky.ground];
+        }
+        let all = [cool(sky.top.mix(&sky.horizon, 0.75)), cool(sky.horizon), cool(sky.ground)];
+        //[plain]
+        let pale = 0.55 * self.pale_night();
+        let all = all.map(|color| color.mix(&Color::srgb_from_array([color.to_srgba().luminance(); 3]), pale));
+        //[end]
+        all
+    }
+
+    //[plain]
+    /// Clouds take light from the sun and send it down from everywhere: the shade under them is soft.
+    fn cloudy(&self) -> f32 {
+        (1.0 + CLOUDS * ((self.sky.clouds - 0.60) / 0.35).clamp(0.0, 1.0)) * (1.0 - 0.30 * self.pale_night())
+    }
+
+    /// 0 to 1: a night over snow or pale sand. The same moon that shows a dark meadow makes such a land one blue lamp;
+    /// there it has to be weaker and nearly white.
+    fn pale_night(&self) -> f32 {
+        if !self.around.is_empty() {
+            return 0.0;
+        }
+        let white = if self.is_snowy() { 1.0 } else { ((self.tone.max_element() - 0.25) / 0.35).clamp(self.snow.clamp(0.0, 1.0), 1.0) };
+        white * ((self.sky.darkness() - 0.6) / 0.3).clamp(0.0, 1.0)
+    }
+
+    //[end]
+    /// The light from all sides, for things with shaders of their own.
+    pub fn light(&self) -> FxLight {
+        let linear = |color: Color| Vec3::from(color.to_linear().to_f32_array_no_alpha());
+        //[plain]
+        let more = AMBIENT * self.cloudy() * (1.0 + self.flash * 3.0);
+        //[real]
+        let more = AMBIENT * real::around() * (1.0 + self.flash * 3.0) * real::moonlit(self);
+        //[end]
+        let [above, _, below] = self.around();
+        FxLight {
+            above: (linear(above) * more).extend(1.0),
+            below: (linear(below) * more).extend(1.0),
+            more: Vec4::ZERO,
+        }
+    }
+
+    pub fn is_snowy(&self) -> bool {
+        self.snow > 0.45 || self.kind == "snow" || self.kind == "ice"
+    }
+
+    /// Colour (linear) of what flies up when something hits the ground.
+    pub fn dust(&self) -> Vec3 {
+        if self.is_snowy() {
+            return Vec3::new(0.84, 0.89, 0.96);
+        }
+        let grey = self.tone.max_element() * Vec3::new(1.0, 0.90, 0.74);
+        let dry = self.tone.lerp(grey, 0.6) * 1.5 + Vec3::splat(0.06);
+        dry.min(Vec3::splat(0.85)) * (1.0 - self.wet * 0.45)
+    }
+
+    /// The same behind a vehicle, and how thick it is.
+    pub fn raised(&self) -> (Vec3, f32) {
+        if self.is_snowy() {
+            return (self.dust(), 0.55);
+        }
+        if self.wet > 0.35 {
+            return (Vec3::new(0.55, 0.61, 0.66), 0.30);
+        }
+        let hard = ["concrete", "asphalt", "stone", "road", "metal", "floor", "tile", "ice"];
+        let solid = match self.kind {
+            "sand" | "desert" | "dirt" | "mud" | "gravel" | "ash" => 0.75,
+            "grass" | "forest" | "moss" => 0.45,
+            kind if hard.contains(&kind) => 0.35,
+            _ => 0.55,
+        };
+        (self.dust(), solid)
+    }
+}
+
+impl Default for DexSky {
+    fn default() -> Self {
+        DexSky::day()
+    }
+}
+
+/// The light of the current sky, shared by all cameras.
+#[derive(Resource, Default)]
+struct SkyLight(Option<EnvironmentMapLight>);
+
+pub fn plugin(app: &mut App) {
+    //[real]
+    steady::plugin(app);
+    //[end]
+    card::plugin(app);
+    app.add_plugins(MaterialPlugin::<SkyMaterial>::default())
+        .init_resource::<DexSky>()
+        .init_resource::<DexAir>()
+        .init_resource::<SkyLight>()
+        .insert_resource(DirectionalLightShadowMap { size: 4096 })
+        .add_observer(dress_camera)
+        .add_systems(PreStartup, (spawn_light_and_camera, spawn_sky.run_if(host_paints)))
+        .add_message::<SmallerPictures>()
+        // In the frame in which they came and before the graphics card hears of them.
+        //[plain]
+        .add_systems(Last, add_mipmaps)
+        //[real]
+        .init_resource::<real::SamePictures>()
+        .add_systems(Last, (add_mipmaps, real::share_pictures::<StandardMaterial>).chain())
+        //[end]
+        .add_systems(PreUpdate, renew::<StandardMaterial>)
+        //[real]
+        // After the ocean has taken its camera, which it does as late as in `PostUpdate`.
+        .add_systems(Last, real::one_smoothing)
+        //[end]
+        .add_systems(PostUpdate, (follow_own_sun.run_if(resource_exists::<DexOwnSky>), mix_air,
+                                  (paint_sky, fit_fog, fit_shadows).chain().run_if(host_paints)).chain()
+            .before(TransformSystems::Propagate));
+}
+
+fn host_paints(own: Option<Res<DexOwnSky>>) -> bool {
+    own.is_none()
+}
+
+fn spawn_light_and_camera(mut commands: Commands, own: Option<Res<DexOwnSky>>) {
+    if own.is_none() {
+        commands.spawn((
+            DexSun,
+            //[plain]
+            DirectionalLight { shadow_maps_enabled: true, ..default() },
+            //[real]
+            DirectionalLight { shadow_maps_enabled: true, contact_shadows_enabled: true, ..default() },
+            //[end]
+            cascades(200.0, 200.0),
+            Transform::default(),
+        ));
+    }
+    commands.spawn((
+        DexCamera,
+        Camera3d::default(),
+        Transform::from_xyz(0.0, 12.0, 16.0).looking_at(Vec3::new(0.0, 0.5, -2.0), Vec3::Y),
+    ));
+}
+
+/// What `DexSky` says under the sun of a system that paints its own sky.
+fn sky_under(to_sun: Vec3) -> DexSky {
+    let part = |from: f32, to: f32| ((from - to_sun.y) / (from - to)).clamp(0.0, 1.0);
+    let mut sky = DexSky::day().towards(&DexSky::sunset(), part(0.40, 0.12)).towards(&DexSky::night(), part(0.06, -0.12));
+    if to_sun.y > 0.0 {
+        sky.sun_direction = to_sun;
+    }
+    sky
+}
+
+/// Lamps, effects and films go by `DexSky`, also where something else paints the sky.
+fn follow_own_sun(suns: Query<(&DirectionalLight, &Transform)>, mut sky: ResMut<DexSky>, mut last: Local<Option<(Vec3, Vec3)>>) {
+    let Some((_, place)) = suns.iter().max_by(|a, b| a.0.illuminance.total_cmp(&b.0.illuminance)) else { return };
+    let to_sun = Vec3::from(place.back());
+    // About two degrees. And a map that set the sky by its words does not keep it.
+    if last.is_some_and(|(sun, set)| sun.dot(to_sun) > 0.9994 && set == sky.sun_direction) {
+        return;
+    }
+    *sky = sky_under(to_sun);
+    *last = Some((to_sun, sky.sun_direction));
+}
+
+/// Every 3D camera gets the look, whoever spawns it. What it already has stays.
+fn dress_camera(
+    added: On<Add<Camera3d>>,
+    mut commands: Commands,
+    air: Res<DexAir>,
+    light: Res<SkyLight>,
+    own: Option<Res<DexOwnSky>>,
+    tones: Query<&Tonemapping>,
+    //[real]
+    targets: Query<&bevy::camera::RenderTarget>,
+    images: Res<Assets<Image>>,
+    //[end]
+) {
+    if own.is_some() {
+        return;
+    }
+    let mut camera = commands.entity(added.entity);
+    if tones.get(added.entity).is_ok_and(|tone| *tone == Tonemapping::default()) {
+        //[plain]
+        camera.insert(Tonemapping::KhronosPbrNeutral);
+        //[real]
+        real::dress(&mut camera, real::shows_all(targets.get(added.entity).ok(), &images));
+        //[end]
+    }
+    camera.insert_if_new((Bloom { intensity: 0.08, ..Bloom::NATURAL }, fog(&air, 0.0)));
+    if let Some(light) = &light.0 {
+        camera.insert_if_new(light.clone());
+    }
+}
+
+/// Fog hides things by their distance from the camera. For a camera high above a battlefield
+/// the ground itself is far away, so the fog of rain, snow and dust steps back.
+fn fog(air: &DexAir, height: f32) -> DistanceFog {
+    let sky = &air.sky;
+    let start = sky.fog_start.max(height * 1.15);
+    DistanceFog {
+        color: sky.horizon,
+        directional_light_color: sky.sun.with_alpha(0.25 * (sky.sun_lux / 5_000.0).min(1.0)),
+        directional_light_exponent: 24.0,
+        falloff: FogFalloff::Linear { start, end: sky.fog_end.max(start + 40.0 + height * 2.6) },
+    }
+}
+
+fn fit_fog(
+    air: Res<DexAir>,
+    mut cameras: Query<(&GlobalTransform, &mut DistanceFog), With<Camera3d>>,
+) {
+    for (place, mut old) in &mut cameras {
+        let new = fog(&air, place.translation().y.max(0.0));
+        let (FogFalloff::Linear { start, end }, FogFalloff::Linear { start: from, end: to }) =
+            (&new.falloff, &old.falloff) else { continue; };
+        if (start - from).abs() + (end - to).abs() > 0.5 || old.color != new.color {
+            *old = new;
+        }
+    }
+}
+
+/// `crisp`: how far the finest shadows are made for; `reach`: how far there are any.
+fn cascades(crisp: f32, reach: f32) -> CascadeShadowConfig {
+    CascadeShadowConfigBuilder {
+        num_cascades: 3,
+        minimum_distance: 0.5,
+        //[plain]
+        maximum_distance: reach,
+        //[real]
+        maximum_distance: reach * 1.15,
+        //[end]
+        first_cascade_far_bound: crisp * 0.16,
+        overlap_proportion: 0.2,
+    }
+    .build()
+}
+
+/// How far there are shadows at least: over the whole play area, unless it is very large.
+fn reach_on(land: f32) -> f32 {
+    (land * 2.0).clamp(80.0, 240.0)
+}
+
+/// Shadows are as crisp as the camera's height asks for: fine for a camera behind a soldier, wide
+/// for one high above a battlefield. Steps keep them from crawling. What has a shadow keeps it when
+/// the camera comes down: seen in the distance, a tree that loses it at once is a fault.
+fn fit_shadows(
+    air: Res<DexAir>,
+    cameras: Query<(&Camera, &Transform), With<Camera3d>>,
+    mut suns: Query<&mut CascadeShadowConfig, With<DexSun>>,
+    mut current: Local<(i32, f32, f32)>,
+) {
+    let height = cameras.iter()
+        .filter(|(camera, _)| camera.is_active)
+        .map(|(_, place)| place.translation.y)
+        .fold(0.0, f32::max);
+    let step = ((height * 5.0).clamp(80.0, 400.0) / 80.0).log(1.35).round() as i32 + 1;
+    let crisp = 80.0 * 1.35f32.powi(step - 1);
+    let (_, before, land) = *current;
+    let reach = crisp.max(reach_on(air.land)).max(if land == air.land { before } else { 0.0 });
+    if (step, reach, air.land) != *current {
+        *current = (step, reach, air.land);
+        for mut sun in &mut suns {
+            *sun = cascades(crisp, reach);
+        }
+    }
+}
+
+/// Light and weather come and go slowly; the ground gets wet or white and dries again.
+fn mix_air(
+    time: Res<Time>,
+    sky: Res<DexSky>,
+    wanted: Res<DexWeather>,
+    mut air: ResMut<DexAir>,
+    mut settled: Local<bool>,
+    mut before: Local<&'static str>,
+    // The light on its way to what `DexSky` asks for, and for how long already.
+    mut light: Local<(Option<DexSky>, f32)>,
+) {
+    let delta = time.delta_secs();
+    // Before the curtain lifts everything is as if it had been so for an hour.
+    let at_once = air.at_once || time.elapsed_secs() < 0.5 || *before != air.around;
+    *before = air.around;
+    if *settled && !at_once && !sky.is_changed() && !wanted.is_changed() {
+        return;
+    }
+    let part = if at_once { 1.0 } else { 1.0 - (-delta / 1.6).exp() };
+    // Neither rain nor snow falls under a roof or under water, whatever the game asks for.
+    let (sky_changed, still) = (sky.is_changed(), DexWeather::still());
+    let wanted = if air.around.is_empty() { &*wanted } else { &still };
+    let sky = match air.around {
+        "indoors" => sky.inside(),
+        "under water" => sky.under_water(),
+        _ => sky.clone(),
+    };
+    let weather = air.weather.towards(wanted, part);
+    let next = |now: f32, goal: f32, up: f32, down: f32| {
+        if at_once {
+            goal
+        } else if goal > now {
+            (now + delta / up).min(goal)
+        } else {
+            (now - delta / down).max(goal)
+        }
+    };
+    let soaked = wanted.wet.max(wanted.rain.sqrt()).clamp(0.0, 1.0);
+    let covered = if wanted.snow > 0.0 { 0.35 + 0.65 * wanted.snow.clamp(0.0, 1.0) } else { 0.0 };
+    let (wet, snow) = (next(air.wet, soaked, 14.0, 60.0), next(air.snow, covered, 35.0, 45.0));
+    if sky_changed {
+        light.1 = 0.0;
+    }
+    light.1 += delta;
+    let arrived = at_once || light.1 > LIGHT_SECONDS * 7.0;
+    let now = match &light.0 {
+        Some(now) if !arrived => now.towards(&sky, 1.0 - (-delta / LIGHT_SECONDS).exp()),
+        _ => sky,
+    };
+    *settled = weather == *wanted && wet == soaked && snow == covered && arrived;
+    let air = &mut *air;
+    air.sky = now.in_weather(&weather);
+    light.0 = Some(now);
+    air.wind = weather.wind;
+    (air.weather, air.wet, air.snow, air.at_once) = (weather, wet, snow, false);
+}
+
+/// Applies the air to the sun, the sky and all cameras whenever it changes.
+fn paint_sky(
+    mut commands: Commands,
+    air: Res<DexAir>,
+    mut images: ResMut<Assets<Image>>,
+    mut light: ResMut<SkyLight>,
+    mut materials: ResMut<Assets<SkyMaterial>>,
+    mut suns: Query<(&mut DirectionalLight, &mut Transform), With<DexSun>>,
+    cameras: Query<(Entity, Has<Skybox>), With<Camera3d>>,
+    domes: Query<(Entity, &MeshMaterial3d<SkyMaterial>)>,
+) {
+    if !air.is_changed() {
+        return;
+    }
+    let (sky, [above, beside, below]) = (&air.sky, air.around());
+    //[plain]
+    let mut shine = EnvironmentMapLight {
+        intensity: AMBIENT * air.cloudy() * (1.0 + air.flash * 3.0) / Exposure::default().exposure(),
+        ..EnvironmentMapLight::hemispherical_gradient(&mut images, above, beside, below)
+    };
+    // One picture for good. A new one every frame would never reach the graphics card in time,
+    // and all shadows were black as long as light or weather changed.
+    if let Some(old) = &light.0 {
+        if let Some(picture) = images.remove(&shine.diffuse_map) {
+            if images.insert(&old.diffuse_map, picture).is_ok() {
+                (shine.diffuse_map, shine.specular_map) = (old.diffuse_map.clone(), old.specular_map.clone());
+            }
+        }
+    }
+    //[real]
+    let _ = (above, beside, below);
+    let shine = real::shine(&mut images, &air, light.0.as_ref());
+    //[end]
+    for (mut light, mut place) in &mut suns {
+        light.color = sky.sun;
+        //[plain]
+        let pale = air.pale_night();
+        light.color = sky.sun.mix(&Color::srgb(0.88, 0.92, 1.0), 0.75 * pale);
+        light.illuminance = sky.sun_lux * (1.0 - 0.35 * pale);
+        //[real]
+        light.illuminance = real::sun_lux(sky.sun_lux) * real::moonlit(&air);
+        light.color = real::sun_color(sky.sun, sky.sun_direction, real::night(sky));
+        //[end]
+        *place = Transform::from_translation(sky.sun_direction.normalize_or(Vec3::Y) * 100.0)
+            .looking_at(Vec3::ZERO, Vec3::Y);
+    }
+    // A game that paints its own sky box keeps it.
+    let own = cameras.iter().any(|(_, own)| own);
+    for (dome, material) in &domes {
+        commands.entity(dome).insert(if own { Visibility::Hidden } else { Visibility::Inherited });
+        if let Some(mut material) = materials.get_mut(&material.0) {
+            material.sky = SkyValues::of(&air);
+            //[real]
+            material.photo = real::Photo::of(&material.sky);
+            //[end]
+        }
+    }
+    for (camera, _) in &cameras {
+        commands.entity(camera).insert(shine.clone());
+    }
+    light.0 = Some(shine);
+}
+
+/// The sky as a shader: horizon to zenith, drifting clouds with a lit side, the sun or the
+/// moon, and stars at night.
+#[derive(Asset, TypePath, AsBindGroup, Clone)]
+struct SkyMaterial {
+    #[uniform(0)]
+    sky: SkyValues,
+    //[real]
+    #[texture(1, dimension = "2d_array")]
+    #[sampler(2)]
+    pictures: Handle<Image>,
+    #[uniform(3)]
+    photo: real::Photo,
+    //[end]
+}
+
+#[derive(ShaderType, Clone, Copy, Default)]
+struct SkyValues {
+    /// Colour at the zenith, w = how many clouds.
+    top: Vec4,
+    /// Colour at the horizon, w = lightning.
+    horizon: Vec4,
+    /// Colour of the sun, w = its strength.
+    sun: Vec4,
+    /// Towards the sun, w = 1 at night.
+    way: Vec4,
+    /// x and z, then how thick the air is; w = 1 when there is no sky here.
+    wind: Vec4,
+}
+
+impl SkyValues {
+    fn of(air: &DexAir) -> Self {
+        let linear = |color: Color, more: f32| {
+            Vec3::from(color.to_linear().to_f32_array_no_alpha()).extend(more)
+        };
+        let sky = &air.sky;
+        let bright = linear(sky.horizon, 0.0).truncate().max_element();
+        SkyValues {
+            top: linear(sky.top, sky.clouds.clamp(0.0, 1.0)),
+            horizon: linear(sky.horizon, air.flash),
+            sun: linear(sky.sun, (sky.sun_lux / 6_000.0).clamp(0.03, 1.0)),
+            way: sky.sun_direction.normalize_or(Vec3::Y).extend(1.0 - (bright / 0.23).clamp(0.0, 1.0)),
+            wind: Vec4::new(air.wind.x, air.wind.y, ((650.0 - sky.fog_end) / 350.0).clamp(0.0, 1.0),
+                            if air.around.is_empty() { 0.0 } else { 1.0 }),
+        }
+    }
+}
+
+const SKY_SHADER: Handle<Shader> = bevy::asset::uuid_handle!("5be3a1a2-6f64-4c8e-9d0e-3e0c0f6a7102");
+
+impl Material for SkyMaterial {
+    fn vertex_shader() -> ShaderRef {
+        SKY_SHADER.into()
+    }
+
+    fn fragment_shader() -> ShaderRef {
+        SKY_SHADER.into()
+    }
+
+    fn enable_prepass() -> bool {
+        false
+    }
+
+    fn enable_shadows() -> bool {
+        false
+    }
+
+    fn specialize(_: &MaterialPipeline, descriptor: &mut RenderPipelineDescriptor,
+                  layout: &MeshVertexBufferLayoutRef, _: MaterialPipelineKey<Self>)
+                  -> Result<(), SpecializedMeshPipelineError> {
+        descriptor.vertex.buffers =
+            vec![layout.0.get_layout(&[Mesh::ATTRIBUTE_POSITION.at_shader_location(0)])?];
+        descriptor.primitive.cull_mode = None;
+        if let Some(depth) = &mut descriptor.depth_stencil {
+            depth.depth_write_enabled = Some(false);
+        }
+        Ok(())
+    }
+}
+
+/// Noise for all shaders of the host; it goes to the end of each.
+pub const NOISE_WESL: &str = r#"
+fn dice(cell: vec2<f32>) -> f32 {
+    var mixed = fract(vec3(cell.x, cell.y, cell.x) * vec3(0.1031, 0.1030, 0.0973));
+    mixed += dot(mixed, mixed.yzx + 33.33);
+    return fract((mixed.x + mixed.y) * mixed.z);
+}
+
+/// Smooth spots, 0 to 1.
+fn noise(at: vec2<f32>) -> f32 {
+    let cell = floor(at);
+    let part = fract(at);
+    let soft = part * part * (3.0 - 2.0 * part);
+    return mix(mix(dice(cell), dice(cell + vec2(1.0, 0.0)), soft.x),
+               mix(dice(cell + vec2(0.0, 1.0)), dice(cell + vec2(1.0, 1.0)), soft.x), soft.y);
+}
+
+fn layered(at: vec2<f32>, layers: i32) -> f32 {
+    var place = at;
+    var sum = 0.0;
+    var weight = 0.5;
+    var whole = 0.0;
+    for (var layer = 0; layer < layers; layer += 1) {
+        sum += noise(place) * weight;
+        whole += weight;
+        weight *= 0.5;
+        place = vec2(place.x * 1.62 + place.y * 1.18, place.y * 1.62 - place.x * 1.18) + 17.3;
+    }
+    return sum / whole;
+}
+"#;
+
+const SKY_WESL: &str = r#"
+import bevy_pbr::render::mesh_view_bindings::{view, globals};
+
+struct Sky { top: vec4<f32>, horizon: vec4<f32>, sun: vec4<f32>, way: vec4<f32>, wind: vec4<f32> }
+
+@group(constants::MATERIAL_BIND_GROUP) @binding(0) var<uniform> sky: Sky;
+
+struct Passed {
+    @builtin(position) position: vec4<f32>,
+    @location(0) ray: vec3<f32>,
+}
+
+@vertex
+fn vertex(@location(0) corner: vec3<f32>) -> Passed {
+    // One triangle over the whole picture, behind everything.
+    var out: Passed;
+    out.position = vec4(corner.xy, 0.0, 1.0);
+    let near = view.world_from_clip * vec4(corner.xy, 1.0, 1.0);
+    out.ray = near.xyz / near.w - view.world_position;
+    return out;
+}
+
+@fragment
+fn fragment(in: Passed) -> @location(0) vec4<f32> {
+    let look = normalize(in.ray);
+    let up = max(look.y, 0.0);
+    let night = sky.way.w;
+    let strength = sky.sun.w;
+    let towards = max(dot(look, sky.way.xyz), 0.0);
+    var color = mix(sky.horizon.rgb, sky.top.rgb, min(pow(up, 0.55), 1.0));
+    if sky.wind.w > 0.5 {
+        return vec4(color, 1.0);
+    }
+    if night > 0.01 && up > 0.0 {
+        let cells = look * 110.0;
+        let cell = floor(cells);
+        let chance = dice(cell.xy + cell.z * 57.0);
+        let spot = 1.0 - smoothstep(0.05, 0.42, length(fract(cells) - 0.5));
+        let twinkle = 0.7 + 0.3 * sin(globals.time * (2.0 + chance * 3.0) + chance * 900.0);
+        color += vec3(0.75, 0.85, 1.0) * step(0.985, chance) * spot * twinkle * night
+            * smoothstep(0.02, 0.30, up) * (0.4 + fract(chance * 917.0) * 1.5);
+    }
+    // The sun, or the moon with its face.
+    var disc = sky.sun.rgb * strength * pow(towards, 700.0) * 9.0;
+    let round = smoothstep(0.99935, 0.99952, towards);
+    let face = 0.62 + 0.50 * layered(look.xy * 85.0, 3);
+    disc = mix(disc, vec3(0.93, 0.96, 1.0) * round * face * 1.5 + sky.sun.rgb * pow(towards, 900.0) * 0.16, night);
+    var cloud = 0.0;
+    if up > 0.015 && sky.top.w > 0.0 {
+        let reach = 1.0 / (up + 0.12);
+        let drift = -sky.wind.xy * globals.time * 0.0035;
+        let at = look.xz * reach * 1.6 + drift;
+        let cover = layered(at, 5);
+        let edge = 0.80 - sky.top.w * 0.55;
+        cloud = clamp((cover - edge) / 0.22, 0.0, 1.0) * clamp(up / 0.16, 0.0, 1.0);
+        // The side towards the sun is bright, the belly is dark.
+        let beside = layered(at + normalize(sky.way.xz + vec2(0.001, 0.0)) * 0.22, 3);
+        let lit = clamp(0.62 + (cover - beside) * 2.4 - cloud * 0.22, 0.0, 1.0);
+        let most = max(sky.horizon.r, max(sky.horizon.g, sky.horizon.b));
+        let bright = mix(mix(sky.horizon.rgb, sky.sun.rgb * strength, 0.55 - 0.45 * night), vec3(most), 0.35);
+        let dark = mix(sky.top.rgb, sky.horizon.rgb, 0.55) * 0.74;
+        color = mix(color, mix(dark, bright, lit), cloud * 0.86);
+        color += bright * cloud * pow(towards, 12.0) * strength * 0.5 * (1.0 - night);
+    }
+    // Thick air hides the clouds low in the sky. It stays a little brighter than the fog, so
+    // that hills and houses stand before it as shadows.
+    let veil = sky.wind.z * (1.0 - smoothstep(0.12, 0.60, up));
+    color = mix(color, sky.horizon.rgb * 1.13, veil);
+    color += disc * (1.0 - max(cloud, veil) * 0.93);
+    color += sky.sun.rgb * strength * pow(towards, 28.0) * 0.22;
+    color += vec3(0.75, 0.82, 1.0) * sky.horizon.w * (0.35 + cloud * 1.1);
+    return vec4(color, 1.0);
+}
+"#;
+
+fn spawn_sky(
+    mut commands: Commands,
+    //[real]
+    server: Res<AssetServer>,
+    mut assets: ResMut<crate::actors::DexAssets>,
+    //[end]
+    mut shaders: ResMut<Assets<Shader>>,
+    mut meshes: ResMut<Assets<Mesh>>,
+    mut materials: ResMut<Assets<SkyMaterial>>,
+) {
+    //[plain]
+    let source = format!("{SKY_WESL}{NOISE_WESL}");
+    //[real]
+    let source = format!("{}{NOISE_WESL}", real::SKY_WESL);
+    let pictures = real::picture(&server);
+    assets.wait_for(pictures.clone().untyped());
+    //[end]
+    let _ = shaders.insert(SKY_SHADER.id(), Shader::from_wesl(source, "embedded://dex/sky.wesl"));
+    let triangle = Mesh::new(PrimitiveTopology::TriangleList, RenderAssetUsages::default())
+        .with_inserted_attribute(Mesh::ATTRIBUTE_POSITION,
+                                 vec![[-1.0, -1.0, 0.0], [3.0, -1.0, 0.0], [-1.0, 3.0, 0.0]])
+        .with_inserted_indices(Indices::U32(vec![0, 1, 2]));
+    commands.spawn((
+        Mesh3d(meshes.add(triangle)),
+        //[plain]
+        MeshMaterial3d(materials.add(SkyMaterial { sky: SkyValues::of(&DexAir::default()) })),
+        //[real]
+        MeshMaterial3d(materials.add(SkyMaterial {
+            sky: SkyValues::of(&DexAir::default()), pictures, photo: real::Photo::default(),
+        })),
+        //[end]
+        NoFrustumCulling, NotShadowCaster, NotShadowReceiver,
+    ));
+}
+
+/// Pictures from disk got their smaller copies.
+#[derive(Message)]
+pub struct SmallerPictures;
+
+/// Pictures from disk have one size only, which flickers at a distance. Add the smaller ones.
+fn add_mipmaps(mut events: MessageReader<AssetEvent<Image>>, mut images: ResMut<Assets<Image>>,
+               //[plain]
+               mut news: MessageWriter<SmallerPictures>, server: Res<AssetServer>) {
+               //[real]
+               server: Res<AssetServer>, mut same: ResMut<real::SamePictures>,
+               surfaces: Res<Assets<StandardMaterial>>, how: Res<card::Pictures>) {
+               //[end]
+    let fresh: Vec<_> = events.read()
+        .filter_map(|event| match event {
+            AssetEvent::Added { id } => Some((*id, server.get_path(*id)?.label().is_some())),
+            _ => None,
+        })
+        .collect();
+    //[plain]
+    for (id, inside) in fresh {
+        if images.get(id).is_some_and(can_shrink) {
+            // Nobody is told of the change: a second time on the card would be a second place there.
+            if let Some(image) = images.get_mut_untracked(id) {
+                // A picture inside a model file is a leaf when it has holes.
+                shrink(image, inside);
+                if inside {
+                    fit(image, crate::places::WIDEST);
+                }
+                // The graphics card has its copy; a second one in memory helps nobody.
+                image.asset_usage = RenderAssetUsages::RENDER_WORLD;
+                news.write(SmallerPictures);
+            }
+        }
+    }
+    //[real]
+    if !fresh.is_empty() {
+        card::sent();
+        real::make_smaller(&fresh, &mut images, &mut same, &server, &surfaces, *how);
+    }
+    //[end]
+}
+
+/// A surface that was ready a frame earlier still holds its picture without smaller copies, and
+/// which ones were is luck. So the graphics card gets all surfaces of a kind again. And once more
+/// a frame later: Bevy prepares pictures and surfaces in any order, so a surface may be done
+/// before the picture it waits for.
+pub fn renew<Surface: Asset>(mut news: MessageReader<SmallerPictures>, mut surfaces: ResMut<Assets<Surface>>,
+                             mut again: Local<bool>) {
+    let fresh = news.read().count() > 0;
+    if fresh || *again {
+        surfaces.iter_mut().for_each(drop);
+    }
+    *again = fresh;
+}
+
+fn can_shrink(image: &Image) -> bool {
+    let picture = &image.texture_descriptor;
+    let size = picture.size;
+    matches!(picture.format, TextureFormat::Rgba8UnormSrgb | TextureFormat::Rgba8Unorm)
+        && picture.dimension == TextureDimension::D2
+        && picture.mip_level_count == 1
+        && image.data.as_ref().is_some_and(|data| {
+            data.len() == (size.width * size.height * size.depth_or_array_layers * 4) as usize
+        })
+}
+
+/// Gives every layer of a picture its ever smaller copies.
+fn shrink(image: &mut Image, leaves: bool) {
+    let size = image.texture_descriptor.size;
+//[plain]
+    let Some(data) = image.data.take() else { return; };
+//[real]
+    let Some(mut data) = image.data.take() else { return; };
+    let holes = leaves && fill_holes(&mut data);
+//[end]
+    let mut whole = Vec::with_capacity(data.len() * 4 / 3 + 16);
+    let mut levels = 1;
+    for layer in data.chunks_exact((size.width * size.height * 4) as usize) {
+        let start = whole.len();
+//[plain]
+        levels = append_smaller(&mut whole, layer, size.width as usize, size.height as usize);
+//[real]
+        levels = append_smaller(&mut whole, layer, size.width as usize, size.height as usize, holes);
+//[end]
+        if leaves {
+            keep_cover(&mut whole[start..], size.width as usize, size.height as usize);
+        }
+    }
+    image.data = Some(whole);
+    image.texture_descriptor.mip_level_count = levels;
+}
+
+/// Takes the largest copies of a picture away until it is no wider than that.
+pub fn fit(image: &mut Image, most: u32) {
+    let picture = &mut image.texture_descriptor;
+    let Some(data) = &mut image.data else { return; };
+    while picture.size.width.max(picture.size.height) > most && picture.mip_level_count > 1 {
+        let first = (picture.size.width * picture.size.height * 4) as usize;
+        let layer = data.len() / picture.size.depth_or_array_layers.max(1) as usize;
+        *data = data.chunks_exact(layer).flat_map(|layer| layer[first..].iter().copied()).collect();
+        picture.size.width = (picture.size.width / 2).max(1);
+        picture.size.height = (picture.size.height / 2).max(1);
+        picture.mip_level_count -= 1;
+    }
+}
+
+/// Averaged leaves become thinner and thinner, and a wood far away would be bare. Every smaller
+/// copy gets as many solid pixels as the first one has.
+fn keep_cover(levels: &mut [u8], mut width: usize, mut height: usize) {
+    let mut start = width * height * 4;
+    let solid = levels[..start].chunks_exact(4).filter(|pixel| pixel[3] >= 128).count();
+    let part = solid as f32 / (width * height) as f32;
+    if !(0.01..0.99).contains(&part) {
+        return;
+    }
+    while width > 4 && height > 4 {
+        (width, height) = (width / 2, height / 2);
+        let size = width * height * 4;
+        let level = &mut levels[start..start + size];
+        let mut found = [0usize; 256];
+        level.chunks_exact(4).for_each(|pixel| found[pixel[3] as usize] += 1);
+        let wanted = (part * (width * height) as f32).round() as usize;
+        let mut count = 0;
+        let edge = (1..256).rev().find(|value| { count += found[*value]; count >= wanted }).unwrap_or(1);
+        for pixel in level.chunks_exact_mut(4) {
+            pixel[3] = (pixel[3] as u32 * 128 / edge as u32).min(255) as u8;
+        }
+        start += size;
+    }
+}
+
+//[real]
+/// What cannot be seen between leaves is mostly black in a picture, and from afar, where many of its
+/// points become one, a dry bush was a heap of black dots and a wood a dark hole. The holes get the
+/// colour that the leaves have on the whole. True when there are any.
+fn fill_holes(data: &mut [u8]) -> bool {
+    let (mut sum, mut solid, mut holes) = ([0u64; 3], 0u64, false);
+    for pixel in data.chunks_exact(4) {
+        if pixel[3] >= 128 {
+            (0..3).for_each(|channel| sum[channel] += pixel[channel] as u64);
+            solid += 1;
+        } else {
+            holes |= pixel[3] < 16;
+        }
+    }
+    if !holes || solid == 0 {
+        return false;
+    }
+    let color = sum.map(|sum| (sum / solid) as u8);
+    data.chunks_exact_mut(4).filter(|pixel| pixel[3] < 16).for_each(|pixel| pixel[..3].copy_from_slice(&color));
+    true
+}
+
+//[end]
+/// One layer and its smaller copies, each the average of the one before.
+//[plain]
+fn append_smaller(whole: &mut Vec<u8>, layer: &[u8], mut width: usize, mut height: usize) -> u32 {
+//[real]
+/// With holes the colour comes from what is solid, not from what is seen through.
+fn append_smaller(whole: &mut Vec<u8>, layer: &[u8], mut width: usize, mut height: usize, holes: bool) -> u32 {
+//[end]
+    let mut start = whole.len();
+    whole.extend_from_slice(layer);
+    let mut levels = 1;
+    while width > 1 || height > 1 {
+        let (next_width, next_height) = ((width / 2).max(1), (height / 2).max(1));
+        let mut level = Vec::with_capacity(next_width * next_height * 4);
+        let source = &whole[start..];
+        for y in 0..next_height {
+            let rows = [(y * 2).min(height - 1), (y * 2 + 1).min(height - 1)];
+            for x in 0..next_width {
+                let columns = [(x * 2).min(width - 1), (x * 2 + 1).min(width - 1)];
+                let corners = [(rows[0], columns[0]), (rows[0], columns[1]),
+                               (rows[1], columns[0]), (rows[1], columns[1])]
+                    .map(|(row, column)| (row * width + column) * 4);
+//[real]
+                if holes {
+                    let solid = corners.map(|at| source[at + 3] as u32 + 1);
+                    let all: u32 = solid.iter().sum();
+                    for channel in 0..3 {
+                        let sum: u32 = corners.iter().zip(solid).map(|(at, solid)| source[at + channel] as u32 * solid).sum();
+                        level.push((sum / all) as u8);
+                    }
+                    level.push(((all - 4) / 4) as u8);
+                    continue;
+                }
+//[end]
+                for channel in 0..4 {
+                    let sum: u32 = corners.iter().map(|at| source[at + channel] as u32).sum();
+                    level.push((sum / 4) as u8);
+                }
+            }
+        }
+        start = whole.len();
+        whole.extend_from_slice(&level);
+        (width, height) = (next_width, next_height);
+        levels += 1;
+    }
+    levels
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_shadow_stays_when_the_camera_comes_down() {
+        let mut app = App::new();
+        app.insert_resource(DexAir { land: 95.0, ..default() }).add_systems(Update, fit_shadows);
+        let sun = app.world_mut().spawn((DexSun, cascades(80.0, 80.0))).id();
+        let camera = app.world_mut().spawn((Camera3d::default(), Camera::default(), Transform::from_xyz(0.0, 70.0, 0.0))).id();
+        let mut at = |app: &mut App, height: f32| {
+            app.world_mut().get_mut::<Transform>(camera).unwrap().translation.y = height;
+            app.update();
+            let bounds = app.world().get::<CascadeShadowConfig>(sun).unwrap().bounds.clone();
+            (bounds[0], bounds[2])
+        };
+        let (high, low) = (at(&mut app, 70.0), at(&mut app, 2.0));
+        assert!(low.1 > high.1 - 0.1 && low.0 < high.0 * 0.4, "{high:?} {low:?}");
+        // Another map begins anew, and there too the whole play area has shadows.
+        app.world_mut().resource_mut::<DexAir>().land = 60.0;
+        let small = at(&mut app, 2.0);
+        assert!(small.1 < low.1 && small.1 > 119.9, "{small:?}");
+    }
+
+//[real]
+    #[test]
+    fn a_bush_is_as_light_from_afar_as_it_is_near() {
+        // One leaf in sixteen points, and black between them.
+        let size = Extent3d { width: 16, height: 16, depth_or_array_layers: 1 };
+        let data: Vec<u8> = (0..256).flat_map(|at| if at % 4 == 0 && at / 16 % 4 == 0 { [90, 60, 30, 255] } else { [0; 4] }).collect();
+        let mut image = Image::new(size, TextureDimension::D2, data, TextureFormat::Rgba8UnormSrgb, RenderAssetUsages::default());
+        shrink(&mut image, true);
+        let data = image.data.unwrap();
+        for pixel in data.chunks_exact(4) {
+            assert!(pixel[0] >= 88 && pixel[1] >= 58 && pixel[2] >= 28, "{pixel:?}");
+        }
+        // A picture without holes is averaged as it always was.
+        assert!(!fill_holes(&mut [0, 0, 0, 255, 200, 200, 200, 255]));
+    }
+
+//[end]
+    #[test]
+    fn a_picture_that_is_too_wide_loses_its_largest_copy() {
+        let size = Extent3d { width: 4, height: 4, depth_or_array_layers: 1 };
+        let mut image = Image::new(size, TextureDimension::D2, vec![80; 64], TextureFormat::Rgba8UnormSrgb,
+                                   RenderAssetUsages::default());
+        shrink(&mut image, false);
+        fit(&mut image, 2);
+        let data = image.data.as_ref().unwrap();
+        assert_eq!((image.width(), image.texture_descriptor.mip_level_count, data.len()), (2, 2, 20));
+        fit(&mut image, 8);
+        assert_eq!(image.width(), 2);
+    }
+
+    #[test]
+    fn every_layer_goes_down_to_one_pixel() {
+        for layers in [1, 3] {
+            let size = Extent3d { width: 4, height: 2, depth_or_array_layers: layers };
+            let data = [200u8, 100, 50, 255].repeat(8 * layers as usize);
+            let mut image = Image::new(size, TextureDimension::D2, data, TextureFormat::Rgba8UnormSrgb,
+                                       RenderAssetUsages::default());
+            assert!(can_shrink(&image));
+            shrink(&mut image, false);
+            assert_eq!(image.texture_descriptor.mip_level_count, 3);
+            let data = image.data.unwrap();
+            assert_eq!(data.len(), (8 + 2 + 1) * 4 * layers as usize);
+            assert_eq!(data[data.len() - 4..], [200, 100, 50, 255]);
+        }
+    }
+
+    #[test]
+    fn leaves_do_not_thin_out_at_a_distance() {
+        // One pixel in four is a leaf: averaged, not one solid pixel would be left.
+        let layer: Vec<u8> = (0..32 * 32).flat_map(|at| [60, 90, 40, if at % 2 == 0 && (at / 32) % 2 == 0 { 255 } else { 0 }]).collect();
+        let mut whole = Vec::new();
+//[plain]
+        append_smaller(&mut whole, &layer, 32, 32);
+//[real]
+        append_smaller(&mut whole, &layer, 32, 32, false);
+//[end]
+        assert!(whole[layer.len()..layer.len() + 1024].chunks_exact(4).all(|pixel| pixel[3] < 128));
+        keep_cover(&mut whole, 32, 32);
+        let solid = whole[layer.len()..layer.len() + 1024].chunks_exact(4).filter(|pixel| pixel[3] >= 128).count();
+        assert!(solid >= 64, "{solid} of 256");
+        assert_eq!(whole[..layer.len()], layer[..]);
+    }
+
+    #[test]
+    fn a_sentence_becomes_a_sky() {
+        let lux = |text: &str| DexSky::named(text).sun_lux;
+        assert_eq!(lux("Cold clear night, full moon"), DexSky::night().sun_lux);
+        assert_eq!(DexSky::named("Cold clear night, full moon").horizon, DexSky::night().horizon);
+        assert_eq!(lux("Low evening sun over the dunes"), DexSky::sunset().sun_lux);
+        assert_eq!(lux("Grey sky, steady rain"), DexSky::overcast().sun_lux);
+        assert!(lux("Blazing desert noon") > DexSky::day().sun_lux);
+        assert_eq!(lux(""), DexSky::day().sun_lux);
+        assert_eq!(lux("Late summer afternoon with warm sun, later sunset"), DexSky::day().sun_lux);
+    }
+
+    #[test]
+    fn a_crypt_is_dark_and_a_cafe_is_lit() {
+        let (crypt, cafe) = (DexSky::night().inside(), DexSky::day().inside());
+        assert!(crypt.sun_lux < 1_000.0 && cafe.sun_lux > 3_000.0);
+        assert!(crypt.horizon.to_linear().luminance() < 0.01 && cafe.horizon.to_linear().luminance() < 0.02);
+        let sea = DexSky::day().under_water();
+        assert!(sea.horizon.to_srgba().blue > sea.horizon.to_srgba().red * 3.0 && sea.fog_end < 100.0);
+    }
+
+    #[test]
+    fn evening_comes_step_by_step() {
+        let (day, evening) = (DexSky::day(), DexSky::sunset());
+        let half = day.towards(&evening, 0.5);
+        assert!(half.sun_lux > day.sun_lux.min(evening.sun_lux) && half.sun_lux < day.sun_lux.max(evening.sun_lux));
+        assert!((half.sun_direction.length() - 1.0).abs() < 0.001);
+        assert_eq!(day.towards(&evening, 7.0).fog_end, evening.fog_end);
+        assert_eq!(day.towards(&evening, 0.0).clouds, day.clouds);
+    }
+
+    #[test]
+    fn where_a_system_paints_its_own_sky_the_host_only_knows_the_hour() {
+        let app = |own: bool| {
+            let mut app = App::new();
+            app.add_plugins(AssetPlugin::default()).init_asset::<Image>().init_resource::<DexAir>().init_resource::<SkyLight>()
+                .init_resource::<DexSky>().add_observer(dress_camera).add_systems(PreStartup, spawn_light_and_camera)
+                .add_systems(PostUpdate, follow_own_sun.run_if(resource_exists::<DexOwnSky>));
+            if own {
+                app.insert_resource(DexOwnSky);
+            }
+            app.update();
+            let dressed = app.world_mut().query_filtered::<(), With<DistanceFog>>().iter(app.world()).count();
+            let suns = app.world_mut().query_filtered::<(), With<DexSun>>().iter(app.world()).count();
+            (app, dressed, suns)
+        };
+        let (_, dressed, suns) = app(false);
+        assert_eq!((dressed, suns), (1, 1));
+        let (mut app, dressed, suns) = app(true);
+        assert_eq!((dressed, suns), (0, 0));
+        let sun = app.world_mut().spawn((DirectionalLight::default(), Transform::default())).id();
+        let mut dark = |up: f32| {
+            let way = Vec3::new(0.8, up, 0.3);
+            app.world_mut().get_mut::<Transform>(sun).unwrap().look_to(-way, Vec3::Y);
+            app.update();
+            let sky = app.world().resource::<DexSky>();
+            assert!(up <= 0.0 || sky.sun_direction.dot(way.normalize()) > 0.999);
+            assert!(sky.sun_direction.y > 0.0);
+            sky.darkness()
+        };
+        let (noon, evening, night) = (dark(2.0), dark(0.12), dark(-0.3));
+        assert!(noon < 0.05 && evening > noon + 0.2 && night > 0.9, "{noon} {evening} {night}");
+        // A map that sets the sky by its words does not keep it.
+        app.insert_resource(DexSky::day());
+        app.update();
+        assert!(app.world().resource::<DexSky>().darkness() > 0.9);
+    }
+
+    #[test]
+    fn weather_brings_fog_and_takes_sun() {
+        let (day, night) = (DexSky::day(), DexSky::night());
+        let wet = day.in_weather(&DexWeather::rain(1.0));
+        assert!(wet.sun_lux < day.sun_lux * 0.4 && wet.fog_end < day.fog_end && wet.clouds > 0.9);
+        let same = day.in_weather(&DexWeather::clear());
+        assert_eq!((same.sun_lux, same.fog_end, same.clouds), (day.sun_lux, day.fog_end, day.clouds));
+        assert!(day.darkness() < 0.05 && night.darkness() > 0.9);
+        assert!((0.3..0.8).contains(&DexSky::sunset().darkness()));
+        // One always sees what one plays with. By night all is blue, and the moon is no sun.
+        let shade = |sky: &DexSky, weather: DexWeather| {
+            let air = DexAir { sky: sky.in_weather(&weather), ..default() };
+            air.around()[0].to_linear()
+        };
+        for sky in [&day, &night, &DexSky::overcast()] {
+            for weather in [DexWeather::clear(), DexWeather::rain(1.0)] {
+                let light = shade(sky, weather);
+                assert!(light.luminance() > 0.05, "{light:?}");
+            }
+        }
+        let dark = shade(&night, DexWeather::clear());
+        assert!(dark.blue > dark.red * 1.8 && night.sun_lux < day.sun_lux * 0.5, "{dark:?}");
+        // Rain at night stays dark.
+        let light = |sky: &DexSky| sky.horizon.to_linear().green;
+        assert!(light(&night.in_weather(&DexWeather::rain(1.0))) <= light(&night) * 1.05);
+    }
+
+    //[plain]
+    #[test]
+    fn a_night_over_snow_is_no_blue_lamp() {
+        let of = |sky: DexSky, kind: &'static str, tone: f32| DexAir { sky, kind, tone: Vec3::splat(tone), ..default() };
+        let (snow, meadow) = (of(DexSky::night(), "snow", 0.8), of(DexSky::night(), "grass", 0.1));
+        assert_eq!((snow.pale_night(), meadow.pale_night(), of(DexSky::day(), "snow", 0.8).pale_night()), (1.0, 0.0, 0.0));
+        let blue = |air: &DexAir| { let color = air.around()[0].to_srgba(); color.blue / color.red };
+        assert!(blue(&snow) < blue(&meadow) * 0.8 && blue(&snow) > 1.05, "{} {}", blue(&snow), blue(&meadow));
+        assert!(snow.cloudy() < meadow.cloudy());
+    }
+    //[end]
+}

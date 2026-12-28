@@ -1,0 +1,308 @@
+//! Smooth edges of a realistic game. Every picture is drawn a part of a pixel further on, and the
+//! last ones are averaged. The engine brings that along (TemporalAntiAliasing), but its rule for
+//! what may be averaged is made for walls and floors: seen from high above, the barrel of a gun left a
+//! fan of old barrels behind it, wire vanished, and smoke and sparks, which nobody announces to it,
+//! were smeared into brown balls. Here the same step has a rule of its own:
+//!
+//! * where something nearer went away since the last picture, the old one is thrown away;
+//! * what is thinner than a pixel and stands still is remembered for the pictures that miss it;
+//! * what smoke, fire, rain and snow cover is taken as it is now. They say so themselves: they take
+//!   their share out of the alpha of the picture (`says_so`), which nothing else uses.
+//!
+//! `Little` is the surface of what is only a few pixels big: grass, flowers, flying clods.
+
+use bevy::asset::io::embedded::EmbeddedAssetRegistry;
+use bevy::gltf::GltfMaterialName;
+use bevy::pbr::{ExtendedMaterial, MaterialExtension};
+use bevy::prelude::*;
+use bevy::render::render_resource::{AsBindGroup, BlendComponent, BlendFactor, BlendOperation, RenderPipelineDescriptor};
+use bevy::shader::ShaderRef;
+use std::path::{Path, PathBuf};
+
+/// The shader of the engine that ours takes the place of.
+const PLACE: &str = "bevy_anti_alias/taa/taa.wesl";
+
+pub fn plugin(app: &mut App) {
+    if let Some(files) = app.world().get_resource::<EmbeddedAssetRegistry>() {
+        files.insert_asset(PathBuf::from(PLACE), Path::new(PLACE), STEADY_WESL.as_bytes());
+    }
+    app.add_plugins(MaterialPlugin::<Little>::default()).add_systems(PostUpdate, thicken);
+    let mut shaders = app.world_mut().resource_mut::<Assets<Shader>>();
+    let _ = shaders.insert(LITTLE_SHADER.id(), Shader::from_wesl(LITTLE_WESL, "embedded://dex/little.wesl"));
+}
+
+/// Barbed wire is thinner than any pixel; of ten looks at it nine miss it. The pictures of such things
+/// count as solid much earlier, so that from above one sees at least a line.
+fn thicken(mut surfaces: ResMut<Assets<StandardMaterial>>, mut done: Local<bevy::platform::collections::HashSet<AssetId<StandardMaterial>>>,
+           fresh: Query<(&GltfMaterialName, &MeshMaterial3d<StandardMaterial>), Added<crate::actors::DexTextured>>) {
+    for (name, surface) in &fresh {
+        if !is_thin(&name.0) || !done.insert(surface.0.id()) {
+            continue;
+        }
+        if let Some(mut surface) = surfaces.get_mut(&surface.0) {
+            if let AlphaMode::Mask(edge) = surface.alpha_mode {
+                surface.alpha_mode = AlphaMode::Mask(edge * 0.30);
+            }
+        }
+    }
+}
+
+fn is_thin(name: &str) -> bool {
+    name.to_lowercase().split(|letter: char| !letter.is_alphabetic()).any(|word| {
+        matches!(word, "wire" | "wires" | "barbed" | "cable" | "cables" | "rope" | "ropes" | "net" | "netting" | "mesh" | "chainlink")
+    })
+}
+
+const LITTLE_SHADER: Handle<Shader> = bevy::asset::uuid_handle!("5b0c9e34-71fa-4d28-a6e3-c0d94b1f7285");
+
+/// Grass and clods right beside a blast get a thousand times the light of the sun, and every blade of
+/// them was a white square of its own. They get no more than a few suns. And a blade that is narrower
+/// than a pixel is not seen but only its colour: from high above plants go over into the ground.
+pub type Little = ExtendedMaterial<StandardMaterial, Small>;
+
+#[derive(Asset, TypePath, AsBindGroup, Clone, Default)]
+pub struct Small {
+    /// The colour of the ground they stand on; w: 1 = they go over into it.
+    #[uniform(100)]
+    pub ground: Vec4,
+}
+
+impl MaterialExtension for Small {
+    fn fragment_shader() -> ShaderRef {
+        LITTLE_SHADER.into()
+    }
+}
+
+/// `ground`: see `Small`. Pieces that fly have less than one half in the alpha of their corners.
+pub fn little(base: StandardMaterial, ground: Vec4) -> Little {
+    Little { base, extension: Small { ground } }
+}
+
+pub const LITTLE_WESL: &str = r#"
+import bevy_pbr::render::forward_io::{VertexOutput, FragmentOutput};
+import bevy_pbr::render::mesh_view_bindings::{view, lights};
+import bevy_pbr::render::pbr_fragment::pbr_input_from_standard_material;
+import bevy_pbr::render::pbr_functions::{apply_pbr_lighting, main_pass_post_lighting_processing};
+
+@group(constants::MATERIAL_BIND_GROUP) @binding(100) var<uniform> ground: vec4<f32>;
+
+@fragment
+fn fragment(in: VertexOutput, @builtin(front_facing) is_front: bool) -> FragmentOutput {
+    var surface = pbr_input_from_standard_material(in, is_front);
+    let pixel = distance(view.world_position, in.world_position.xyz) * 2.0 / (view.clip_from_view[1][1] * view.viewport.w);
+    let far = ground.w * smoothstep(0.007, 0.034, pixel);
+    let own = surface.material.base_color.rgb;
+    surface.material.base_color = vec4(mix(own, ground.rgb * (0.55 + 0.45 * own.g / max(ground.g, 0.02)), far), 1.0);
+    var color = apply_pbr_lighting(surface).rgb;
+    let weights = vec3(0.25, 0.65, 0.10);
+    let sun = lights.directional_lights[0].color.rgb * view.exposure / 3.14159;
+    let most = dot(surface.material.base_color.rgb, weights) * (dot(sun, weights) * 1.7 + 0.5);
+    let light = dot(color, weights);
+    // What is above it still counts a little: it is lit, only not white.
+    color *= min(1.0, most * (1.0 + 0.10 * log2(max(light / max(most, 1e-4), 1.0))) / max(light, 1e-5));
+    surface.material.base_color.a = 1.0;
+    var out: FragmentOutput;
+    out.color = main_pass_post_lighting_processing(surface, vec4(color, 1.0));
+@if(TEMPORAL_JITTER)
+    out.color.a = select(1.0, 0.0, in.color.a < 0.5);
+    return out;
+}
+"#;
+
+/// For everything that is drawn over the picture without a depth of its own: as much as it hides goes
+/// out of the alpha. Only for a camera that averages its pictures; elsewhere the alpha is shown.
+pub fn says_so(descriptor: &mut RenderPipelineDescriptor) {
+    let targets = descriptor.fragment.iter_mut().flat_map(|fragment| fragment.targets.iter_mut().flatten());
+    for blend in targets.filter_map(|target| target.blend.as_mut()) {
+        blend.alpha = BlendComponent {
+            src_factor: BlendFactor::Zero, dst_factor: BlendFactor::OneMinusSrcAlpha, operation: BlendOperation::Add,
+        };
+    }
+}
+
+pub const STEADY_WESL: &str = r#"
+/// How much of the new picture counts where all stands still, and where something is fast.
+const CALM: f32 = 0.07;
+const QUICK: f32 = 0.24;
+
+@group(0) @binding(0) var view_target: texture_2d<f32>;
+@group(0) @binding(1) var history: texture_2d<f32>;
+@group(0) @binding(2) var motion_vectors: texture_2d<f32>;
+@group(0) @binding(3) var depth: texture_depth_2d;
+@group(0) @binding(4) var nearest_sampler: sampler;
+@group(0) @binding(5) var linear_sampler: sampler;
+
+struct Output {
+    @location(0) view_target: vec4<f32>,
+    /// The averaged picture; alpha = how near the nearest thing at this pixel is, below 0 if it moved.
+    @location(1) history: vec4<f32>,
+}
+
+fn most(color: vec3<f32>) -> f32 {
+    return max(color.r, max(color.g, color.b));
+}
+
+/// One white spark may not outshine a whole neighbourhood: averaged is what the eye will see.
+fn dimmed(color: vec3<f32>) -> vec3<f32> {
+    var out = color;
+@if(TONEMAP)
+    out = color / (most(color) + 1.0);
+    return out;
+}
+
+fn bright(color: vec3<f32>) -> vec3<f32> {
+    var out = color;
+@if(TONEMAP)
+    out = color / max(1.0 - most(color), 1e-4);
+    return out;
+}
+
+/// Light and two colours, which change more slowly than red, green and blue do.
+fn apart(color: vec3<f32>) -> vec3<f32> {
+    return vec3(dot(color, vec3(0.25, 0.5, 0.25)), (color.r - color.b) * 0.5, dot(color, vec3(-0.25, 0.5, -0.25)));
+}
+
+fn together(c: vec3<f32>) -> vec3<f32> {
+    return clamp(vec3(c.x + c.y - c.z, c.x + c.z, c.x - c.y - c.z), vec3(0.0), vec3(1.0));
+}
+
+fn old(at: vec2<f32>) -> vec3<f32> {
+    return textureSampleLevel(history, linear_sampler, at, 0.0).rgb;
+}
+
+/// The old picture between its pixels, without making it softer (Catmull-Rom, five looks).
+fn before(at: vec2<f32>, size: vec2<f32>) -> vec3<f32> {
+    let place = at * size;
+    let middle = floor(place - 0.5) + 0.5;
+    let f = place - middle;
+    let w0 = f * (-0.5 + f * (1.0 - 0.5 * f));
+    let w1 = 1.0 + f * f * (-2.5 + 1.5 * f);
+    let w2 = f * (0.5 + f * (2.0 - 1.5 * f));
+    let w3 = f * f * (-0.5 + 0.5 * f);
+    let w12 = w1 + w2;
+    let low = (middle - 1.0) / size;
+    let high = (middle + 2.0) / size;
+    let mid = (middle + w2 / w12) / size;
+    let sum = vec4(old(vec2(mid.x, low.y)), 1.0) * w12.x * w0.y + vec4(old(vec2(low.x, mid.y)), 1.0) * w0.x * w12.y
+        + vec4(old(mid), 1.0) * w12.x * w12.y + vec4(old(vec2(high.x, mid.y)), 1.0) * w3.x * w12.y
+        + vec4(old(vec2(mid.x, high.y)), 1.0) * w12.x * w3.y;
+    return clamp(sum.rgb / sum.a, vec3(0.0), vec3(1.0));
+}
+
+@fragment
+fn taa(@location(0) uv: vec2<f32>) -> Output {
+    let size = vec2<f32>(textureDimensions(view_target));
+    let at = vec2<i32>(uv * size);
+    let last = vec2<i32>(size) - 1;
+    let original = textureLoad(view_target, at, 0);
+    let now = apart(dimmed(original.rgb));
+
+    // The pixel and its eight neighbours: what is nearest there, and which colours belong here.
+    var near = 0.0;
+    var farthest = 1.0;
+    var nearest = at;
+    var sum = vec3(0.0);
+    var squares = vec3(0.0);
+    var soft = vec3(0.0);
+    for (var y = -1; y <= 1; y += 1) {
+        for (var x = -1; x <= 1; x += 1) {
+            let there = clamp(at + vec2(x, y), vec2(0), last);
+            let far = textureLoad(depth, there, 0);
+            farthest = min(farthest, far);
+            if far > near {
+                near = far;
+                nearest = there;
+            }
+            let color = apart(dimmed(textureLoad(view_target, there, 0).rgb));
+            sum += color;
+            squares += color * color;
+            soft += color * f32((2 - abs(x)) * (2 - abs(y))) / 16.0;
+        }
+    }
+    let motion = textureLoad(motion_vectors, nearest, 0).rg;
+    let fast = length(motion * size);
+    // Flying clods are one heap that is made anew for every picture. They say that they move.
+    let moves = fast > 0.12 || textureLoad(view_target, nearest, 0).a < 0.5;
+    var color = now;
+    var knows = near;
+@if(!RESET) {
+    let was_at = uv - motion;
+    let mean = sum / 9.0;
+    let spread = sqrt(max(squares / 9.0 - mean * mean, vec3(0.0)));
+    let known = textureSampleLevel(history, nearest_sampler, was_at, 0.0).a;
+    // Smoke, fire and rain: how much of this pixel is theirs.
+    let airy = smoothstep(0.02, 0.70, 1.0 - original.a);
+    // Something nearer was here. If it moved it has gone; if not, this picture missed it.
+    let nearer = abs(known) > near * (1.0016 + 0.0015 * fast) + min(near - farthest, near * 0.004) + 1e-7;
+    let left = nearer && known < 0.0;
+    let missed = nearer && known >= 0.0 && !moves && airy < 0.05;
+    var past = apart(before(was_at, size));
+    if !missed {
+        // What does not fit to the neighbours is out of date.
+        let away = (past - mean) / (spread * select(1.0, 1.25, !moves && airy < 0.05) + 1e-5);
+        past = mean + (past - mean) / max(most(abs(away)), 1.0);
+    }
+    var part = mix(CALM, QUICK, smoothstep(0.5, 7.0, fast));
+    part = max(part, airy * mix(0.55, 0.92, airy));
+    // A spark is there at once, and where something was that has gone nothing of it stays.
+    let covers = smoothstep(0.012, 0.045, 1.0 - original.a);
+    part = max(part, covers * smoothstep(0.04, 0.14, now.x - past.x) * 0.92);
+    part = max(part, select(0.0, 0.70, known < 0.0 && !moves) * (1.0 - covers));
+    // Leaves and wire behind smoke still have edges.
+    color = mix(color, soft, 0.9 * airy * smoothstep(0.004, 0.02, near / max(farthest, 1e-7) - 1.0));
+    if left || any(was_at != clamp(was_at, vec2(0.0), vec2(1.0))) {
+        // A single look at it, so its steps are softened instead.
+        color = mix(color, soft, 0.6 * (1.0 - airy));
+        part = 1.0;
+    }
+    color = mix(past, color, part);
+    if !moves && known >= 0.0 && original.a > 0.97 {
+        // It takes a while until something counts as standing here: a clod that flies by does not.
+        // And nobody remembers for ever: when it is really gone it fades within a moment.
+        knows = mix(known, near, select(0.12, 0.07, nearer));
+    }
+}
+    let shown = together(color);
+    var out: Output;
+    out.history = vec4(shown, select(knows, -knows, moves || original.a < 0.97));
+    out.view_target = vec4(bright(shown), 1.0);
+    return out;
+}
+"#;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bevy::render::render_resource::{BlendState, ColorTargetState, ColorWrites, FragmentState, TextureFormat};
+
+    #[test]
+    fn smoke_says_how_much_it_hides_and_keeps_its_colours() {
+        let target = ColorTargetState {
+            format: TextureFormat::Rgba16Float, blend: Some(BlendState::PREMULTIPLIED_ALPHA_BLENDING), write_mask: ColorWrites::ALL,
+        };
+        let mut drawn = RenderPipelineDescriptor {
+            fragment: Some(FragmentState { targets: vec![Some(target)], ..default() }), ..default()
+        };
+        says_so(&mut drawn);
+        let blend = drawn.fragment.unwrap().targets[0].as_ref().unwrap().blend.unwrap();
+        assert_eq!(blend.color, BlendState::PREMULTIPLIED_ALPHA_BLENDING.color);
+        assert_eq!((blend.alpha.src_factor, blend.alpha.dst_factor), (BlendFactor::Zero, BlendFactor::OneMinusSrcAlpha));
+    }
+
+    #[test]
+    fn wire_is_thin_and_a_plank_is_not() {
+        assert!(is_thin("MI_Barbed_Wire") && is_thin("fence net") && !is_thin("MI_Planks") && !is_thin("Magnet"));
+    }
+
+    #[test]
+    fn the_engine_finds_our_shader_where_its_own_was() {
+        let mut app = App::new();
+        app.add_plugins((MinimalPlugins, AssetPlugin::default(), bevy::anti_alias::taa::TemporalAntiAliasPlugin));
+        let files = app.world().resource::<EmbeddedAssetRegistry>();
+        assert!(files.remove_asset(Path::new(PLACE)).is_some(), "the engine keeps its shader somewhere else now");
+        // The engine asks for these names; the day it changes them its own rule would be back.
+        for name in ["@fragment", "fn taa(", "view_target", "motion_vectors", "@if(TONEMAP)", "@if(!RESET)"] {
+            assert!(STEADY_WESL.contains(name), "{name}");
+        }
+    }
+}

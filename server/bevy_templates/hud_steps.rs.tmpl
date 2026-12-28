@@ -1,0 +1,389 @@
+//! One of the first steps on the play screen: a small plate near the lower middle, or above the slot it is about. The key
+//! stands on it as a sign, a mouse with the right button dark or the four keys that move. first_steps.rs says which step,
+//! this file only draws, and keeps off everything else that is there.
+
+use bevy::prelude::*;
+
+use crate::hud::Hud;
+use crate::hud_paint::{boxed, mix, square, Pen, Sheet, SMALL};
+use crate::hud_skin::{solid, Draw, Strokes};
+use crate::hud_spec::Anchor;
+use crate::words::{knows, word};
+
+/// What the plate says now.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Shown {
+    pub text: String,
+    /// The signs: "WASD", "Arrows", "Mouse", "Drag", "Wheel", "Left", "Right", "Middle", "-", "+", or the name of a key.
+    pub keys: Vec<String>,
+    /// The slot of the play screen it is about; "" = none.
+    pub slot: String,
+    /// Which one it is, from 0, and how many there are.
+    pub number: usize,
+    pub of: usize,
+    /// It is done: a tick and these words stand there instead.
+    pub praise: String,
+    /// How long it has been there, and how solid it is.
+    pub since: f32,
+    pub solid: f32,
+    /// The second time, for who did nothing for a while.
+    pub again: bool,
+}
+
+pub(crate) const ID: &str = "first_step";
+const LETTERS: f32 = 22.0;
+/// The words have as much room as the question of a game beside it. In a small window letters take more of it, so there is more.
+const ROOM: f32 = 560.0;
+const SIDE: f32 = 20.0;
+const LEAST: f32 = 52.0;
+const GAP: f32 = 14.0;
+/// One key of a cross, and what lies between two.
+const KEY: f32 = 26.0;
+const APART: f32 = 4.0;
+const MOUSE: f32 = 22.0;
+const ARROW: f32 = 13.0;
+const DOT: f32 = 6.0;
+/// "E: open the door" comes and goes below the plate, which stays where it is.
+const FOR_A_QUESTION: f32 = 48.0;
+/// Higher than this part of the screen it never stands: there the world is.
+const HIGHEST: f32 = 0.58;
+
+fn letters(sheet: &Sheet) -> Pen {
+    let pen = Pen::new(LETTERS, sheet.color("text"));
+    pen.room(ROOM * (sheet.line_step(pen) / (LETTERS * 1.2)).max(1.0))
+}
+
+/// How large the words are together, and in how many lines they may stand. A second line is better than small letters, and
+/// long German words take a third.
+fn words(sheet: &Sheet, text: &str) -> (Vec2, usize) {
+    let pen = letters(sheet);
+    let most = if sheet.fit(text, pen, &[2]).cut { 3 } else { 2 };
+    let fitted = sheet.fit(text, pen, &[most]);
+    let same = Pen { size: fitted.size, ..pen };
+    let wide = fitted.lines.iter().map(|line| sheet.fitted_width(line, same)).fold(0.0, f32::max).min(pen.room);
+    // As high as `Sheet::paragraph` writes them.
+    (Vec2::new(wide, fitted.lines.len() as f32 * sheet.line_step(pen) * 1.35 / 1.2), most)
+}
+
+/// A key in the language of the game: "Space" is "Leertaste" in a German one.
+fn name_of(sign: &str) -> String {
+    let own = format!("key_{}", sign.to_lowercase());
+    if knows(&own) { word(&own).to_string() } else { sign.to_string() }
+}
+
+/// How large the signs are together.
+fn signs(sheet: &Sheet, keys: &[String]) -> Vec2 {
+    let drag = keys.iter().any(|key| key == "Drag");
+    let mut size = Vec2::new(0.0, KEY);
+    for sign in keys.iter().filter(|key| *key != "Drag") {
+        let one = match sign.as_str() {
+            "WASD" | "Arrows" => Vec2::new(3.0 * KEY + 2.0 * APART, 2.0 * KEY + APART),
+            "Mouse" => Vec2::new(MOUSE + 2.0 * (ARROW + 3.0), 28.0),
+            "Left" | "Right" | "Middle" if drag => Vec2::new(MOUSE + 2.0 * (ARROW + 3.0), 28.0),
+            "Wheel" => Vec2::new(MOUSE + 3.0 + ARROW, 30.0),
+            "Left" | "Right" | "Middle" => Vec2::new(MOUSE, 28.0),
+            "-" | "+" => Vec2::new(12.0, KEY),
+            key => Vec2::new(sheet.key_width(&name_of(key)), KEY),
+        };
+        size = Vec2::new(size.x + one.x + APART, size.y.max(one.y));
+    }
+    Vec2::new((size.x - APART).max(0.0), size.y)
+}
+
+fn dots(shown: &Shown) -> f32 {
+    if shown.of < 2 { 0.0 } else { GAP + shown.of as f32 * (DOT + 5.0) - 5.0 }
+}
+
+fn size(sheet: &Sheet, shown: &Shown) -> Vec2 {
+    let sign = signs(sheet, &shown.keys);
+    let words = words(sheet, &shown.text).0;
+    let before = if sign.x > 0.0 { sign.x + GAP } else { 0.0 };
+    // While it is praised it stays as wide as it was: nothing jumps in the moment in which one has done it.
+    let wide = 2.0 * SIDE + before + words.x + dots(shown);
+    let high = sign.y.max(words.y) + 22.0;
+    Vec2::new(wide.max(180.0).ceil(), high.max(LEAST).ceil())
+}
+
+/// The slot it is about, as it was drawn last.
+fn slot(hud: &Hud, shown: &Shown) -> Option<Rect> {
+    hud.hots.iter().find(|hot| !shown.slot.is_empty() && hot.id == shown.slot).map(|hot| hot.rect)
+}
+
+/// Where it stands: above its slot, or in the middle above `lowest`, on nothing that is there already. Empty when there is no step.
+pub(crate) fn place(sheet: &Sheet, hud: &Hud, taken: &[Rect], lowest: f32) -> Rect {
+    let Some(shown) = hud.step.as_ref().filter(|shown| shown.solid > 0.0 && hud.open.is_none()) else { return Rect::default(); };
+    let size = size(sheet, shown);
+    let edge = crate::hud_paint::MARGIN;
+    let within = |x: f32| x.clamp(edge.x, (sheet.size.x - edge.x - size.x).max(edge.x));
+    let middle = (sheet.size.x - size.x) / 2.0;
+    let bottom = lowest - FOR_A_QUESTION - GAP - size.y;
+    let top = sheet.size.y * HIGHEST;
+    let mut starts: Vec<Vec2> = Vec::new();
+    if let Some(slot) = slot(hud, shown) {
+        let x = within(slot.center().x - size.x / 2.0);
+        starts.push(if slot.center().y > sheet.size.y / 2.0 { Vec2::new(x, slot.min.y - GAP - 12.0 - size.y) }
+                    else { Vec2::new(x, slot.max.y + GAP + 12.0) });
+    }
+    // At a table the lower middle is one's own hand of cards or the near edge of the board, and one looks at both all the time.
+    if hud.has("table_turn") {
+        starts.push(Vec2::new(edge.x, bottom));
+    }
+    starts.extend([middle, middle - sheet.size.x * 0.16, middle + sheet.size.x * 0.16].map(|x| Vec2::new(within(x), bottom)));
+    let covered = |rect: Rect| -> f32 {
+        let near = rect.inflate(GAP / 2.0);
+        taken.iter().map(|other| near.intersect(*other)).filter(|both| !both.is_empty()).map(|both| both.width() * both.height()).sum()
+    };
+    // Straight up from each of these places, a little at a time. What lies on nothing is taken at once.
+    let mut best = (f32::MAX, Rect::default());
+    for start in starts {
+        let mut y = start.y.min(sheet.size.y - edge.y - size.y);
+        loop {
+            let rect = boxed(start.x.round(), y.round(), size.x, size.y);
+            let hidden = covered(rect);
+            if hidden <= 0.0 {
+                return rect;
+            }
+            if hidden < best.0 {
+                best = (hidden, rect);
+            }
+            y -= 12.0;
+            if y < top {
+                break;
+            }
+        }
+    }
+    best.1
+}
+
+pub(crate) fn paint(sheet: &mut Sheet, hud: &Hud, rect: Rect) {
+    let Some(shown) = &hud.step else { return; };
+    let before = std::mem::replace(&mut sheet.fade, shown.solid.clamp(0.0, 1.0));
+    sheet.begin(ID, ID, Anchor::new(0, 1), rect);
+    let (panel, accent) = (sheet.color("panel"), sheet.color("accent"));
+    let done = !shown.praise.is_empty();
+    let rim = if done { sheet.color("good") } else { mix(sheet.color("line"), accent, if shown.again { 0.9 } else { 0.45 }) };
+    // The second time a soft ring goes out from it, twice; it never flickers, and who wants no flashes sees none.
+    if shown.again && !hud.calm && !done && shown.since < 2.4 {
+        let part = (shown.since / 1.2).fract();
+        let ring = accent.with_alpha(0.55 * (1.0 - part));
+        sheet.tile(rect.inflate(2.0 + 14.0 * part), accent.with_alpha(0.0), ring, 2.5, 12.0);
+    }
+    sheet.tile(rect, panel.with_alpha(solid(0.85)), rim, 1.5, 10.0);
+    let ground = sheet.stand_on(Some((panel, 0.82)));
+    let line = rect.center().y;
+    if done {
+        let pen = letters(sheet).bold();
+        let wide = sheet.fitted_width(&shown.praise, pen).min(rect.width() - 2.0 * SIDE - 40.0);
+        let x = rect.center().x - (wide + 40.0) / 2.0;
+        crate::hud_levels::tick(sheet, x + 14.0, line, 28.0);
+        sheet.write(x + 40.0, line, &shown.praise, pen.room(wide + 1.0));
+    } else {
+        let sign = signs(sheet, &shown.keys);
+        let mut x = rect.min.x + SIDE;
+        if sign.x > 0.0 {
+            draw_signs(sheet, x, line, &shown.keys);
+            x += sign.x + GAP;
+        }
+        let pen = letters(sheet);
+        let (room, most) = words(sheet, &shown.text);
+        sheet.paragraph(x, line - room.y / 2.0, &shown.text, pen, most);
+        // How far one is: a dot for every step, those that are over are full.
+        let mut x = rect.max.x - SIDE - dots(shown) + GAP;
+        for number in 0..if shown.of < 2 { 0 } else { shown.of } {
+            let ink = if number <= shown.number { accent } else { mix(panel, sheet.color("muted"), 0.6) };
+            sheet.fill(square(x + DOT / 2.0, line, DOT), ink.with_alpha(if number == shown.number { 1.0 } else { 0.7 }), DOT / 2.0);
+            x += DOT + 5.0;
+        }
+        if let Some(slot) = slot(hud, shown) {
+            point_at(sheet, rect, slot, accent);
+        }
+    }
+    sheet.stand_on(ground);
+    sheet.seen.plates.push(rect);
+    sheet.fade = before;
+}
+
+/// A rim around the slot it is about, and a small arrow to it when the plate is right beside it.
+fn point_at(sheet: &mut Sheet, rect: Rect, slot: Rect, accent: Srgba) {
+    sheet.tile(slot.inflate(5.0), accent.with_alpha(0.0), accent.with_alpha(0.85), 2.5, 10.0);
+    let below = slot.min.y - rect.max.y;
+    let x = slot.center().x.clamp(rect.min.x + 14.0, rect.max.x - 14.0);
+    if (0.0..60.0).contains(&below) {
+        sheet.strokes(square(x, rect.max.y + 8.0, 16.0), Strokes::new(Draw::Triangle, accent).p(std::f32::consts::FRAC_PI_2, 0.0, 0.0, 0.0));
+    } else if (0.0..60.0).contains(&(rect.min.y - slot.max.y)) {
+        sheet.strokes(square(x, rect.min.y - 8.0, 16.0), Strokes::new(Draw::Triangle, accent).p(-std::f32::consts::FRAC_PI_2, 0.0, 0.0, 0.0));
+    }
+}
+
+fn draw_signs(sheet: &mut Sheet, left: f32, line: f32, keys: &[String]) {
+    use std::f32::consts::{FRAC_PI_2, PI};
+    let drag = keys.iter().any(|key| key == "Drag");
+    let ink = sheet.color("text");
+    let quiet = sheet.color("muted");
+    let arrow = |sheet: &mut Sheet, x: f32, y: f32, turn: f32| {
+        sheet.strokes(square(x, y, ARROW), Strokes::new(Draw::Chevron, quiet).p(turn, 0.0, 0.0, 0.0));
+    };
+    let mut x = left;
+    for sign in keys.iter().filter(|key| *key != "Drag") {
+        x += APART + match sign.as_str() {
+            "WASD" | "Arrows" => {
+                let (up, down) = (line - (KEY + APART) / 2.0, line + (KEY + APART) / 2.0);
+                let step = KEY + APART;
+                let places = [("W", x + step, up, -FRAC_PI_2), ("A", x, down, PI), ("S", x + step, down, FRAC_PI_2), ("D", x + 2.0 * step, down, 0.0)];
+                for (letter, x, y, turn) in places {
+                    if sign == "WASD" {
+                        sheet.key(x, y, letter);
+                        continue;
+                    }
+                    // An empty key with an arrow on it: not every kind of letters has arrows.
+                    sheet.key(x, y, " ");
+                    let dark = sheet.readable_on(sheet.on_world("text"));
+                    sheet.strokes(square(x + KEY / 2.0, y, 14.0), Strokes::new(Draw::Triangle, dark).p(turn, 0.0, 0.0, 0.0));
+                }
+                3.0 * KEY + 2.0 * APART
+            }
+            "Mouse" | "Left" | "Right" | "Middle" if drag || sign == "Mouse" => {
+                arrow(sheet, x + ARROW / 2.0, line, PI);
+                let button = match sign.as_str() { "Left" => "left mouse", "Right" => "right mouse", "Middle" => "middle mouse", _ => "mouse" };
+                sheet.key(x + ARROW + 3.0, line, button);
+                arrow(sheet, x + 1.5 * ARROW + 6.0 + MOUSE, line, 0.0);
+                MOUSE + 2.0 * (ARROW + 3.0)
+            }
+            "Wheel" => {
+                sheet.key(x, line, "wheel");
+                arrow(sheet, x + MOUSE + 3.0 + ARROW / 2.0, line - 8.0, -FRAC_PI_2);
+                arrow(sheet, x + MOUSE + 3.0 + ARROW / 2.0, line + 8.0, FRAC_PI_2);
+                MOUSE + 3.0 + ARROW
+            }
+            "Left" => sheet.key(x, line, "left mouse"),
+            "Right" => sheet.key(x, line, "right mouse"),
+            "Middle" => sheet.key(x, line, "middle mouse"),
+            "-" | "+" => {
+                sheet.fill(boxed(x + 1.0, line - 1.0, 10.0, 2.0), ink, 0.0);
+                if sign == "+" {
+                    sheet.fill(boxed(x + 5.0, line - 5.0, 2.0, 10.0), ink, 0.0);
+                }
+                12.0
+            }
+            key => sheet.key(x, line, &name_of(key)),
+        };
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::hud_skin::Skin;
+    use crate::hud_spec::Spec;
+    use std::collections::BTreeMap;
+    use std::path::Path;
+
+    const PLAY: &str = r#"{"language":"LANG","controls":[["W","Walk"]],"play":[
+        {"id":"goals","type":"objectives","anchor":"top-left","title":"Goals","items":["Find the bridge"]},
+        {"id":"news","type":"message","anchor":"top"},
+        {"id":"skills","type":"abilities","anchor":"bottom","items":[{"id":"smoke","name":"Smoke","key":"Q"},{"id":"strike","name":"Strike","key":"E"}]},
+        {"id":"ammo","type":"counters","anchor":"bottom-right","items":[{"id":"shells","name":"Shells","sample":"24"}]}],
+        "screens":{"pause":{"title":"Paused","items":[{"id":"resume","type":"button","text":"Resume"}]}}}"#;
+
+    fn step(text: &str, keys: &[&str], slot: &str) -> Shown {
+        Shown { text: text.into(), keys: keys.iter().map(|key| key.to_string()).collect(), slot: slot.into(), number: 1, of: 4, solid: 1.0, ..default() }
+    }
+
+    fn draw(hud: &mut Hud, size: Vec2, scale: f32) -> Option<Rect> {
+        let skin = Skin::read(Path::new("nowhere"), &BTreeMap::new());
+        // Twice: where a slot is it knows from the picture before.
+        for _ in 0..2 {
+            let sheet = crate::hud_draw::paint(hud, &skin, size, scale, &[], &[]);
+            let (hots, seen) = (sheet.hots.clone(), sheet.seen);
+            (hud.hots, hud.seen) = (hots, seen);
+        }
+        hud.seen.widgets.iter().find(|widget| widget.id == ID).map(|widget| widget.rect)
+    }
+
+    #[test]
+    fn a_step_lies_on_nothing_and_never_over_a_page() {
+        // As long as first_steps.py lets them be.
+        let long = "Ziehe die Geschwindigkeitsbegrenzungskarte vorsichtig auf die Straßenbahnhaltestelle";
+        for (language, text, keys, slot) in [("en", "Look around", vec!["Mouse"], ""), ("en", "Walk", vec!["WASD"], ""), ("de", long, vec!["Left", "Drag"], ""),
+                                             ("de", "Hüll dich in Rauch", vec!["Q"], "smoke"), ("de", "Spring", vec!["Space"], ""), ("en", "Zoom out", vec!["Wheel"], ""),
+                                             ("en", "Sprint", vec!["Shift", "+", "W"], ""), ("en", "Drive", vec!["Arrows"], ""), ("en", "Choose a tool", vec!["1", "-", "4"], "")] {
+            let spec = Spec::parse(&PLAY.replace("LANG", language)).unwrap();
+            for (size, scale) in [(Vec2::new(1920.0, 1080.0), 1.0), (Vec2::new(1920.0, 1080.0), 0.667), (Vec2::new(2560.0, 1080.0), 1.0), (Vec2::new(1920.0, 1440.0), 0.5)] {
+                let mut hud = Hud { preview: true, ..default() };
+                hud.begin(spec.clone());
+                hud.step = Some(step(text, &keys, slot));
+                crate::words::in_language(&spec, || {
+                    let rect = draw(&mut hud, size, scale).expect("it is there");
+                    assert!(rect.min.y >= size.y * 0.5 && rect.min.x >= 30.0 && rect.max.x <= size.x - 30.0, "{text} {size}: {rect:?}");
+                    for other in hud.seen.widgets.iter().filter(|widget| widget.id != ID) {
+                        assert!(other.rect.intersect(rect).is_empty(), "{text} {size} lies on {}: {rect:?} {:?}", other.id, other.rect);
+                    }
+                    for words in hud.seen.texts.iter().filter(|words| words.widget == ID) {
+                        assert!(!words.cut && rect.contains(words.rect.min) && rect.contains(words.rect.max), "{size} {}: {rect:?} {:?}", words.shown, words.rect);
+                    }
+                    let said: Vec<&str> = hud.seen.texts.iter().map(|words| words.shown.as_str()).collect();
+                    assert_eq!(said.contains(&"Leertaste"), keys == ["Space"], "the keys are named in the language of the game");
+                    if slot == "smoke" {
+                        let slot = hud.hots.iter().find(|hot| hot.id == slot).unwrap().rect;
+                        assert!((rect.center().x - slot.center().x).abs() < 40.0 && slot.min.y - rect.max.y < 60.0, "beside its slot: {rect:?} {slot:?}");
+                    }
+                    // Praise takes no more room than the step did.
+                    hud.step.as_mut().unwrap().praise = "Genau so!".into();
+                    assert_eq!(draw(&mut hud, size, scale), Some(rect));
+                    // Not over a page, and nothing at all when there is no step.
+                    hud.screen("pause");
+                    assert_eq!(draw(&mut hud, size, scale), None);
+                    hud.close();
+                    hud.step = None;
+                    assert_eq!(draw(&mut hud, size, scale), None);
+                });
+            }
+        }
+    }
+
+    #[test]
+    fn a_click_on_the_step_goes_to_what_lies_behind_it() {
+        let mut hud = Hud { preview: true, ..default() };
+        hud.begin(Spec::parse(&PLAY.replace("LANG", "en")).unwrap());
+        hud.step = Some(step("Play a card that lights up", &["Left"], ""));
+        let size = Vec2::new(1920.0, 1080.0);
+        let rect = draw(&mut hud, size, 1.0).expect("it is there");
+        let goals = hud.seen.widgets.iter().find(|widget| widget.id == "goals").unwrap().rect;
+        assert!(hud.seen.plates.contains(&rect), "the others still keep off it");
+        for (at, caught) in [(rect.center(), false), (goals.center(), true)] {
+            crate::hud_menu::control(&mut hud, &crate::hud_menu::Hands { pointer: Some(at), pressed: true, held: true, ..default() });
+            assert_eq!(hud.over_ui(), caught, "{at}");
+            crate::hud_menu::control(&mut hud, &crate::hud_menu::Hands { pointer: Some(at), released: true, ..default() });
+        }
+    }
+
+    #[test]
+    fn at_a_table_it_stays_off_the_own_hand_of_cards() {
+        let play = PLAY.replace("LANG", "en").replace(r#"{"id":"news""#, r#"{"id":"table_turn","type":"objectives","anchor":"top","title":"Your turn","items":["Play a card"]},{"id":"news""#)
+            .replace(r#""anchor":"bottom","items":[{"id":"smoke""#, r#""anchor":"bottom-left","items":[{"id":"smoke""#);
+        for (text, slot) in [("Play a card that lights up", ""), ("Hide in smoke", "smoke")] {
+            let mut hud = Hud { preview: true, ..default() };
+            hud.begin(Spec::parse(&play).unwrap());
+            hud.step = Some(step(text, &["Left"], slot));
+            let size = Vec2::new(1920.0, 1080.0);
+            let rect = draw(&mut hud, size, 1.0).unwrap();
+            // The hand of cards begins at a third of the picture.
+            assert!(rect.max.x < size.x * 0.33 && rect.min.y > size.y * 0.5, "{text}: {rect:?}");
+            assert!(hud.seen.widgets.iter().filter(|widget| widget.id != ID).all(|widget| widget.rect.intersect(rect).is_empty()));
+        }
+    }
+
+    #[test]
+    fn a_question_of_the_game_pushes_it_nowhere() {
+        let mut hud = Hud { preview: true, ..default() };
+        hud.begin(Spec::parse(&PLAY.replace("LANG", "en")).unwrap());
+        hud.step = Some(step("Walk to the field", &["WASD"], ""));
+        let size = Vec2::new(1920.0, 1080.0);
+        let before = draw(&mut hud, size, 1.0).unwrap();
+        hud.prompt("E", "Open the gate");
+        let now = draw(&mut hud, size, 1.0).unwrap();
+        assert_eq!(before, now);
+        let question = hud.seen.widgets.iter().find(|widget| widget.id == "prompt").expect("both are there").rect;
+        assert!(question.intersect(now).is_empty(), "{question:?} {now:?}");
+    }
+}

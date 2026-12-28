@@ -1,0 +1,1019 @@
+//! What stays on the ground: the ruts of tanks and trucks, footprints, craters and burnt earth.
+//! The host presses them by itself for every vehicle and every figure that moves over the
+//! ground, for explosions and, when a map begins, for all who drove there before.
+//!
+//! All of it is painted into one picture that lies over the map: red = how deep, green = how high
+//! the earth is thrown up beside it, blue = how much the surface is broken, alpha = burnt. Ruts use
+//! the lower half of red and green, holes and their rims the upper one. The ground and the roads read
+//! it (land/real.rs). Only what is new is painted, so a thousand ruts cost no more than none.
+
+use bevy::asset::RenderAssetUsages;
+use bevy::ecs::entity::EntityHashMap;
+use bevy::image::{ImageAddressMode, ImageFilterMode, ImageSampler, ImageSamplerDescriptor};
+use bevy::prelude::*;
+use bevy::render::render_asset::RenderAssets;
+use bevy::render::render_resource::*;
+use bevy::render::renderer::{RenderDevice, RenderQueue};
+use bevy::render::texture::GpuImage;
+use bevy::render::{ExtractSchedule, MainWorld, Render, RenderApp, RenderSystems};
+use std::collections::VecDeque;
+use std::f32::consts::{PI, TAU};
+
+use crate::actors::{model_of, DexModelIndex, DexNumber};
+use crate::land::{dice, ground_height, noise, Roads};
+use crate::look::DexAir;
+use crate::scene::{DexModel, MODELS};
+
+/// The picture with all tracks; the shaders of the ground read it.
+pub const TRACKS: Handle<Image> = bevy::asset::uuid_handle!("5be3a1a2-6f64-4c8e-9d0e-3e0c0f6a7201");
+const SIDE: u32 = 4096;
+const LEVELS: u32 = 13;
+/// Farther from the middle of the map nothing is pressed into the ground.
+const MOST_REACH: f32 = 320.0;
+const MOST_NEW: usize = 6000;
+
+// What a stroke is; the shader below knows the same numbers.
+const CHAIN: f32 = 0.0;
+const WHEEL: f32 = 1.0;
+const FOOT: f32 = 2.0;
+const CRATER: f32 = 3.0;
+const BURN: f32 = 4.0;
+const OLD_RUT: f32 = 5.0;
+/// Snow gives way over the whole width of a chain and turns to slush.
+const SNOW_CHAIN: f32 = 6.0;
+/// A hole from another day: rain and wind have washed the soot out of it.
+const OLD_CRATER: f32 = 7.0;
+/// The same in winter: snow has fallen on what was thrown out.
+const SNOWED_CRATER: f32 = 8.0;
+/// A stroke is painted so many times wider than its rut, for the crumbs beside it.
+const BESIDE: f32 = 2.1;
+/// A piece of a rut runs so many metres into the next one, and gets fainter there.
+const OVERLAP: f32 = 0.24;
+/// No piece of a rut behind something that drives is longer than so many metres.
+const LONGEST: f32 = 0.6;
+/// Metres in which a track begins and ends, so that nobody sees where it was put down.
+/// About the length of a tank: shorter it looks cut off.
+const FADE: f32 = 8.0;
+/// The same for the front end, which lies below whoever drives there.
+const FRONT: f32 = 4.6;
+
+/// One stamp on the ground.
+#[derive(Clone, Copy)]
+struct Stroke {
+    at: Vec2,
+    /// Where it points, one metre long.
+    way: Vec2,
+    /// Half its width and half its length in metres.
+    half: Vec2,
+    kind: f32,
+    strength: f32,
+    /// Metres walked until here, so that the pattern of a chain runs on.
+    along: f32,
+    seed: f32,
+}
+
+#[derive(Resource, Default)]
+pub struct Tracks {
+    fresh: Vec<Stroke>,
+    wipe: bool,
+    /// A round was cleared away: its ruts and craters go, those from before the game come back.
+    anew: bool,
+    /// Half the size of the ground the picture covers.
+    reach: f32,
+}
+
+impl Tracks {
+    /// Half the size of the ground the picture covers around the middle of the map.
+    pub fn reach_of(land: f32) -> f32 {
+        (land + 14.0).clamp(24.0, MOST_REACH)
+    }
+
+    /// True when the place lies in the picture.
+    pub fn covers(&self, place: Vec3) -> bool {
+        self.reach > 0.0 && place.x.abs().max(place.z.abs()) < self.reach
+    }
+
+    /// A shell hit the ground: `size` metres is the explosion, not the hole.
+    pub fn crater(&mut self, place: Vec3, size: f32, seed: f32) {
+        self.hole(place.xz(), (size * 0.27).clamp(0.3, 6.0), CRATER, (0.50 + size * 0.09).min(1.0), seed);
+    }
+
+    /// `wide` is the way from the middle to the edge of the hole.
+    fn hole(&mut self, at: Vec2, wide: f32, kind: f32, strength: f32, seed: f32) {
+        self.add(Stroke { at, way: Vec2::from_angle(seed * TAU), half: Vec2::splat(wide * 3.6), kind, strength, along: wide, seed });
+    }
+
+    /// Fire and soot without a hole.
+    pub fn burn(&mut self, place: Vec3, size: f32, seed: f32) {
+        self.add(Stroke { at: place.xz(), way: Vec2::from_angle(seed * TAU), half: Vec2::splat(size * 0.5), kind: BURN,
+                          strength: 0.85, along: 0.0, seed });
+    }
+
+    fn add(&mut self, stroke: Stroke) {
+        if self.fresh.len() < MOST_NEW && stroke.at.is_finite() && self.reach > 0.0
+            && stroke.at.abs().max_element() < self.reach + stroke.half.max_element()
+        {
+            self.fresh.push(stroke);
+        }
+    }
+
+}
+
+/// A piece of a rut between two places.
+fn piece(from: Vec2, to: Vec2, half: f32, kind: f32, strength: f32, along: f32, seed: f32) -> Stroke {
+    let long = from.distance(to);
+    let way = (to - from).normalize_or(Vec2::Y);
+    Stroke { at: (from + to) * 0.5, way, half: Vec2::new(half * BESIDE, long * 0.5 + OVERLAP),
+             kind, strength, along: along + long * 0.5, seed }
+}
+
+pub fn plugin(app: &mut App) {
+    app.init_resource::<Tracks>()
+        .add_observer(|_: On<crate::flow::DexRoundCleared>, mut tracks: ResMut<Tracks>| tracks.anew = true)
+        .add_systems(PreStartup, make_picture)
+        .add_systems(PostUpdate, (begin_map, press).chain().after(TransformSystems::Propagate));
+    if let Some(render) = app.get_sub_app_mut(RenderApp) {
+        render.init_resource::<Waiting>()
+            .init_resource::<Painter>()
+            .add_systems(ExtractSchedule, hand_over)
+            .add_systems(Render, paint.after(RenderSystems::PrepareAssets).before(RenderSystems::Render));
+    }
+}
+
+fn make_picture(mut images: ResMut<Assets<Image>>) {
+    let size = Extent3d { width: SIDE, height: SIDE, depth_or_array_layers: 1 };
+    let mut picture = Image::new_uninit(size, TextureDimension::D2, TextureFormat::Rgba8Unorm,
+                                        RenderAssetUsages::default());
+    picture.texture_descriptor.mip_level_count = LEVELS;
+    picture.texture_descriptor.usage |= TextureUsages::RENDER_ATTACHMENT;
+    picture.sampler = ImageSampler::Descriptor(ImageSamplerDescriptor {
+        address_mode_u: ImageAddressMode::ClampToEdge, address_mode_v: ImageAddressMode::ClampToEdge,
+        mag_filter: ImageFilterMode::Linear, min_filter: ImageFilterMode::Linear,
+        mipmap_filter: ImageFilterMode::Linear, anisotropy_clamp: 8, ..default()
+    });
+    let _ = images.insert(&TRACKS, picture);
+}
+
+// ---------------------------------------------------------------------------
+// Who drove here before
+// ---------------------------------------------------------------------------
+
+/// A new ground is clean, but for the tracks of those who came through before the game began.
+fn begin_map(air: Res<DexAir>, roads: Res<Roads>, mut tracks: ResMut<Tracks>,
+             mut known: Local<(f32, f32, &'static str, f32)>) {
+    let laid: f32 = roads.0.iter().flat_map(|(_, strip)| strip.line()).map(|at| at.x * 1.3 + at.y * 0.7 + 1.0).sum();
+    let now = (air.land, air.hills, air.map, laid);
+    if (*known == now && !tracks.anew) || air.land <= 0.0 {
+        return;
+    }
+    let same_land = !std::mem::take(&mut tracks.anew) && (known.0, known.1, known.2) == (now.0, now.1, now.2);
+    *known = now;
+    if !same_land {
+        tracks.reach = Tracks::reach_of(air.land);
+        tracks.wipe = true;
+        tracks.fresh.clear();
+    }
+    if !air.around.is_empty() || !MODELS.iter().any(|model| gear(model).is_some()) {
+        return;
+    }
+    let tracked = MODELS.iter().any(|model| matches!(gear(model), Some(Gear::Chains)));
+    for (number, (_, strip)) in roads.0.iter().enumerate() {
+        if strip.paved {
+            continue;
+        }
+        // All keep to one pair of ruts, and those get deep and here and there wider. In a few places
+        // somebody has passed beside them, and came back.
+        let of_way = number as f32 * 7.3 + air.hills;
+        let room = (strip.half - 1.3).max(0.0);
+        let gauge = (strip.half * 0.55).clamp(0.45, 0.95);
+        for (pass, (wide, deep)) in [(0.34, 1.0), (0.27, 0.85), (0.20, 0.55)].into_iter().enumerate() {
+            let seed = of_way + pass as f32 * 3.1;
+            let line = |walked: f32| (noise(walked * 0.045, of_way) - 0.5) * 0.5 * room + leaves(pass, walked, seed) * room.min(2.0);
+            drive(&mut tracks, strip.line(), gauge, line, wide, OLD_RUT, deep, seed);
+        }
+    }
+    if !same_land {
+        cross_country(&mut tracks, &air, tracked);
+        if tracked {
+            old_holes(&mut tracks, &air, &roads);
+        }
+    }
+}
+
+/// How far a pass keeps from the ruts of all: the second one makes them uneven, the third one leaves
+/// them now and then, and elsewhere it lies in them and is not seen.
+fn leaves(pass: usize, walked: f32, seed: f32) -> f32 {
+    match pass {
+        0 => 0.0,
+        1 => (noise(walked * 0.13, seed) - 0.5) * 0.30,
+        _ => {
+            let away = ((noise(walked * 0.035, seed) - 0.56) * 5.0).clamp(0.0, 1.0);
+            away * away * (3.0 - 2.0 * away) * if noise(walked * 0.012, seed + 40.0) > 0.5 { 0.9 } else { -0.9 }
+        }
+    }
+}
+
+/// Where tanks drive, shells have fallen before: a few old holes, some of them in pairs, none on a road.
+fn old_holes(tracks: &mut Tracks, air: &DexAir, roads: &Roads) {
+    let reach = air.land.min(MOST_REACH) * 0.92;
+    let count = (reach / 9.0).clamp(4.0, 26.0) as i32;
+    let mut before = Vec2::ZERO;
+    for number in 0..count {
+        let chance = |what: i32| dice(number * 17 + what, air.hills as i32 + 733);
+        let mut at = (Vec2::new(chance(1), chance(2)) * 2.0 - 1.0) * reach;
+        if number % 3 == 2 {
+            at = before + Vec2::from_angle(chance(3) * TAU) * (5.0 + chance(4) * 5.0);
+        }
+        before = at;
+        let wide = 0.9 + 1.7 * chance(5) * chance(5);
+        if !roads.0.iter().any(|(_, strip)| strip.holds(at, wide * 1.8)) {
+            let kind = if air.is_snowy() { SNOWED_CRATER } else { OLD_CRATER };
+            tracks.hole(at, wide, kind, 0.75 + 0.25 * chance(6), chance(7) * 90.0);
+        }
+    }
+}
+
+/// A few old tracks run over the open ground, in wide curves from edge to edge.
+fn cross_country(tracks: &mut Tracks, air: &DexAir, tracked: bool) {
+    let reach = air.land.min(MOST_REACH);
+    let count = (reach / 22.0).clamp(2.0, 8.0) as i32;
+    for number in 0..count {
+        let chance = |what: i32| dice(number * 13 + what, air.hills as i32 + 401);
+        let start = Vec2::from_angle(chance(1) * TAU) * reach * 1.5;
+        let start = start.clamp(Vec2::splat(-reach), Vec2::splat(reach));
+        let goal = -start * (0.4 + chance(2) * 0.6) + Vec2::from_angle(chance(3) * TAU) * reach * 0.5;
+        let side = (goal - start).perp().normalize_or(Vec2::X);
+        let swing = (chance(4) - 0.5) * reach * 0.9;
+        let long = start.distance(goal);
+        let steps = (long / 1.6).ceil().max(2.0) as usize;
+        let line: Vec<Vec2> = (0..=steps).map(|step| {
+            let t = step as f32 / steps as f32;
+            start.lerp(goal, t) + side * ((t * PI).sin() * swing + (noise(t * 6.0, chance(5) * 90.0) - 0.5) * 7.0)
+        }).collect();
+        let heavy = tracked && number % 3 != 2;
+        let (gauge, half) = if heavy { (1.25, 0.24) } else { (0.85, 0.14) };
+        let (chain, wider) = chain_on(air);
+        let (kind, half) = (if heavy { chain } else { WHEEL }, half * wider);
+        drive(tracks, &line, gauge, |_| 0.0, half, kind, 0.45 + 0.3 * chance(6), chance(7) * 50.0);
+    }
+}
+
+/// How a chain marks this ground, and how much wider than on hard earth.
+fn chain_on(air: &DexAir) -> (f32, f32) {
+    if air.is_snowy() { (SNOW_CHAIN, 1.35) } else { (CHAIN, 1.0) }
+}
+
+/// A track begins faintly: how strong it is so many metres from its end.
+fn fade(far: f32, over: f32) -> f32 {
+    let part = (far / over).clamp(0.0, 1.0);
+    0.10 + 0.90 * part
+}
+
+/// The newest metres are pressed faintly, and wholly when it has driven on: so where it stops for
+/// good, or is gone, its track runs out. `lines`: how many ruts lie side by side in `fresh`.
+fn ripen(fresh: &mut VecDeque<Stroke>, lines: usize, mut press: impl FnMut(Stroke)) {
+    let Some(newest) = fresh.len().checked_sub(lines) else { return; };
+    let ends: Vec<Vec2> = fresh.iter().skip(newest).map(|stroke| stroke.at).collect();
+    let mut done = 0;
+    for (number, stroke) in fresh.iter().enumerate() {
+        let far = stroke.at.distance(ends[number % lines]);
+        press(Stroke { strength: stroke.strength * fade(far, FRONT), ..*stroke });
+        // A tank that turns on the spot comes back to where it was.
+        if far >= FRONT && number == done {
+            done += 1;
+        }
+    }
+    let most = (fresh.len() - lines).min(40);
+    fresh.drain(..(done - done % lines).max(fresh.len() - lines - most));
+}
+
+/// Two ruts along a line, `aside` metres beside it.
+#[allow(clippy::too_many_arguments)]
+fn drive(tracks: &mut Tracks, line: &[Vec2], gauge: f32, aside: impl Fn(f32) -> f32, half: f32, kind: f32,
+         strength: f32, seed: f32) {
+    let mut walked = 0.0;
+    let long: f32 = line.windows(2).map(|pair| pair[0].distance(pair[1])).sum();
+    let mut last: Option<[Vec2; 2]> = None;
+    for number in 0..line.len() {
+        let before = line[number.saturating_sub(1)];
+        let after = line[(number + 1).min(line.len() - 1)];
+        let side = (after - before).normalize_or(Vec2::Y).perp();
+        let middle = line[number] + side * aside(walked);
+        let now = [middle - side * gauge, middle + side * gauge];
+        if let Some(last) = last {
+            // Here and there the ground was too hard to take it.
+            let fades = strength * (0.55 + 0.75 * noise(walked * 0.11, seed));
+            // `walked` is where this piece ends. Near the ends of the track it is cut into short ones.
+            let gone = before.distance(line[number]);
+            let ends = walked - gone < FADE || long - walked < FADE;
+            let steps = if ends { (gone / LONGEST).ceil().clamp(1.0, 24.0) } else { 1.0 };
+            for step in 0..steps as i32 {
+                let [from, to] = [step as f32 / steps, (step as f32 + 1.0) / steps];
+                let middle = walked - gone * (1.0 - (from + to) * 0.5);
+                let strength = (fades * fade(middle, FADE) * fade(long - middle, FADE)).min(1.0);
+                for hand in 0..2 {
+                    let [a, b] = [from, to].map(|part| last[hand].lerp(now[hand], part));
+                    tracks.add(piece(a, b, half, kind, strength, walked - gone * (1.0 - from), seed + hand as f32));
+                }
+            }
+        }
+        walked += line[number].distance(line[(number + 1).min(line.len() - 1)]);
+        last = Some(now);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Who drives and walks here now
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Gear {
+    Chains,
+    Wheels,
+    /// A bicycle.
+    OneLine,
+    Feet,
+}
+
+/// What a model leaves on the ground; nothing when it flies, swims or stands.
+fn gear(model: &DexModel) -> Option<Gear> {
+    let name = format!("{} {}", model.role, model.name).to_lowercase();
+    let has = |words: &[&str]| words.iter().any(|word| name.contains(word));
+    if model.moves == "fly" || model.moves == "swim" || model.used == "backdrop"
+        || has(&["drone", "plane", "copter", "heli", "jet", "ship", "boat", "raft", "canoe", "hover", "balloon", "train"])
+    {
+        return None;
+    }
+    match model.kind {
+        "character" => Some(Gear::Feet),
+        "vehicle" if has(&["tank", "panzer", "track", "chain", "dozer", "excavator", "crawler", "sherman", "tiger",
+                           "panther", "t34", "t-34", "abrams", "ifv", "bradley", "spg", "self-propelled"]) => Some(Gear::Chains),
+        "vehicle" if has(&["bike", "bicycle", "motorcycle", "scooter"]) => Some(Gear::OneLine),
+        "vehicle" => Some(Gear::Wheels),
+        _ => None,
+    }
+}
+
+/// Where a mover pressed the ground last.
+struct Path {
+    left: Vec2,
+    right: Vec2,
+    walked: f32,
+    /// Metres since the track began.
+    since: f32,
+    /// The newest pieces: faint until the track has gone on.
+    fresh: VecDeque<Stroke>,
+    seed: f32,
+    hand: f32,
+}
+
+fn press(
+    air: Res<DexAir>,
+    mut tracks: ResMut<Tracks>,
+    mut fx: ResMut<crate::fx::Fx>,
+    movers: Query<(Entity, &DexModelIndex, &GlobalTransform, Option<&InheritedVisibility>, Option<&DexNumber>)>,
+    mut paths: Local<EntityHashMap<Path>>,
+) {
+    for (place, size, hole, seed) in fx.take_scars() {
+        if hole {
+            tracks.crater(place, size, seed);
+        } else {
+            tracks.burn(place, size, seed);
+        }
+    }
+    if tracks.reach <= 0.0 {
+        return;
+    }
+    if paths.len() > 1500 {
+        paths.retain(|entity, _| movers.contains(*entity));
+    }
+    let (chain, wider) = chain_on(&air);
+    for (entity, index, place, seen, number) in &movers {
+        let seed = number.map_or(0, |number| number.0) as f32 * 0.37 % 97.0;
+        let model = model_of(index);
+        let Some(gear) = gear(model) else { continue; };
+        let (scale, turned, at) = place.to_scale_rotation_translation();
+        if !at.is_finite() || !tracks.covers(at) || seen.is_some_and(|seen| !seen.get()) {
+            continue;
+        }
+        if at.y - ground_height(at, &air) > 0.55 {
+            paths.remove(&entity);
+            continue;
+        }
+        // The models look along +z.
+        let front = (turned * Vec3::Z).xz().normalize_or(Vec2::Y);
+        let side = -front.perp();
+        let middle = at.xz();
+        if gear == Gear::Feet {
+            step(&mut tracks, &mut paths, entity, seed, middle, model.height * scale.y);
+            continue;
+        }
+        let (width, long) = (model.width * scale.x, model.length * scale.z);
+        let (gauge, half, kind) = match gear {
+            Gear::Chains => ((width * 0.37).clamp(0.4, 2.2), (width * 0.072).clamp(0.13, 0.36) * wider, chain),
+            Gear::OneLine => (0.0, 0.05, WHEEL),
+            _ => ((width * 0.39).clamp(0.3, 1.6), (width * 0.065).clamp(0.09, 0.26) * wider, WHEEL),
+        };
+        // Wheels: the last axle is what remains to be seen.
+        let back = if gear == Gear::Wheels { middle - front * long * 0.28 } else { middle };
+        let now = [back - side * gauge, back + side * gauge];
+        let path = paths.entry(entity).or_insert(Path {
+            left: now[0], right: now[1], walked: 0.0, since: 0.0, fresh: VecDeque::new(), seed, hand: 0.0,
+        });
+        let gone = [path.left.distance(now[0]), path.right.distance(now[1])];
+        let most = gone[0].max(gone[1]);
+        // A jump is a new start.
+        if most > 7.0 {
+            (path.left, path.right, path.since) = (now[0], now[1], 0.0);
+            path.fresh.clear();
+            continue;
+        }
+        if most < 0.32 {
+            continue;
+        }
+        let (left, right, walked, seed) = (path.left, path.right, path.walked, path.seed);
+        // Whoever is fast comes far in a frame, and one long piece could not get stronger on its way.
+        let steps = (most / LONGEST).ceil().clamp(1.0, 12.0);
+        for step in 0..steps as i32 {
+            let [from, to] = [step as f32 / steps, (step as f32 + 1.0) / steps];
+            let strength = if gear == Gear::Chains { 1.0 } else { 0.8 } * fade(path.since + most * from, FADE);
+            path.fresh.push_back(piece(left.lerp(now[0], from), left.lerp(now[0], to), half, kind, strength, walked + most * from, seed));
+            if gauge > 0.0 {
+                path.fresh.push_back(piece(right.lerp(now[1], from), right.lerp(now[1], to), half, kind, strength,
+                                           walked + most * from, seed + 1.0));
+            }
+        }
+        ripen(&mut path.fresh, if gauge > 0.0 { 2 } else { 1 }, |stroke| tracks.add(stroke));
+        path.walked = (walked + most) % 900.0;
+        path.since += most;
+        (path.left, path.right) = (now[0], now[1]);
+    }
+}
+
+/// Left, right, left: one print for every step.
+fn step(tracks: &mut Tracks, paths: &mut EntityHashMap<Path>, entity: Entity, seed: f32, at: Vec2, height: f32) {
+    let height = height.clamp(0.3, 9.0);
+    let path = paths.entry(entity).or_insert(Path {
+        left: at, right: at, walked: 0.0, since: 0.0, fresh: VecDeque::new(), seed, hand: 1.0,
+    });
+    let gone = at - path.left;
+    let far = gone.length();
+    if far > height * 1.5 {
+        path.left = at;
+        return;
+    }
+    if far < height * 0.40 {
+        return;
+    }
+    path.left = at;
+    path.hand = -path.hand;
+    path.walked += 1.0;
+    let way = (gone / far).rotate(Vec2::from_angle((noise(path.walked * 0.9, path.seed) - 0.5) * 0.5));
+    let foot = Vec2::new(height * 0.052, height * 0.105);
+    let (hand, seed) = (path.hand, path.seed + path.walked);
+    tracks.add(Stroke { at: at + way.perp() * hand * height * 0.065, way, half: foot * 1.5, kind: FOOT, strength: 0.75,
+                        along: hand, seed });
+}
+
+// ---------------------------------------------------------------------------
+// Painting, on the graphics card
+// ---------------------------------------------------------------------------
+
+/// Strokes on their way to the graphics card.
+#[derive(Resource, Default)]
+struct Waiting {
+    strokes: Vec<Stroke>,
+    wipe: bool,
+    reach: f32,
+}
+
+fn hand_over(mut main: ResMut<MainWorld>, mut waiting: ResMut<Waiting>) {
+    let Some(mut tracks) = main.get_resource_mut::<Tracks>() else { return; };
+    if !tracks.wipe && tracks.fresh.is_empty() {
+        return;
+    }
+    if tracks.wipe {
+        tracks.wipe = false;
+        waiting.strokes.clear();
+        waiting.wipe = true;
+    }
+    waiting.reach = tracks.reach;
+    waiting.strokes.append(&mut tracks.fresh);
+}
+
+#[derive(Resource, Default)]
+struct Painter(Option<Tools>);
+
+struct Tools {
+    stamp: RenderPipeline,
+    clear: RenderPipeline,
+    smaller: RenderPipeline,
+    /// One view for each size of the picture, and what the next smaller one reads.
+    views: Vec<TextureView>,
+    reads: Vec<BindGroup>,
+    of: TextureId,
+    /// Corners of what was painted since the smaller sizes were last made, and frames until then.
+    dirty: Option<(Vec2, Vec2)>,
+    due: u32,
+}
+
+const STAMP: &str = r#"
+struct Given {
+    @location(0) place: vec4<f32>, // middle, right half
+    @location(1) more: vec4<f32>,  // front half, half its size in metres
+    @location(2) what: vec4<f32>,  // kind, strength, metres walked, seed
+}
+struct Passed {
+    @builtin(position) position: vec4<f32>,
+    @location(0) at: vec2<f32>,
+    @location(1) @interpolate(flat) half: vec2<f32>,
+    @location(2) @interpolate(flat) what: vec4<f32>,
+}
+
+@vertex
+fn corner(@builtin(vertex_index) number: u32, in: Given) -> Passed {
+    var corners = array<vec2<f32>, 6>(vec2(-1.0, -1.0), vec2(1.0, -1.0), vec2(1.0, 1.0),
+                                      vec2(-1.0, -1.0), vec2(1.0, 1.0), vec2(-1.0, 1.0));
+    let c = corners[number];
+    var out: Passed;
+    out.position = vec4(in.place.xy + in.place.zw * c.x + in.more.xy * c.y, 0.0, 1.0);
+    out.at = c * in.more.zw;
+    out.half = in.more.zw;
+    out.what = in.what;
+    return out;
+}
+
+fn dice(cell: vec2<f32>) -> f32 {
+    var mixed = fract(vec3(cell.x, cell.y, cell.x) * vec3(0.1031, 0.1030, 0.0973));
+    mixed += dot(mixed, mixed.yzx + 33.33);
+    return fract((mixed.x + mixed.y) * mixed.z);
+}
+
+fn noise(at: vec2<f32>) -> f32 {
+    let cell = floor(at);
+    let part = fract(at);
+    let soft = part * part * (3.0 - 2.0 * part);
+    return mix(mix(dice(cell), dice(cell + vec2(1.0, 0.0)), soft.x),
+               mix(dice(cell + vec2(0.0, 1.0)), dice(cell + vec2(1.0, 1.0)), soft.x), soft.y);
+}
+
+/// Round lumps of all sizes that lie beside and over each other: 1 in the middle of one, 0 between them.
+fn lumps_of(at: vec2<f32>) -> f32 {
+    let cell = floor(at);
+    var most = 0.0;
+    for (var y = -1.0; y < 1.5; y += 1.0) {
+        for (var x = -1.0; x < 1.5; x += 1.0) {
+            let there = cell + vec2(x, y);
+            let middle = there + 0.5 + (vec2(dice(there + 3.1), dice(there + 17.7)) - 0.5) * 0.9;
+            most = max(most, 1.0 - length(at - middle) / (0.45 + 0.50 * dice(there + 41.3)));
+        }
+    }
+    return most;
+}
+
+/// Noise around a circle, without a seam.
+fn around(way: vec2<f32>, often: f32, seed: f32) -> f32 {
+    return noise(way * often + seed * 7.13) * 0.65 + noise(way * often * 2.3 + seed * 3.7) * 0.35;
+}
+
+/// red = depth, green = thrown up, blue = broken, alpha = burnt
+@fragment
+fn stamp(in: Passed) -> @location(0) vec4<f32> {
+    let kind = i32(in.what.x + 0.5);
+    let strength = in.what.y;
+    let seed = in.what.w;
+    let p = in.at;
+    let pixel = max(fwidth(p.x) + fwidth(p.y), 0.001);
+    var out = vec4(0.0);
+    if kind == 0 || kind == 1 || kind == 5 || kind == 6 {
+        let w = in.half.x / 2.1;
+        let walked = in.what.z + p.y;
+        let hand = seed * 5.0 + sign(p.x) * 3.0;
+        // Its edge breaks off in large and in small pieces, most of all where many have driven.
+        let ragged = (noise(vec2(walked * 0.8, hand)) - 0.5) * 0.36 + (noise(vec2(walked * 2.7, hand + 9.0)) - 0.5) * 0.40
+            + (noise(vec2(walked * 7.0, hand + 17.0)) - 0.5) * 0.24;
+        let x = abs(p.x) / w + ragged * select(0.55, 1.0, kind == 5);
+        let soft = pixel / w * 0.7;
+        let inside = 1.0 - smoothstep(0.86 - soft, 1.06 + soft, x);
+        var pattern = 0.5;
+        var deep = 1.0;
+        if kind == 0 || kind == 6 {
+            // From above the rut of a chain is two fine lines: its edges cut deeper than its middle.
+            deep = mix(0.42, 1.0, smoothstep(0.38, 0.66, abs(p.x) / w));
+            // In snow it is one broad band.
+            if kind == 6 {
+                deep = mix(0.86, 1.0, smoothstep(0.38, 0.66, abs(p.x) / w));
+            }
+            // The plates of a chain, a little slanted, with the gap in the middle.
+            let plate = abs(fract((walked + abs(p.x) * 0.22) / 0.19) - 0.5) * 2.0;
+            let middle = smoothstep(0.05, 0.16, abs(p.x) / w);
+            pattern = smoothstep(0.30, 0.62, plate) * middle;
+            // Only here and there the ground is just soft enough to keep them.
+            pattern = mix(0.5, pattern, smoothstep(0.34, 0.66, noise(vec2(walked * 0.37, seed + 4.0))));
+            pattern = mix(0.5, pattern, clamp(0.10 / pixel - 0.6, 0.0, 1.0) * select(1.0, 0.40, kind == 6));
+        } else if kind == 1 {
+            let slant = select(-1.0, 1.0, p.x > 0.0);
+            let groove = abs(fract((walked * 1.0 + slant * p.x * 0.9) / 0.085) - 0.5) * 2.0;
+            pattern = mix(0.5, smoothstep(0.35, 0.65, groove), clamp(0.05 / pixel - 0.6, 0.0, 1.0));
+        }
+        let uneven = 0.72 + 0.28 * noise(vec2(walked * 0.55, seed));
+        let berm = smoothstep(0.94, 1.12, x) * (1.0 - smoothstep(1.12, 1.52, x))
+            * (0.45 + 0.85 * noise(vec2(walked * 3.1, seed * 2.0 + sign(p.x) * 11.0)));
+        // One piece goes over into the next: no edge across the track where it gets fainter or ends.
+        let ends = 1.0 - smoothstep(in.half.y - 0.24, in.half.y, abs(p.y));
+        // Crumbs of what was pressed out lie beside it, fewer and fewer.
+        let clods = noise(vec2(walked, p.x) * 6.5 + seed) * 0.6 + noise(vec2(walked, p.x) * 12.0 + seed) * 0.4;
+        let crumbs = smoothstep(0.0, 0.10, clods - 0.40 - 0.34 * (x - 0.9)) * smoothstep(0.80, 1.0, x) * (1.0 - smoothstep(1.4, 1.95, x));
+        // Where it is faint it is not a thin veil: it is there and gone again.
+        let patchy = noise(vec2(walked * 0.9, p.x / w * 0.8 + seed * 3.0)) * 0.65 + noise(vec2(walked * 3.1, p.x / w * 1.6 + seed)) * 0.35;
+        // And it gets narrower towards its end, so that no edge goes across it.
+        let holds = smoothstep(0.0, 0.70, strength * 1.55 - patchy * 0.85 - (1.0 - strength) * 0.55 * min(x, 1.2)) * ends;
+        // Ruts fill the lower half of the numbers.
+        out.r = inside * mix(0.52, 1.0, pattern) * deep * uneven * strength * holds * 0.5;
+        out.g = max(berm * 0.75, crumbs * 0.55) * strength * holds * 0.5;
+        out.b = max(max(inside * 0.95, berm * 0.75) * uneven, crumbs * 0.90) * strength * holds;
+        if kind == 6 {
+            // The slush does not stay between the rims.
+            let splashed = (1.0 - smoothstep(0.95, 1.55, x)) * smoothstep(0.30, 0.75, noise(vec2(walked * 4.0, p.x * 7.0 + seed)));
+            out.b = max(out.b, splashed * strength * 0.70 * holds);
+        }
+    } else if kind == 2 {
+        // Sole and heel.
+        let q = p / (in.half / 1.5);
+        let sole = length((q - vec2(0.0, 0.32)) / vec2(0.92, 0.68));
+        let heel = length((q + vec2(0.0, 0.62)) / vec2(0.72, 0.38));
+        let shape = min(sole, heel);
+        let soft = pixel / in.half.x;
+        out.r = (1.0 - smoothstep(0.80 - soft, 1.05 + soft, shape)) * strength * 0.31;
+        out.g = smoothstep(0.95, 1.15, shape) * (1.0 - smoothstep(1.15, 1.5, shape)) * strength * 0.11;
+        out.b = out.r * 0.90;
+    } else if kind == 3 || kind == 7 || kind == 8 {
+        let hole = in.what.z;
+        // No two are alike: one is long, one has a high rim, one has thrown nearly all to one side.
+        let luck = vec3(dice(vec2(seed, 1.7)), dice(vec2(seed, 5.1)), dice(vec2(seed, 9.4)));
+        let far = length(p * vec2(1.0 + 0.45 * luck.x, 1.0)) / hole;
+        let way = p / max(length(p), 1e-3);
+        let lobes = around(way, 2.6, seed);
+        let turned = vec2(p.x * 0.80 + p.y * 0.60, p.y * 0.80 - p.x * 0.60);
+        let sharp = noise(p * 4.1 + seed) * 0.30 + 0.70 * max(lumps_of(turned * 2.6 + seed), 0.85 * lumps_of(p * 5.3 + seed));
+        // Rain has washed the old ones round, and fallen snow has filled them: a soft dell.
+        let clods = mix(0.5, sharp, select(select(1.0, 0.55, kind == 7), 0.22, kind == 8));
+        let edge = far * (0.76 + 0.50 * lobes) + (clods - 0.5) * 0.22 * smoothstep(0.3, 0.9, far);
+        let side = 0.5 + 0.5 * dot(way, vec2(0.0, 1.0));
+        // A bowl with a round bottom and a wall that is steepest below the rim.
+        let bowl = 1.0 - smoothstep(0.05, 0.98, edge);
+        let rim = smoothstep(0.80, 1.02, edge) * (1.0 - smoothstep(1.04, 1.70, edge));
+        // Earth is thrown out in rays.
+        let ray = smoothstep(0.42, 0.80, around(way, 6.5, seed + 3.0));
+        // Beyond the rim it lies in single clods, fewer and fewer.
+        // (Never nearer than the rim: a step that runs backwards would fill the whole way out.)
+        let reach = max((1.7 + 1.6 * ray) * mix(1.0, 0.55 + 0.75 * side, luck.y), 1.35);
+        let far_out = smoothstep(1.05, reach, edge);
+        let lumps = smoothstep(0.22 + 0.44 * far_out, 0.38 + 0.44 * far_out, clods);
+        let thrown = mix(1.0, lumps, smoothstep(0.95, 1.35, edge)) * (1.0 - smoothstep(0.75, 1.0, far_out));
+        let fresh = select(0.0, 1.0, kind == 3);
+        out.r = bowl * (0.90 + 0.15 * clods) * strength * select(1.0, 0.66, kind == 8);
+        out.g = rim * (0.45 + 0.9 * clods) * strength * (0.45 + 0.75 * luck.z);
+        out.b = thrown * min(strength * 1.25, 1.0) * mix(select(0.75, 0.22, kind == 8), 1.0, fresh)
+            * (1.0 - smoothstep(3.0, 3.5, length(p) / hole));
+        // Soot is thick in the middle, and a veil of it and of dust goes far out, softly.
+        let near_soot = (1.0 - smoothstep(0.35, 1.35 + 1.5 * ray, edge)) * (0.55 + 0.45 * clods);
+        let cloudy = noise(p / hole * 1.1 + seed) * 0.6 + noise(p / hole * 2.7 + seed) * 0.4;
+        let veil = (1.0 - smoothstep(0.6, 3.3, far * (0.70 + 0.55 * lobes) + (cloudy - 0.5) * 1.3)) * (0.42 + 0.30 * ray) * (0.6 + 0.5 * clods);
+        out.a = max(near_soot, veil) * strength * fresh * (1.0 - smoothstep(3.0, 3.5, length(p) / hole));
+    } else {
+        let far = length(p) / in.half.x;
+        let way = p / max(length(p), 1e-3);
+        let edge = far * (0.75 + 0.6 * around(way, 3.0, seed)) + (noise(p * 2.7 + seed) - 0.5) * 0.35;
+        let soot = (1.0 - smoothstep(0.25, 0.95, edge)) * strength;
+        out.a = soot;
+        out.b = soot * 0.35;
+    }
+    return clamp(out, vec4(0.0), vec4(1.0));
+}
+
+/// Before a shell has torn its hole: whatever was pressed into the ground there is gone, and buried
+/// for some way around it. This is what is left of it.
+@fragment
+fn clear_away(in: Passed) -> @location(0) vec4<f32> {
+    let p = in.at;
+    let far = length(p) / in.what.z * (0.76 + 0.50 * around(p / max(length(p), 1e-3), 2.6, in.what.w));
+    let clods = noise(p * 5.0 + in.what.w) * 0.6 + noise(p * 11.0 + in.what.w) * 0.4;
+    let left = smoothstep(1.15, 2.1, far + (clods - 0.5) * 0.9);
+    return vec4(left, left, left, mix(left, 1.0, 0.5));
+}
+"#;
+
+const SMALLER: &str = r#"
+@group(0) @binding(0) var picture: texture_2d<f32>;
+@group(0) @binding(1) var picture_sampler: sampler;
+
+@vertex
+fn corner(@builtin(vertex_index) number: u32) -> @builtin(position) vec4<f32> {
+    return vec4(f32(number & 1u) * 4.0 - 1.0, f32(number >> 1u) * 4.0 - 1.0, 0.0, 1.0);
+}
+
+@fragment
+fn half(@builtin(position) at: vec4<f32>) -> @location(0) vec4<f32> {
+    let size = vec2<f32>(textureDimensions(picture));
+    return textureSampleLevel(picture, picture_sampler, at.xy * 2.0 / size, 0.0);
+}
+"#;
+
+fn module(device: &RenderDevice, source: &'static str) -> ShaderModule {
+    device.create_and_validate_shader_module(ShaderModuleDescriptor {
+        label: Some("dex tracks"), source: ShaderSource::Wgsl(source.into()),
+    })
+}
+
+fn tools(device: &RenderDevice, picture: &GpuImage) -> Tools {
+    let target = |blend| [Some(ColorTargetState { format: TextureFormat::Rgba8Unorm, blend, write_mask: ColorWrites::ALL })];
+    let deepest = BlendComponent { src_factor: BlendFactor::One, dst_factor: BlendFactor::One, operation: BlendOperation::Max };
+    let attributes = [0, 1, 2].map(|number| VertexAttribute {
+        format: VertexFormat::Float32x4, offset: number as u64 * 16, shader_location: number,
+    });
+    let stamps = module(device, STAMP);
+    let nothing = device.create_pipeline_layout(&PipelineLayoutDescriptor {
+        label: None, bind_group_layouts: &[], immediate_size: 0,
+    });
+    // What is there times what the stamp leaves of it.
+    let less = BlendComponent { src_factor: BlendFactor::Zero, dst_factor: BlendFactor::Src, operation: BlendOperation::Add };
+    let stamping = |entry: &str, blend: BlendComponent| device.create_render_pipeline(&RawRenderPipelineDescriptor {
+        label: Some("dex tracks"), layout: Some(&nothing),
+        vertex: RawVertexState {
+            module: &stamps, entry_point: Some("corner"), compilation_options: Default::default(),
+            buffers: &[Some(RawVertexBufferLayout { array_stride: 48, step_mode: VertexStepMode::Instance, attributes: &attributes })],
+        },
+        primitive: PrimitiveState::default(), depth_stencil: None, multisample: MultisampleState::default(),
+        fragment: Some(RawFragmentState {
+            module: &stamps, entry_point: Some(entry), compilation_options: Default::default(),
+            targets: &target(Some(BlendState { color: blend, alpha: blend })),
+        }),
+        multiview_mask: None, cache: None,
+    });
+    let (stamp, clear) = (stamping("stamp", deepest), stamping("clear_away", less));
+    let halves = module(device, SMALLER);
+    let reading = device.create_bind_group_layout("dex tracks", &[
+        BindGroupLayoutEntry {
+            binding: 0, visibility: ShaderStages::FRAGMENT, count: None,
+            ty: BindingType::Texture { sample_type: TextureSampleType::Float { filterable: true },
+                                       view_dimension: TextureViewDimension::D2, multisampled: false },
+        },
+        BindGroupLayoutEntry {
+            binding: 1, visibility: ShaderStages::FRAGMENT, count: None,
+            ty: BindingType::Sampler(SamplerBindingType::Filtering),
+        },
+    ]);
+    let layout = device.create_pipeline_layout(&PipelineLayoutDescriptor {
+        label: None, bind_group_layouts: &[Some(&reading)], immediate_size: 0,
+    });
+    let smaller = device.create_render_pipeline(&RawRenderPipelineDescriptor {
+        label: Some("dex tracks smaller"), layout: Some(&layout),
+        vertex: RawVertexState { module: &halves, entry_point: Some("corner"), compilation_options: Default::default(), buffers: &[] },
+        primitive: PrimitiveState::default(), depth_stencil: None, multisample: MultisampleState::default(),
+        fragment: Some(RawFragmentState {
+            module: &halves, entry_point: Some("half"), compilation_options: Default::default(), targets: &target(None),
+        }),
+        multiview_mask: None, cache: None,
+    });
+    let views: Vec<TextureView> = (0..LEVELS).map(|level| picture.texture.create_view(&TextureViewDescriptor {
+        base_mip_level: level, mip_level_count: Some(1), ..default()
+    })).collect();
+    let sampler = device.create_sampler(&SamplerDescriptor {
+        mag_filter: FilterMode::Linear, min_filter: FilterMode::Linear, ..default()
+    });
+    let reads = views.iter().map(|view| device.create_bind_group("dex tracks", &reading, &[
+        BindGroupEntry { binding: 0, resource: BindingResource::TextureView(view) },
+        BindGroupEntry { binding: 1, resource: BindingResource::Sampler(&sampler) },
+    ])).collect();
+    Tools { stamp, clear, smaller, views, reads, of: picture.texture.id(), dirty: None, due: 0 }
+}
+
+/// The strokes in their order, cut where a hole begins and ends: a hole takes away what was pressed
+/// there before it, and nothing of what comes after it.
+fn in_turns(strokes: &[Stroke]) -> Vec<(bool, std::ops::Range<u32>)> {
+    let mut turns: Vec<(bool, std::ops::Range<u32>)> = Vec::new();
+    for (number, stroke) in strokes.iter().enumerate() {
+        let (hole, number) = (stroke.kind == CRATER || stroke.kind == OLD_CRATER || stroke.kind == SNOWED_CRATER, number as u32);
+        match turns.last_mut() {
+            Some((false, part)) if !hole => part.end = number + 1,
+            _ => turns.push((hole, number..number + 1)),
+        }
+    }
+    turns
+}
+
+/// The new strokes go into the picture, and now and then its smaller copies follow.
+fn paint(
+    device: Res<RenderDevice>,
+    queue: Res<RenderQueue>,
+    images: Res<RenderAssets<GpuImage>>,
+    mut waiting: ResMut<Waiting>,
+    mut painter: ResMut<Painter>,
+) {
+    let Some(picture) = images.get(TRACKS.id()) else { return; };
+    if painter.0.as_ref().is_none_or(|tools| tools.of != picture.texture.id()) {
+        painter.0 = Some(tools(&device, picture));
+    }
+    let Some(tools) = &mut painter.0 else { return; };
+    tools.due = tools.due.saturating_sub(1);
+    // Every third frame is enough for the eye, and spares the card a change of the whole picture.
+    if tools.due % 3 != 0 && !waiting.wipe {
+        return;
+    }
+    let shrink = tools.due == 0 && (tools.dirty.is_some() || waiting.wipe || !waiting.strokes.is_empty());
+    if !waiting.wipe && waiting.strokes.is_empty() && !shrink {
+        return;
+    }
+    let mut work = device.create_command_encoder(&CommandEncoderDescriptor { label: Some("dex tracks") });
+    let reach = waiting.reach.max(1.0);
+    let mut data: Vec<u8> = Vec::with_capacity(waiting.strokes.len() * 48);
+    for stroke in &waiting.strokes {
+        // North is up in the picture: its v runs along +z.
+        let flat = |way: Vec2| Vec2::new(way.x, -way.y) / reach;
+        let side = Vec2::new(stroke.way.y, -stroke.way.x);
+        let (middle, right, front) = (flat(stroke.at), flat(side * stroke.half.x), flat(stroke.way * stroke.half.y));
+        for value in [middle.x, middle.y, right.x, right.y, front.x, front.y, stroke.half.x, stroke.half.y,
+                      stroke.kind, stroke.strength, stroke.along, stroke.seed] {
+            data.extend_from_slice(&value.to_ne_bytes());
+        }
+        let size = Vec2::splat(stroke.half.length());
+        let (low, high) = (stroke.at - size, stroke.at + size);
+        tools.dirty = Some(tools.dirty.map_or((low, high), |(a, b)| (a.min(low), b.max(high))));
+    }
+    let wipe = waiting.wipe;
+    if wipe {
+        tools.dirty = Some((Vec2::splat(-reach), Vec2::splat(reach)));
+    }
+    {
+        let load = if wipe { LoadOp::Clear(LinearRgba::NONE.into()) } else { LoadOp::Load };
+        let mut pass = work.begin_render_pass(&RenderPassDescriptor {
+            label: Some("dex tracks"),
+            color_attachments: &[Some(RenderPassColorAttachment {
+                view: &tools.views[0], depth_slice: None, resolve_target: None,
+                ops: Operations { load, store: StoreOp::Store },
+            })],
+            depth_stencil_attachment: None, timestamp_writes: None, occlusion_query_set: None, multiview_mask: None,
+        });
+        if !data.is_empty() {
+            let buffer = device.create_buffer_with_data(&BufferInitDescriptor {
+                label: Some("dex tracks"), contents: &data, usage: BufferUsages::VERTEX,
+            });
+            pass.set_vertex_buffer(0, *buffer.slice(..));
+            for (holes, part) in in_turns(&waiting.strokes) {
+                if holes {
+                    pass.set_pipeline(&tools.clear);
+                    pass.draw(0..6, part.clone());
+                }
+                pass.set_pipeline(&tools.stamp);
+                pass.draw(0..6, part);
+            }
+        }
+    }
+    if shrink {
+        tools.due = 6;
+        if let Some((low, high)) = tools.dirty.take() {
+            let whole = SIDE as f32;
+            let pixel = |value: f32| ((value / reach * 0.5 + 0.5) * whole).clamp(0.0, whole);
+            let (left, top) = (pixel(low.x) as u32, pixel(low.y) as u32);
+            let (right, bottom) = (pixel(high.x).ceil() as u32, pixel(high.y).ceil() as u32);
+            for level in 1..LEVELS as usize {
+                let size = SIDE >> level;
+                let (x, y) = ((left >> level).saturating_sub(1), (top >> level).saturating_sub(1));
+                let (x, y) = (x.min(size - 1), y.min(size - 1));
+                let (wide, high) = (((right >> level) + 2).min(size) - x, ((bottom >> level) + 2).min(size) - y);
+                let mut pass = work.begin_render_pass(&RenderPassDescriptor {
+                    label: Some("dex tracks smaller"),
+                    color_attachments: &[Some(RenderPassColorAttachment {
+                        view: &tools.views[level], depth_slice: None, resolve_target: None,
+                        ops: Operations { load: LoadOp::Load, store: StoreOp::Store },
+                    })],
+                    depth_stencil_attachment: None, timestamp_writes: None, occlusion_query_set: None, multiview_mask: None,
+                });
+                pass.set_pipeline(&tools.smaller);
+                pass.set_scissor_rect(x, y, wide.max(1), high.max(1));
+                pass.set_bind_group(0, &tools.reads[level - 1], &[]);
+                pass.draw(0..3, 0..1);
+            }
+        }
+    }
+    queue.submit([work.finish()]);
+    waiting.strokes.clear();
+    waiting.wipe = false;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn model(kind: &'static str, role: &'static str, moves: &'static str) -> DexModel {
+        DexModel { role, name: role, kind, height: 2.0, width: 3.0, length: 6.0, animated: false, path: "", texture: "", far: 0, far_points: 0,
+                   materials: &[], look_of: role, used: "", map: "", moves, armed: false, clips: None }
+    }
+
+    #[test]
+    fn everybody_leaves_the_right_tracks() {
+        assert_eq!(gear(&model("vehicle", "enemy-tank", "")), Some(Gear::Chains));
+        assert_eq!(gear(&model("vehicle", "supply-truck", "")), Some(Gear::Wheels));
+        assert_eq!(gear(&model("vehicle", "observer-drone", "fly")), None);
+        assert_eq!(gear(&model("vehicle", "fishing-boat", "")), None);
+        assert_eq!(gear(&model("character", "rifleman", "walk")), Some(Gear::Feet));
+        assert_eq!(gear(&model("character", "gull", "fly")), None);
+        assert_eq!(gear(&model("building", "barn", "")), None);
+    }
+
+    #[test]
+    fn strokes_stay_on_the_picture() {
+        let mut tracks = Tracks::default();
+        tracks.crater(Vec3::ZERO, 4.0, 0.5);
+        assert!(tracks.fresh.is_empty(), "there is no ground yet");
+        tracks.reach = Tracks::reach_of(75.0);
+        tracks.crater(Vec3::ZERO, 4.0, 0.5);
+        tracks.burn(Vec3::new(400.0, 0.0, 0.0), 3.0, 0.1);
+        tracks.burn(Vec3::NAN, 3.0, 0.1);
+        assert_eq!(tracks.fresh.len(), 1);
+        assert!(tracks.covers(Vec3::new(80.0, 0.0, -80.0)) && !tracks.covers(Vec3::new(95.0, 0.0, 0.0)));
+    }
+
+    #[test]
+    fn a_track_begins_and_ends_faintly() {
+        let half = fade(FADE * 0.5, FADE);
+        assert!(fade(0.0, FADE) < 0.15 && half > 0.4 && half < 0.7 && fade(30.0, FADE) == 1.0);
+        assert!((5.0..9.0).contains(&FADE), "about one tank");
+        let mut tracks = Tracks { reach: 90.0, ..default() };
+        let line: Vec<Vec2> = (0..40).map(|step| Vec2::new(step as f32 - 20.0, 0.0)).collect();
+        drive(&mut tracks, &line, 1.0, |_| 0.0, 0.2, CHAIN, 1.0, 3.0);
+        let strong: Vec<f32> = tracks.fresh.iter().map(|stroke| stroke.strength).collect();
+        let (last, middle) = (strong.len() - 1, strong.len() / 2);
+        assert!(strong.len() > 39 * 2 && strong[0] < strong[middle] * 0.5 && strong[last] < strong[middle] * 0.6, "{strong:?}");
+        // Step by step, or there is a line across the track.
+        assert!((2..=last).all(|at| (strong[at] - strong[at - 2]).abs() < 0.4), "{strong:?}");
+    }
+
+    #[test]
+    fn where_it_stops_a_track_runs_out() {
+        let (mut fresh, mut pressed) = (VecDeque::new(), Vec::<Stroke>::new());
+        for step in 0..60 {
+            let [from, to] = [step, step + 1].map(|at| Vec2::new(at as f32 * 0.4, 0.0));
+            for hand in 0..2 {
+                let aside = Vec2::Y * hand as f32 * 2.5;
+                fresh.push_back(piece(from + aside, to + aside, 0.3, CHAIN, 1.0, 0.0, hand as f32));
+            }
+            ripen(&mut fresh, 2, |stroke| pressed.push(stroke));
+            assert!(fresh.len() <= 28, "{}", fresh.len());
+        }
+        // What stays of all the presses on one spot is the strongest.
+        let stays = |at: f32| pressed.iter().filter(|stroke| (stroke.at.x - at).abs() < 0.21).map(|stroke| stroke.strength).fold(0.0, f32::max);
+        assert_eq!(stays(10.0), 1.0);
+        let end: Vec<f32> = (0..12).map(|step| stays(23.8 - step as f32 * 0.4)).collect();
+        assert!(end[0] < 0.15 && end.windows(2).all(|two| two[1] >= two[0] && two[1] - two[0] < 0.35) && end[11] > 0.9, "{end:?}");
+    }
+
+    #[test]
+    fn a_hole_takes_away_what_was_there_before_it() {
+        let stroke = |kind: f32| Stroke { kind, ..piece(Vec2::ZERO, Vec2::Y, 0.2, CHAIN, 1.0, 0.0, 0.0) };
+        let strokes = [CHAIN, FOOT, CRATER, OLD_CRATER, CHAIN, BURN, SNOWED_CRATER].map(stroke);
+        assert_eq!(in_turns(&strokes), [(false, 0..2), (true, 2..3), (true, 3..4), (false, 4..6), (true, 6..7)]);
+        assert!(in_turns(&[]).is_empty());
+    }
+
+    #[test]
+    fn a_way_is_one_pair_of_ruts() {
+        // How far each pass is beside the ruts of all, over a kilometre.
+        let far = |pass: usize| (0..1000).map(|at| leaves(pass, at as f32, 3.0 + pass as f32 * 3.1).abs()).collect::<Vec<_>>();
+        assert!(far(0).iter().all(|away| *away == 0.0) && far(1).iter().all(|away| *away < 0.16));
+        let beside = far(2).iter().filter(|away| **away > 0.1).count();
+        assert!((60..550).contains(&beside), "{beside}");
+    }
+
+    #[test]
+    fn snow_gives_way_over_the_whole_width_of_a_chain() {
+        let of = |kind: &'static str, snow: f32| chain_on(&DexAir { kind, snow, ..default() });
+        assert_eq!(of("grass", 0.0), (CHAIN, 1.0));
+        assert_eq!((of("snow", 0.0).0, of("dirt", 0.9).0), (SNOW_CHAIN, SNOW_CHAIN));
+        assert!(of("snow", 0.0).1 > 1.0);
+    }
+
+    #[test]
+    fn old_holes_keep_off_the_roads() {
+        let air = DexAir { land: 90.0, hills: 5.0, ..default() };
+        let line: Vec<Vec2> = (-60..=60).map(|step| Vec2::new(step as f32 * 1.5, 4.0)).collect();
+        let roads = Roads(vec![(Entity::PLACEHOLDER, crate::land::Strip::of(line.clone(), 3.0))]);
+        let mut tracks = Tracks { reach: 104.0, ..default() };
+        old_holes(&mut tracks, &air, &roads);
+        assert!((4..=14).contains(&tracks.fresh.len()), "{}", tracks.fresh.len());
+        for hole in &tracks.fresh {
+            assert!(hole.kind == OLD_CRATER && line.iter().all(|point| point.distance(hole.at) > 3.0 + hole.along));
+        }
+    }
+
+    #[test]
+    fn a_walker_puts_left_and_right() {
+        let (mut tracks, mut paths) = (Tracks { reach: 50.0, ..default() }, EntityHashMap::default());
+        for walked in 0..40 {
+            step(&mut tracks, &mut paths, Entity::PLACEHOLDER, 3.0, Vec2::new(0.0, walked as f32 * 0.1), 1.8);
+        }
+        assert!((4..=6).contains(&tracks.fresh.len()), "{}", tracks.fresh.len());
+        assert!(tracks.fresh.windows(2).all(|pair| pair[0].at.x * pair[1].at.x < 0.0));
+    }
+}

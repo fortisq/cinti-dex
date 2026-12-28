@@ -1,0 +1,738 @@
+//! Models by role: loading, spawning, their looks and textures. How they move is in
+//! moves.rs and parts.rs.
+
+use bevy::camera::primitives::{Aabb, MeshAabb};
+use bevy::camera::visibility::VisibilityRange;
+use bevy::ecs::system::SystemParam;
+use bevy::gltf::{Gltf, GltfMaterialName, GltfMesh};
+use bevy::math::Affine3A;
+use bevy::picking::mesh_picking::ray_cast::{MeshRayCast, MeshRayCastSettings, RayCastVisibility};
+use bevy::prelude::*;
+use bevy::world_serialization::{WorldInstanceReady, WorldInstanceSpawner};
+use std::{collections::HashMap, sync::atomic::{AtomicU32, Ordering}, sync::Mutex};
+
+use crate::moves::DexAnimationPlayer;
+use crate::parts::{fit_out, Found, Travel};
+use crate::look::DexAir;
+use crate::places::GROUNDS;
+use crate::scene::{DexActor, DexAnimationState, DexModel, CUTOUTS, GLOWS, MODELS};
+/// Play the attack clip once on this actor. The host removes it again.
+#[derive(Component, Default, Clone, Copy)]
+pub struct DexSwing;
+
+/// Turn the turret of this vehicle towards a point in the world. Remove it to rest.
+#[derive(Component, Clone, Copy)]
+pub struct DexAim(pub Vec3);
+
+/// Colours an actor's whole texture, for example to tell two armies apart.
+#[derive(Component, Clone, Copy)]
+pub struct DexTint(pub Color);
+
+/// Which entry of MODELS an actor shows; game code may rename its `DexActor` freely.
+#[derive(Component)]
+pub struct DexModelIndex(pub usize);
+
+/// The how-manieth model of this run it is, and with that the seed of its luck. The numbers of
+/// entities depend on what was loaded first, so a film made twice would not be the same film.
+#[derive(Component, Clone, Copy)]
+pub struct DexNumber(pub u32);
+
+static NUMBERS: AtomicU32 = AtomicU32::new(0);
+
+/// The model below its actor: what leans, while the actor stands where the game put it.
+#[derive(Component)]
+pub struct DexBody;
+
+/// When actors get their colours. What gives a surface another kind of material comes before.
+#[derive(SystemSet, Clone, PartialEq, Eq, Hash, Debug)]
+pub struct DexTinting;
+
+/// A mesh the host has given its material.
+#[derive(Component)]
+pub struct DexTextured;
+
+/// The untinted material of a tinted surface.
+#[derive(Component)]
+struct Tinted(Handle<StandardMaterial>);
+
+/// A movement of a model: its node, its seconds and the speed at which its feet do not slide.
+pub type Clip = (AnimationNodeIndex, f32, f32);
+
+struct Entry {
+    world: Handle<WorldAsset>,
+    /// `None`: the model comes dressed and keeps its own materials.
+    material: Option<Handle<StandardMaterial>>,
+    /// Its simpler shape for a distance, one mesh for each of its surfaces.
+    far: Vec<Handle<Mesh>>,
+    /// Surfaces that do not use the main texture, by the name of their glTF material.
+    extra: HashMap<&'static str, Handle<StandardMaterial>>,
+    animation: Option<DexAnimationState>,
+    clips: HashMap<&'static str, Clip>,
+    /// All movements in the order of the file.
+    movements: Vec<Handle<AnimationClip>>,
+}
+
+/// Everything imported for this game, loaded once at the start.
+#[derive(Resource)]
+pub struct DexAssets {
+    entries: Vec<Entry>,
+    waiting: Vec<UntypedHandle>,
+    /// Model files whose parts are not handed out yet.
+    files: Vec<(&'static str, Handle<Gltf>)>,
+    /// Pictures that stay in memory although nothing shows them yet.
+    laid: Vec<UntypedHandle>,
+    /// True once all models and textures are loaded; the game clock starts then.
+    pub ready: bool,
+}
+
+impl DexAssets {
+    pub fn finished(&self, server: &AssetServer) -> bool {
+        self.files.is_empty() && self.waiting.iter().all(|handle| {
+            let state = server.recursive_dependency_load_state(handle.id());
+            state.is_loaded() || state.is_failed()
+        })
+    }
+
+    /// How many of them are not here yet, and how many were ever asked for: title.rs shows how far it is.
+    pub(crate) fn left(&self, server: &AssetServer) -> usize {
+        self.files.len() + self.waiting.iter().filter(|handle| {
+            let state = server.recursive_dependency_load_state(handle.id());
+            !state.is_loaded() && !state.is_failed()
+        }).count()
+    }
+
+    /// Nothing but these, for the tests of the page between two levels.
+    #[cfg(test)]
+    pub(crate) fn of_a_test(waiting: Vec<UntypedHandle>) -> Self {
+        DexAssets { entries: Vec::new(), waiting, files: Vec::new(), laid: Vec::new(), ready: true }
+    }
+
+    pub(crate) fn asked(&self) -> usize {
+        self.waiting.len()
+    }
+
+    /// A movement of a model by its name: "walk", "look", "fall-back"...
+    pub fn clip(&self, model: usize, name: &str) -> Option<Clip> {
+        self.entries[model].clips.get(name).copied()
+    }
+
+    /// The name of a movement of a model.
+    pub fn name_of(&self, model: usize, node: AnimationNodeIndex) -> Option<&'static str> {
+        self.entries[model].clips.iter().find(|clip| clip.1.0 == node).map(|clip| *clip.0)
+    }
+
+    /// The seconds of a movement.
+    pub fn length(&self, model: usize, node: AnimationNodeIndex) -> f32 {
+        self.entries[model].clips.values().find(|clip| clip.0 == node).map_or(1.0, |clip| clip.1)
+    }
+
+    pub fn wait_for(&mut self, handle: UntypedHandle) {
+        self.waiting.push(handle);
+    }
+}
+
+type TintKey = (AssetId<StandardMaterial>, [u8; 4]);
+
+#[derive(Resource, Default)]
+struct Tints(HashMap<TintKey, Handle<StandardMaterial>>);
+
+/// How strongly windows, lamps and signs shine at night, and what is left of it by day.
+const NIGHT_LIGHT: f32 = 1.2;
+const DAY_LIGHT: f32 = 0.12;
+
+/// The materials with lights on them, and how strongly they shine now.
+#[derive(Resource, Default)]
+struct Lamps {
+    materials: Vec<Handle<StandardMaterial>>,
+    shines: f32,
+}
+
+pub fn plugin(app: &mut App) {
+    app.init_resource::<Lamps>();
+    let assets = load_assets(app.world_mut());
+    app.insert_resource(assets)
+        .init_resource::<Tints>()
+        .add_observer(dress_actor)
+        .add_systems(PreUpdate, hand_out)
+        .add_systems(PostUpdate, change_shapes)
+        .add_systems(PostUpdate, (tint_actors, light_lamps).chain().in_set(DexTinting));
+}
+
+pub fn model_of(index: &DexModelIndex) -> &'static DexModel {
+    &MODELS[index.0]
+}
+
+/// The catalogue entry of a role: its size for selection rings, spacing or collisions.
+pub fn model(role: &str) -> Option<&'static DexModel> {
+    MODELS.iter().find(|model| model.role == role)
+}
+
+/// The model `spawn_model` shows for a role at this place: its size for a real obstacle.
+pub fn chosen_look(role: &str, place: Vec3) -> Option<&'static DexModel> {
+    look_at_place(role, place, false).map(|index| &MODELS[index])
+}
+
+/// Spawns a model of the catalogue at its real size, textured and tagged `DexActor`. A role with
+/// several looks ("house", "house-2"...) shows another one than its neighbours, the same one at
+/// the same place. `None` when the role is not in `scene::MODELS`.
+pub fn spawn_model(commands: &mut Commands, role: &str, transform: Transform) -> Option<Entity> {
+    let index = look_at_place(role, transform.translation, true)?;
+    let actor = place_model(commands, index, transform);
+    commands.entity(actor).insert(DexActor { role: role.into(), name: MODELS[index].name.into() });
+    Some(actor)
+}
+
+/// Puts a model into the world that nobody counts as an actor.
+pub fn place_model(commands: &mut Commands, index: usize, transform: Transform) -> Entity {
+    let number = DexNumber(NUMBERS.fetch_add(1, Ordering::Relaxed));
+    let entity = commands.spawn((transform, Visibility::default(), DexModelIndex(index), number)).id();
+    if matches!(MODELS[index].kind, "vehicle" | "character") {
+        commands.entity(entity).insert(Travel::default());
+    }
+    commands.queue(move |world: &mut World| {
+        let entry = &world.resource::<DexAssets>().entries[index];
+        let (root, animation) = (WorldAssetRoot(entry.world.clone()), entry.animation.clone());
+        if let Ok(mut actor) = world.get_entity_mut(entity) {
+            if let Some(animation) = animation {
+                actor.insert(animation);
+            }
+            actor.insert(root);
+        }
+    });
+    entity
+}
+
+/// Something with several looks that was placed: its family, where, and which look it got.
+struct Placed {
+    family: &'static str,
+    at: Vec3,
+    look: usize,
+    spawned: bool,
+}
+
+static PLACED: Mutex<Vec<Placed>> = Mutex::new(Vec::new());
+const MOST_PLACED: usize = 4096;
+
+fn look_at_place(role: &str, at: Vec3, spawns: bool) -> Option<usize> {
+    let exact = MODELS.iter().position(|model| model.role == role);
+    let looks: Vec<usize> = MODELS.iter().enumerate()
+        .filter(|(_, model)| model.look_of == role).map(|(index, _)| index).collect();
+    let (Some(first), true) = (looks.first(), looks.len() > 1) else { return exact.or(looks.first().copied()); };
+    let family = MODELS[*first].look_of;
+    let moves = matches!(MODELS[*first].kind, "vehicle" | "character");
+    let mut placed = PLACED.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    // Somebody who asked for the look of this place gets it. Things keep theirs for good; for
+    // whoever walks away the place is free again.
+    let known = placed.iter_mut().rev()
+        .find(|one| one.family == family && one.at.distance_squared(at) < 0.01 && !(moves && one.spawned));
+    if let Some(known) = known {
+        known.spawned |= spawns;
+        return Some(known.look);
+    }
+    let look = fresh_look(&looks, at, placed.iter().filter(|one| one.family == family)
+        .map(|one| (one.at, one.look)), moves);
+    if placed.len() >= MOST_PLACED {
+        placed.drain(..MOST_PLACED / 4);
+    }
+    placed.push(Placed { family, at, look, spawned: spawns });
+    Some(look)
+}
+
+/// The look whose nearest double is farthest away. Those who move about take turns instead.
+fn fresh_look(looks: &[usize], at: Vec3, placed: impl Iterator<Item = (Vec3, usize)>, moves: bool) -> usize {
+    let mut nearest = vec![f32::INFINITY; looks.len()];
+    for (count, (place, look)) in placed.enumerate() {
+        if let Some(slot) = looks.iter().position(|one| *one == look) {
+            // The longer ago somebody got this look, the better it is again.
+            nearest[slot] = if moves { -(count as f32) } else { nearest[slot].min(place.distance(at)) };
+        }
+    }
+    let best = nearest.iter().copied().fold(f32::MIN, f32::max);
+    let free: Vec<usize> = (0..looks.len()).filter(|slot| nearest[*slot] >= best).collect();
+    let mark = (at.x * 13.7).to_bits() ^ (at.z * 7.3).to_bits().rotate_left(11);
+    looks[free[(mark.wrapping_mul(0x9E37_79B9) >> 16) as usize % free.len()]]
+}
+
+/// Finds the ground of any world: the large meshes the game or the host laid out.
+#[derive(SystemParam)]
+pub struct Ground<'w, 's> {
+    rays: MeshRayCast<'w, 's>,
+    surfaces: Query<'w, 's, (&'static Aabb, &'static GlobalTransform), Without<DexTextured>>,
+}
+
+impl Ground<'_, '_> {
+    /// The height of the ground below a point, if there is any.
+    pub fn below(&mut self, from: Vec3) -> Option<f32> {
+        let surfaces = &self.surfaces;
+        let large = |entity: Entity| surfaces.get(entity).is_ok_and(|(bounds, place)| {
+            let size = place.affine().transform_vector3(Vec3::from(bounds.half_extents)).abs();
+            size.x.max(size.z) > 6.0 && size.x.min(size.z) > 1.0
+        });
+        let settings = MeshRayCastSettings::default()
+            .with_visibility(RayCastVisibility::Any).with_filter(&large);
+        self.rays.cast_ray(Ray3d::new(from, Dir3::NEG_Y), &settings).first().map(|hit| hit.1.point.y)
+    }
+}
+
+fn load_assets(world: &mut World) -> DexAssets {
+    let server = world.resource::<AssetServer>().clone();
+    let mut waiting: Vec<UntypedHandle> = Vec::new();
+    let mut materials: HashMap<(&'static str, bool), Handle<StandardMaterial>> = HashMap::new();
+    let mut entries: Vec<Entry> = Vec::new();
+    let mut files = Vec::new();
+    for model in MODELS {
+        let mut material = |texture: &'static str, glass: bool| {
+            materials.entry((texture, glass)).or_insert_with(|| {
+                let image: Handle<Image> = server.load(texture);
+                waiting.push(image.clone().untyped());
+                let mut made = surface(image, glass, CUTOUTS.contains(&texture));
+                let glow = GLOWS.iter().find(|pair| !glass && pair.0 == texture);
+                if let Some((_, glow)) = glow {
+                    let lights: Handle<Image> = server.load(*glow);
+                    waiting.push(lights.clone().untyped());
+                    made.emissive_texture = Some(lights);
+                }
+                let handle = world.resource_mut::<Assets<StandardMaterial>>().add(made);
+                if glow.is_some() {
+                    world.resource_mut::<Lamps>().materials.push(handle.clone());
+                }
+                handle
+            }).clone()
+        };
+        let main = (!model.texture.is_empty()).then(|| material(model.texture, false));
+        let extra = model.materials.iter()
+            .map(|part| (part.name, material(part.texture, part.glass)))
+            .collect();
+        // The same file for two roles is one file.
+        let known = MODELS.iter().zip(&entries).find(|(other, _)| other.path == model.path)
+            .map(|(_, entry): (_, &Entry)| (entry.world.clone(), entry.movements.clone()));
+        let (handle, movements) = known.unwrap_or_else(|| {
+            files.push((model.path, server.load(model.path)));
+            let clips = world.resource::<Assets<AnimationClip>>();
+            let count = model.clips.as_ref().map_or(0, |clips| clips.count);
+            (world.resource::<Assets<WorldAsset>>().reserve_handle(), (0..count).map(|_| clips.reserve_handle()).collect())
+        });
+        let mut nodes = Vec::new();
+        let animation = model.clips.as_ref().map(|clips| {
+            let (graph, made) = AnimationGraph::from_clips(movements.iter().cloned());
+            nodes = made;
+            DexAnimationState {
+                graph: world.resource_mut::<Assets<AnimationGraph>>().add(graph),
+                idle: nodes[clips.idle],
+                walk: nodes[clips.walk],
+                run: nodes[clips.run],
+                attack: nodes[clips.attack],
+                attack_seconds: clips.attack_seconds,
+            }
+        });
+        let clips = model.clips.iter().flat_map(|clips| clips.every)
+            .filter_map(|(name, number, seconds, stride)| {
+                Some((*name, (*nodes.get(*number)?, *seconds, *stride)))
+            }).collect();
+        entries.push(Entry { world: handle, material: main, far: Vec::new(), extra, animation, clips, movements });
+    }
+    // The grounds and roads of every map: nobody sees a new map wait for its picture.
+    //[plain]
+    let roads = ["asphalt", "dirt", "stone", "snow"].map(|kind| format!("dex_road_{kind}.jpg"));
+    let grounds = GROUNDS.iter().map(|ground| ground.texture.to_string());
+    let laid: Vec<UntypedHandle> = grounds.chain(roads)
+        .map(|picture| server.load::<Image>(picture).untyped()).collect();
+    //[real]
+    let laid = crate::land::photographs(&server);
+    //[end]
+    waiting.extend(laid.iter().cloned());
+    DexAssets { entries, waiting, files, laid, ready: false }
+}
+
+/// Every model file is read once, as a whole, and its parts are handed out here. Who asks Bevy for
+/// a part of a file has the whole file read again: a person with twenty movements was read
+/// twenty-one times, and a picture inside a model came back without its smaller copies.
+fn hand_out(
+    mut assets: ResMut<DexAssets>,
+    server: Res<AssetServer>,
+    whole: Res<Assets<Gltf>>,
+    shapes: Res<Assets<GltfMesh>>,
+    mut worlds: ResMut<Assets<WorldAsset>>,
+    mut clips: ResMut<Assets<AnimationClip>>,
+) {
+    if assets.files.is_empty() {
+        return;
+    }
+    let DexAssets { files, entries, .. } = &mut *assets;
+    files.retain(|(path, file)| {
+        let state = server.recursive_dependency_load_state(file);
+        if state.is_failed() {
+            return false; // Bevy has said why
+        }
+        let (true, Some(parts)) = (state.is_loaded(), whole.get(file)) else { return true; };
+        let far: Vec<Handle<Mesh>> = parts.meshes.get(1).and_then(|mesh| shapes.get(mesh))
+            .map(|mesh| mesh.primitives.iter().map(|part| part.mesh.clone()).collect()).unwrap_or_default();
+        let mut given = false;
+        for (model, entry) in MODELS.iter().zip(entries.iter_mut()).filter(|(model, _)| model.path == *path) {
+            entry.far = far.iter().take(model.far).cloned().collect();
+            if std::mem::replace(&mut given, true) {
+                continue;
+            }
+            if let Some(world) = parts.scenes.first().and_then(|scene| worlds.remove(scene)) {
+                let _ = worlds.insert(&entry.world, world);
+            }
+            for (own, clip) in entry.movements.iter().zip(&parts.animations) {
+                if let Some(clip) = clips.remove(clip) {
+                    let _ = clips.insert(own, clip);
+                }
+            }
+        }
+        false
+    });
+}
+
+fn surface(texture: Handle<Image>, glass: bool, holes: bool) -> StandardMaterial {
+    if glass {
+        return StandardMaterial {
+            base_color: Color::srgba(0.16, 0.24, 0.30, 0.72),
+            alpha_mode: AlphaMode::Blend,
+            perceptual_roughness: 0.12,
+            reflectance: 0.6,
+            ..default()
+        };
+    }
+    StandardMaterial {
+        base_color_texture: Some(texture),
+        alpha_mode: if holes { AlphaMode::Mask(0.5) } else { AlphaMode::Opaque },
+        // Low-poly models are often open at the back; without this one looks through them.
+        double_sided: true,
+        cull_mode: None,
+        perceptual_roughness: 0.82,
+        reflectance: 0.28,
+        ..default()
+    }
+}
+
+/// A model has appeared under its actor: give every surface its own texture, wire up the
+/// animation and find the parts that turn.
+fn dress_actor(
+    ready: On<WorldInstanceReady>,
+    mut commands: Commands,
+    assets: Res<DexAssets>,
+    meshes: Res<Assets<Mesh>>,
+    spawner: Res<WorldInstanceSpawner>,
+    actors: Query<(&DexModelIndex, Option<&DexAnimationState>, Option<&DexNumber>)>,
+    tree: Query<(&ChildOf, Option<&Name>, &Transform)>,
+    children: Query<&Children>,
+    surfaces: Query<(&Mesh3d, Option<&GltfMaterialName>, Option<&MeshMaterial3d<StandardMaterial>>)>,
+    players: Query<(), With<AnimationPlayer>>,
+    sizes: Query<&Transform, With<DexModelIndex>>,
+//[real]
+    mut sides: Local<HashMap<AssetId<Mesh>, f32>>,
+//[end]
+) {
+    let actor = ready.entity;
+    let Ok((index, animation, number)) = actors.get(actor) else { return; };
+    let luck = number.map_or(0, |number| number.0);
+    let (model, entry) = (&MODELS[index.0], &assets.entries[index.0]);
+    let mut bodies = Vec::new();
+    for part in spawner.iter_instance_entities(ready.instance_id) {
+        if let Ok((parent, _, place)) = tree.get(part) {
+            if parent.parent() == actor {
+                commands.entity(part).insert(DexBody);
+                bodies.push((part, *place));
+            }
+        }
+    }
+    let mut parts = Vec::new();
+    let mut far = entry.far.iter();
+    let scale = sizes.get(actor).map_or(1.0, |place| place.scale.abs().max_element());
+    for child in children.iter_descendants(actor) {
+        if let Ok((_, name, own)) = surfaces.get(child) {
+            let material = name.and_then(|name| entry.extra.get(name.0.as_str()))
+                .or(entry.material.as_ref());
+            if let Some(material) = material {
+                commands.entity(child).insert(MeshMaterial3d(material.clone()));
+            }
+            commands.entity(child).insert(DexTextured);
+            if let (Some(mesh), Some(name), Some(own), Ok((parent, _, place))) =
+                (far.next(), name, own, tree.get(child)) {
+                let reach = Reach::of(model, scale);
+//[real]
+                let reach = match reach {
+                    // Its edges must be so short in the picture that nobody sees a roof made of splinters.
+                    Reach::Metres(least) if model.kind == "building" => {
+                        let side = *sides.entry(mesh.id()).or_insert_with(|| meshes.get(mesh).map_or(0.0, side_of));
+                        Reach::Edges(least, side / EDGE)
+                    }
+                    reach => reach,
+                };
+//[end]
+                // Where they change, `change_shapes` says before the next picture.
+                let away = || { let away = reach.metres(LENS); away..away * 1.04 };
+                let seen = |start_margin, end_margin| VisibilityRange { start_margin, end_margin, use_aabb: false };
+                commands.entity(child).insert((seen(0.0..0.0, away()), Shape { reach, simpler: false }));
+                commands.spawn((Mesh3d(mesh.clone()), own.clone(), name.clone(), *place, DexTextured,
+                                seen(away(), f32::MAX..f32::MAX), Shape { reach, simpler: true }, ChildOf(parent.parent())));
+            }
+        }
+        if let (true, Some(animation)) = (players.contains(child), animation) {
+            commands.entity(child).insert((
+                AnimationGraphHandle(animation.graph.clone()),
+                AnimationTransitions::new(),
+                DexAnimationPlayer::new(actor, luck),
+            ));
+        }
+        if model.kind != "vehicle" || surfaces.contains(child) {
+            continue;
+        }
+        let Ok((parent, Some(name), rest)) = tree.get(child) else { continue; };
+        let own: Vec<(Entity, Handle<Mesh>)> = children.get(child).ok().into_iter().flatten()
+            .filter_map(|part| Some((*part, surfaces.get(*part).ok()?.0.0.clone()))).collect();
+        let (mut low, mut high) = (Vec3::MAX, Vec3::MIN);
+        for bounds in own.iter().filter_map(|(_, mesh)| meshes.get(mesh)?.get_aabb()) {
+            (low, high) = (low.min(bounds.min().into()), high.max(bounds.max().into()));
+        }
+        if low.x > high.x {
+            continue;
+        }
+        let mut above = Affine3A::IDENTITY;
+        let mut next = parent.parent();
+        while let (true, Ok((parent, _, place))) = (next != actor, tree.get(next)) {
+            above = place.compute_affine() * above;
+            next = parent.parent();
+        }
+        parts.push(Found {
+            entity: child,
+            name: name.as_str(),
+            parent_name: tree.get(parent.parent()).ok().and_then(|(_, name, _)| name).map(Name::as_str),
+            rest: *rest,
+            above,
+            low,
+            high,
+            surfaces: own,
+        });
+    }
+    if model.kind == "vehicle" {
+        fit_out(&mut commands, (actor, luck), &bodies, model, &parts, &meshes);
+    }
+}
+
+/// One of the two shapes of a model that has a simpler one.
+#[derive(Component)]
+struct Shape {
+    reach: Reach,
+    simpler: bool,
+}
+
+/// How far away nobody can tell the two shapes of a model apart.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Reach {
+    /// Measured: metres for every point that a metre has in the picture when it is a metre away.
+    Measured(f32),
+    /// Nobody has measured it: the taller, the farther away.
+    Metres(f32),
+//[real]
+    /// The same, but the edges of its simpler shape have to be short too. Metres, and as above.
+    Edges(f32, f32),
+//[end]
+}
+
+/// The lens of a usual camera on a screen of 1080 lines.
+const LENS: f32 = 1304.0;
+//[real]
+/// So many points long are the edges of a simpler house at most.
+const EDGE: f32 = 22.0;
+//[end]
+/// Farther than this nothing is more than a dot.
+const FARTHEST: f32 = 2500.0;
+
+impl Reach {
+    fn of(model: &DexModel, scale: f32) -> Reach {
+        let long = Vec3::new(model.width, model.height, model.length).length() * scale;
+        match model.far_points {
+            0 => Reach::Metres((model.height * 6.0).clamp(24.0, 90.0)),
+            points => Reach::Measured(long / points as f32),
+        }
+    }
+
+    /// Metres from which on the simpler shape may be shown. `lens`: how many points of the picture a
+    /// metre has that is a metre away.
+    fn metres(self, lens: f32) -> f32 {
+        match self {
+            Reach::Measured(part) => (part * lens).clamp(1.0, FARTHEST),
+            Reach::Metres(metres) => metres,
+//[real]
+            Reach::Edges(least, part) => (part * lens).clamp(least, least.max(400.0)),
+//[end]
+        }
+    }
+}
+
+//[real]
+/// How long the edges of a shape are, taken all together.
+fn side_of(mesh: &Mesh) -> f32 {
+    let Ok(bevy::mesh::VertexAttributeValues::Float32x3(corners)) = mesh.try_attribute(Mesh::ATTRIBUTE_POSITION) else { return 0.0; };
+    let order: Vec<usize> = mesh.try_indices_option().ok().flatten().map_or_else(|| (0..corners.len()).collect(), |indices| indices.iter().collect());
+    let area: f32 = order.chunks_exact(3).map(|side| {
+        let [a, b, c] = [side[0], side[1], side[2]].map(|at| Vec3::from(corners[at]));
+        (b - a).cross(c - a).length() * 0.5
+    }).sum();
+    (area / (order.len() / 3).max(1) as f32 * 2.31).sqrt()
+}
+
+//[end]
+/// How many points of the picture a metre has that is a metre away from this camera.
+fn lens_of(lens: &Projection, camera: &Camera) -> Option<f32> {
+    let Projection::Perspective(lens) = lens else { return None; };
+    let lines = camera.physical_viewport_size().map_or(1080, |size| size.y).max(1);
+    Some(lines as f32 / (2.0 * (lens.fov * 0.5).tan().max(0.01)))
+}
+
+/// The simpler shape of a model takes over where it covers so few points that it looks the same.
+/// That is farther away in a large window, and for who looks from high above through a long lens.
+fn change_shapes(cameras: Query<(&Projection, &Camera), With<crate::look::DexCamera>>, mut known: Local<f32>,
+                 mut shapes: Query<(Ref<Shape>, &mut VisibilityRange)>) {
+    let lens = cameras.iter().filter(|(_, camera)| camera.is_active)
+        .filter_map(|(lens, camera)| lens_of(lens, camera)).reduce(f32::max);
+    let Some(lens) = lens else { return; };
+    let other = (lens - *known).abs() > *known * 0.05;
+    if other {
+        *known = lens;
+    }
+    for (shape, mut range) in &mut shapes {
+        if other || shape.is_added() {
+            let away = shape.reach.metres(*known);
+            let margin = away..away * 1.04;
+            if shape.simpler { range.start_margin = margin } else { range.end_margin = margin }
+        }
+    }
+}
+
+/// Windows, lamps and signs begin to shine when it gets dark.
+fn light_lamps(air: Res<DexAir>, mut lamps: ResMut<Lamps>, mut materials: ResMut<Assets<StandardMaterial>>) {
+    let wanted = DAY_LIGHT + (NIGHT_LIGHT - DAY_LIGHT) * air.sky.darkness();
+    if (wanted - lamps.shines).abs() < 0.02 && !lamps.is_changed() {
+        return;
+    }
+    lamps.bypass_change_detection().shines = wanted;
+    for handle in &lamps.materials {
+        if let Some(mut material) = materials.get_mut(handle) {
+            material.emissive = LinearRgba::rgb(wanted, wanted, wanted);
+        }
+    }
+}
+
+/// Gives the surfaces of tinted actors a coloured copy of their material.
+fn tint_actors(
+    mut commands: Commands,
+    mut tints: ResMut<Tints>,
+    mut lamps: ResMut<Lamps>,
+    mut materials: ResMut<Assets<StandardMaterial>>,
+    actors: Query<(Entity, Ref<DexTint>)>,
+    children: Query<&Children>,
+    surfaces: Query<(Ref<DexTextured>, &MeshMaterial3d<StandardMaterial>, Option<&Tinted>)>,
+) {
+    for (actor, tint) in &actors {
+        for child in children.iter_descendants(actor) {
+            let Ok((dressed, material, tinted)) = surfaces.get(child) else { continue; };
+            if !tint.is_changed() && !dressed.is_added() {
+                continue;
+            }
+            let plain = tinted.map(|tinted| tinted.0.clone()).unwrap_or(material.0.clone());
+            let key = (plain.id(), tint.0.to_srgba().to_u8_array());
+            let handle = match tints.0.get(&key) {
+                Some(handle) => handle.clone(),
+                None => {
+                    let Some(mut copy) = materials.get(&plain).cloned() else { continue; };
+                    // Laid over the own colour: dark glass stays darker than the rest.
+                    let (over, own) = (tint.0.to_linear(), copy.base_color.to_linear());
+                    copy.base_color = Color::linear_rgba(
+                        over.red * own.red, over.green * own.green, over.blue * own.blue, own.alpha);
+                    let shines = copy.emissive_texture.is_some();
+                    let handle = materials.add(copy);
+                    if shines {
+                        lamps.materials.push(handle.clone());
+                    }
+                    tints.0.insert(key, handle.clone());
+                    handle
+                }
+            };
+            commands.entity(child).insert((MeshMaterial3d(handle), Tinted(plain)));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_model_gets_simple_where_it_covers_few_points() {
+        // A tank eleven metres long whose simpler shape looks the same up to 400 points.
+        let long = Vec3::new(3.7, 4.3, 9.8).length();
+        let tank = Reach::Measured(long / 400.0);
+        assert!((tank.metres(LENS) - 37.0).abs() < 1.0, "{}", tank.metres(LENS));
+        let camera = |degrees: f32| Projection::Perspective(PerspectiveProjection { fov: degrees.to_radians(), ..default() });
+        let usual = lens_of(&camera(45.0), &Camera::default()).unwrap();
+        assert!((usual - LENS).abs() < 1.0, "{usual}");
+        // A camera high above with a long lens sees it as large from farther away.
+        assert!(tank.metres(lens_of(&camera(16.0), &Camera::default()).unwrap()) > 105.0);
+        assert_eq!(lens_of(&Projection::Orthographic(OrthographicProjection::default_3d()), &Camera::default()), None);
+        // What nobody has measured changes as ever, whatever the camera.
+        assert_eq!((Reach::Metres(26.0).metres(LENS), Reach::Metres(26.0).metres(9000.0)), (26.0, 26.0));
+    }
+
+    #[test]
+    fn both_shapes_change_at_the_same_place() {
+        let mut app = App::new();
+        app.add_systems(Update, change_shapes);
+        let camera = app.world_mut().spawn((Camera::default(), crate::look::DexCamera, Projection::Perspective(default()))).id();
+        let range = |from: f32, to: f32| VisibilityRange { start_margin: from..from, end_margin: to..to, use_aabb: false };
+        let shape = |simpler| Shape { reach: Reach::Measured(0.05), simpler };
+        let near = app.world_mut().spawn((shape(false), range(0.0, 9.0))).id();
+        let far = app.world_mut().spawn((shape(true), range(9.0, f32::MAX))).id();
+        let mut look = |fov: f32| {
+            app.world_mut().entity_mut(camera).insert(Projection::Perspective(PerspectiveProjection { fov, ..default() }));
+            app.update();
+            let of = |entity| app.world().get::<VisibilityRange>(entity).unwrap().clone();
+            assert_eq!(of(near).end_margin, of(far).start_margin);
+            assert_eq!((of(near).start_margin, of(far).end_margin), (0.0..0.0, f32::MAX..f32::MAX));
+            of(near).end_margin.start
+        };
+        let (usual, long) = (look(0.8), look(0.3));
+        assert!(usual > 50.0 && long > usual * 2.0, "{usual} {long}");
+        assert_eq!(look(0.301), long, "a breath of a change moves nothing");
+    }
+
+//[real]
+    #[test]
+    fn a_roof_of_large_pieces_is_not_shown_to_a_long_lens() {
+        let (long, usual) = (1080.0 / (2.0 * 16f32.to_radians().tan()), LENS);
+        let of = |side: f32, least: f32, lens: f32| Reach::Edges(least, side / EDGE).metres(lens);
+        // A simple house with edges of a metre is still seen from 80 m, a finer one is not.
+        assert!(of(1.07, 48.0, long) > 90.0 && of(0.45, 36.0, long) < 79.0);
+        assert!(of(1.07, 48.0, usual) < of(1.07, 48.0, long));
+        // Never sooner than by its height, and never beyond what is a dot.
+        assert_eq!(of(0.0, 48.0, long), 48.0);
+        assert_eq!(of(50.0, 48.0, long), 400.0);
+        let square = Mesh::from(Rectangle::new(2.0, 2.0));
+        assert!((side_of(&square) - 2.15).abs() < 0.05, "{}", side_of(&square));
+    }
+
+//[end]
+    #[test]
+    fn a_place_gets_the_look_whose_double_is_farthest_away() {
+        let looks = [3, 4, 5];
+        let placed = [(Vec3::ZERO, 3), (Vec3::X * 10.0, 4)];
+        assert_eq!(fresh_look(&looks, Vec3::X * 5.0, placed.into_iter(), false), 5);
+        let placed = [(Vec3::ZERO, 3), (Vec3::X * 10.0, 4), (Vec3::X * 50.0, 5)];
+        assert_eq!(fresh_look(&looks, Vec3::X * 11.0, placed.into_iter(), false), 5);
+    }
+
+    #[test]
+    fn those_who_move_take_turns() {
+        let looks = [3, 4, 5];
+        let mut placed: Vec<(Vec3, usize)> = Vec::new();
+        for _ in 0..9 {
+            let look = fresh_look(&looks, Vec3::ZERO, placed.clone().into_iter(), true);
+            assert!(!placed.iter().rev().take(2).any(|one| one.1 == look));
+            placed.push((Vec3::ZERO, look));
+        }
+    }
+}
